@@ -416,7 +416,7 @@ namespace Mode_Race
             currentRot.Pitch = -89.0f;
             currentRot.Yaw = -113.0f;
 
-            cameraManager->FreeCamDistance = 1500.0f;
+            cameraManager->FreeCamDistance = 4500.0f;
             playerController->K2_SetActorRotation(currentRot, false);
             cameraManager->K2_SetActorRotation(currentRot, false);
             playerController->SetControlRotation(currentRot);

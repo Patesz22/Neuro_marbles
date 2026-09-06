@@ -36,7 +36,7 @@ namespace Mode_Race
 	NeuroIXWebsocket::Action actRaceFocusFirst("race_focus_first_place", "Focus the first place player in view", empty_schema);
 	NeuroIXWebsocket::Action actRaceFocusSecond("race_focus_second_place", "Focus the second place player in view", empty_schema);
 	NeuroIXWebsocket::Action actRaceFocusThird("race_focus_third_place", "Focus the third place player in view", empty_schema);
-	NeuroIXWebsocket::Action actRotateCamera("rotate_cam", "Rotate the camera so chat can see", empty_schema);
+	NeuroIXWebsocket::Action actRotateCamera("rotate_cam", "Rotate the camera so chat can see better", empty_schema);
 	NeuroIXWebsocket::Action actResultMainMenu("result_exit_race_menu", "Exit to main menu after seeing the results.", empty_schema);
 	NeuroIXWebsocket::Action actResultNextRandomMap("result_next_random_map", "Start the next map, randomly", empty_schema);
 
@@ -54,6 +54,7 @@ namespace Mode_Race
 				//RegisterAnAction(EActionRegistry::Register, lastState, state.CurrentState, client);
 			}
 			state.NeuroDidAction = false;
+			return;
 		}
 
 		switch (state.CurrentState)
@@ -65,58 +66,67 @@ namespace Mode_Race
 
 			case STAGE_Race_Map_Select:
 			{
-				std::string mapName = Mode_Menu::ClickRandomizeButton();
+				if (state.LastNeuroAction.compare("randomize_race_map") == 0)
+				{
+					std::string mapName = Mode_Menu::ClickRandomizeButton();
 
-				printf("[Action]: STAGE 3: Map selected: %s\n", mapName.c_str());
-				state.CurrentState = STAGE_Race_Lobby_Start;
-				state.NeuroDidAction = false;
-				client.sendContext("Map selected: " + mapName, false);
-				Sleep(1000);
+					printf("[Action]: STAGE 3: Map selected: %s\n", mapName.c_str());
+					state.CurrentState = STAGE_Race_Lobby_Start;
+					state.NeuroDidAction = false;
+					client.sendContext("Map selected: " + mapName, false);
+					Sleep(1000);
+				}
 				break;
 			}
 
 			case STAGE_Race_Lobby_Start:
-				maxLobbySize = Mode_Menu::GetMaxLobbySize();
-				printf("[Action] Lobby size is: %d\n", maxLobbySize);
-
-				if (StartRaceMatch())
+				if (state.LastNeuroAction.compare("race_start_lobby") == 0)
 				{
-					printf("[Action]: STAGE 4: Start initiated! Entering match...\n");
-					state.NeuroDidAction = false;
+					maxLobbySize = Mode_Menu::GetMaxLobbySize();
+					printf("[Action] Lobby size is: %d\n", maxLobbySize);
 
-					while (!ClickAcknowledged)
+					if (StartRaceMatch())
 					{
-						Sleep(100);
+						printf("[Action]: STAGE 4: Start initiated! Entering match...\n");
+						state.NeuroDidAction = false;
+
+						while (!ClickAcknowledged)
+						{
+							Sleep(100);
+						}
+
+						printf("[Action] Waiting for map to load...\n");
+						state.CurrentState = STAGE_Race_Game_Joining;
+
+						// Reset lobby variables for the new race
+						joinedPlayers = 0;
+						lobbyFull = false;
+						sentFinished1st = false;
+						currentObservedLeader = L"";
+						previousLeader = L"";
+						consecutiveLeaderSeconds = 0;
+						lastAnnouncedLeader = L"";
+						lastAnnouncementTick = 0;
+						lastDeadCount = 0;
 					}
-
-					printf("[Action] Waiting for map to load...\n");
-					state.CurrentState = STAGE_Race_Game_Joining;
-
-					// Reset lobby variables for the new race
-					joinedPlayers = 0;
-					lobbyFull = false;
-					sentFinished1st = false;
-					currentObservedLeader = L"";
-					previousLeader = L"";
-					consecutiveLeaderSeconds = 0;
-					lastAnnouncedLeader = L"";
-					lastAnnouncementTick = 0;
-					lastDeadCount = 0;
 				}
 				break;
 
 			case STAGE_Race_Game_Joining:
-				if (PressInGameButton("JoinButton"))
+				if (state.LastNeuroAction.compare("race_join_game") == 0)
 				{
-					printf("[Action]: STAGE 5: Neuro joined the game!\n");
-					state.CurrentState = STAGE_Race_Game_Waiting;
-					state.NeuroDidAction = false;
-					sentFinished1st = false;
-					currentObservedLeader = L"";
-					previousLeader = L"";
-					consecutiveLeaderSeconds = 0;
-					lastAnnouncedLeader = L"";
-					lastAnnouncementTick = 0;
+					if (PressInGameButton("JoinButton"))
+					{
+						printf("[Action]: STAGE 5: Neuro joined the game!\n");
+						state.CurrentState = STAGE_Race_Game_Waiting;
+						state.NeuroDidAction = false;
+						sentFinished1st = false;
+						currentObservedLeader = L"";
+						previousLeader = L"";
+						consecutiveLeaderSeconds = 0;
+						lastAnnouncedLeader = L"";
+						lastAnnouncementTick = 0;
+					}
 				}
 				break;
 
@@ -126,6 +136,7 @@ namespace Mode_Race
 					if (PressInGameButton("StartButton"))
 					{
 						state.CurrentState = STAGE_Race_Game_Started;
+						TurnCamera();
 						state.NeuroDidAction = false;
 					}
 				}
@@ -374,11 +385,13 @@ namespace Mode_Race
 
 					state.NeuroDidAction = false;
 				}
-				else if (state.LastNeuroAction.compare("rotate_cam") == 0)
-				{
-					TurnCamera();
-					state.NeuroDidAction = false;
-				}
+				// action for manual camera rotation, if needed. Currently automatic after race start.
+				//else if (state.LastNeuroAction.compare("rotate_cam") == 0)
+				//{
+				//	TurnCamera();
+				//	state.NeuroDidAction = false;
+				//}
+
 				break;
 
 			}

@@ -18,11 +18,11 @@ namespace Mode_Race
 
 	struct RaceResult
 	{
-		int Rank;
+		int Rank = 0;
 		std::wstring PlayerName;
-		int Score;
-		float RaceTime;
-		bool bIsValid;
+		int Score = 0;
+		float RaceTime = 0.0f;
+		bool bIsValid = false;
 	};
 
 	bool StartRaceMatch();
