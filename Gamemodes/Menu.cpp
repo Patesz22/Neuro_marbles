@@ -15,6 +15,20 @@ namespace Mode_Menu
 
     void ProcessAction(NeuroMarbles& client, MarblesGameState& state)
     {
+        if (state.LastNeuroAction.compare("menu_go_back") == 0)
+        {
+            if (Mode_Menu::ClickGenericButton("BackButton"))
+            {
+                printf("[Action]: STAGE 1: Back button pressed.\n");
+                lastState = state.CurrentState;
+                state.CurrentState = STAGE_Gamemode_Select;
+                //RegisterAnAction(EActionRegistry::Unregister, lastState, state.CurrentState, client);
+                //RegisterAnAction(EActionRegistry::Register, lastState, state.CurrentState, client);
+            }
+            state.NeuroDidAction = false;
+            return;
+        }
+
         switch (state.CurrentState)
         {
             default:
