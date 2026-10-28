@@ -23,7 +23,7 @@ namespace Mode_Menu
 		{
 			if (i >= SDK::UObject::GObjects->Num())
 			{
-				printf(">> [WARNING] Memory shifted! <<\n");
+				printf("[WARNING] Memory shifted! <<\n");
 				break;
 			}
 
@@ -42,11 +42,11 @@ namespace Mode_Menu
 
 					if (!DefBtn->IsVisible())
 					{
-						printf(">> [DEBUG] Ignored hidden button: %s <<\n", fullName.c_str());
+						printf("[DEBUG] Ignored hidden button: %s <<\n", fullName.c_str());
 						continue; // Skip to the next object
 					}
 
-					printf(">> [DEBUG] Clicking VISIBLE button: %s <<\n", fullName.c_str());
+					printf("[DEBUG] Clicking VISIBLE button: %s <<\n", fullName.c_str());
 
 					if (bBailOutInstantly)
 					{
@@ -78,11 +78,11 @@ namespace Mode_Menu
 
 					if (!SmallBtn->IsVisible())
 					{
-						printf(">> [DEBUG] Ignored hidden button: %s <<\n", fullName.c_str());
+						printf("[DEBUG] Ignored hidden button: %s <<\n", fullName.c_str());
 						continue; // Skip to the next object
 					}
 
-					printf(">> [DEBUG] Clicking VISIBLE button: %s <<\n", fullName.c_str());
+					printf("[DEBUG] Clicking VISIBLE button: %s <<\n", fullName.c_str());
 
 					if (bBailOutInstantly)
 					{
@@ -105,18 +105,17 @@ namespace Mode_Menu
 			{
 				std::string fullName = Obj->GetFullName();
 
-				if (fullName.find("Transient") != std::string::npos &&
-					fullName.find(buttonName) != std::string::npos)
+				if (fullName.find("Transient") != std::string::npos)
 				{
 					SDK::UW_MOSButton_Back_C* BackBtn = static_cast<SDK::UW_MOSButton_Back_C*>(Obj);
 
 					if (!BackBtn->IsVisible())
 					{
-						printf(">> [DEBUG] Ignored hidden button: %s <<\n", fullName.c_str());
+						printf("[DEBUG] Ignored hidden Back button: %s <<\n", fullName.c_str());
 						continue;
 					}
 
-					printf(">> [DEBUG] Clicking VISIBLE button: %s <<\n", fullName.c_str());
+					printf("[DEBUG] Clicking VISIBLE Back button: %s <<\n", fullName.c_str());
 
 					if (bBailOutInstantly)
 					{
@@ -154,8 +153,12 @@ namespace Mode_Menu
 				std::string fullName = Obj->GetFullName();
 				if (fullName.find("Transient") != std::string::npos)
 				{
-					SelectorMenu = static_cast<SDK::UW_UserFacingExperienceSelector_C*>(Obj);
-					break; // Found the active menu container!
+					SDK::UUserWidget* WidgetObj = static_cast<SDK::UUserWidget*>(Obj);
+					if (WidgetObj && WidgetObj->IsVisible())
+					{
+						SelectorMenu = static_cast<SDK::UW_UserFacingExperienceSelector_C*>(Obj);
+						break; // Found the active menu container!
+					}
 				}
 			}
 		}
@@ -173,7 +176,7 @@ namespace Mode_Menu
 				// Check if the internal data name contains "Race"
 				if (objName.find(targetModeName) != std::string::npos)
 				{
-					printf(">> [STAGE 2] Locked onto Data Asset: %s <<\n", objName.c_str());
+					printf("[STAGE 2] Locked onto Data Asset: %s <<\n", objName.c_str());
 					TargetData = static_cast<SDK::UMOSUserFacingExperienceDescription*>(Obj);
 					break; // Found the data!
 				}
@@ -183,7 +186,7 @@ namespace Mode_Menu
 		// Native Engine Event!
 		if (TargetData && SelectorMenu)
 		{
-			printf(">> [STAGE 2] Firing the literal UI Mouse-Click Event! <<\n");
+			printf("[STAGE 2] Firing the literal UI Mouse-Click Event! <<\n");
 
 			// Holy function name
 			SelectorMenu->BndEvt__W_UserFacingExperienceSelector_ExperienceDescriptionsListView_K2Node_ComponentBoundEvent_0_SimpleListItemEventDynamic__DelegateSignature(TargetData);
@@ -222,7 +225,7 @@ namespace Mode_Menu
 				// Cast to base UUserWidget to safely use the SDK's IsVisible()
 				SDK::UUserWidget* WidgetObj = static_cast<SDK::UUserWidget*>(Obj);
 
-				if (WidgetObj && WidgetObj->IsVisible())
+				if (WidgetObj->IsVisible())
 				{
 					ActiveMapListWidget = Obj;
 				}
@@ -312,7 +315,7 @@ namespace Mode_Menu
 					if (MapDef)
 					{
 						mapName = MapDef->TileTitle.ToString();
-						printf(">> [DEBUG] Successfully extracted real map name!\n");
+						printf("[DEBUG] Successfully extracted map name!\n");
 					}
 				}
 			}
@@ -337,14 +340,17 @@ namespace Mode_Menu
 			int32_t d; float df;
 			if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df)) continue;
 
-			// Use the safe StaticClass() check to find the Race Menu
 			if (!Obj->IsDefaultObject() && Obj->IsA(SDK::UW_RaceUserFacingExperience_C::StaticClass()))
 			{
 				// Ensure it's in the Transient package (meaning it is actively on screen)
 				if (Obj->GetFullName().find("Transient") != std::string::npos)
 				{
-					ActiveRaceMenu = static_cast<SDK::UW_RaceUserFacingExperience_C*>(Obj);
-					break;
+					SDK::UUserWidget* WidgetObj = static_cast<SDK::UUserWidget*>(Obj);
+					if (WidgetObj && WidgetObj->IsVisible())
+					{
+						ActiveRaceMenu = static_cast<SDK::UW_RaceUserFacingExperience_C*>(Obj);
+						break;
+					}
 				}
 			}
 		}
