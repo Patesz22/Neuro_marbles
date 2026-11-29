@@ -40,13 +40,15 @@ SizeCooldown = 15
 
 # The username of the channel from which the bot will read the messages
 TwitchChannelname = patesz_3
+
 # Comma-separated Twitch usernames allowed to trigger !#override_* commands (case-insensitive)
 AdminUsers = patesz_3,vedal987
+
 # Comma-separated usernames protected from kick_player in addition to the active character & channel owner
 ProtectedUsers = vedal987
 
 ### Debug Options
-# 0 = disabled (default), 1 = inspect hovered UI widgets on left-click while paused
+# 0 = disabled, bot starts active automatically (default); 1 = start paused with widget inspector on left-click (press NUM1 to toggle)
 DebugWidgetInspector = 0
 ```
 ---
