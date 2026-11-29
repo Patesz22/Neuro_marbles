@@ -40,9 +40,16 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 	Logger::Printf("==========================================\n");
 
 	const bool bWidgetInspectorEnabled = (GetConfigInt("DebugWidgetInspector", 0) != 0);
-	std::cout << "\n\nPress NUM1 to activate / deactivate the Neuro integration."
-		<< (bWidgetInspectorEnabled ? " (Widget Inspector ENABLED while paused)" : "")
-		<< "\n\n";
+	bBotActive.store(!bWidgetInspectorEnabled, std::memory_order_release);
+
+	if (bWidgetInspectorEnabled)
+	{
+		Logger::Printf("\n\nWidget Inspector ENABLED. Bot starts PAUSED; press NUM1 to activate / deactivate the Neuro integration.\n\n");
+	}
+	else
+	{
+		Logger::Printf("\n\nNeuro Auto-Pilot: ENABLED automatically (press NUM1 anytime to pause / resume).\n\n");
+	}
 
 	std::cout << "Connecting to websocket..." << std::endl;
 	Mode_Race::InitComplexActions();
@@ -85,6 +92,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 				if (!bBotActive.load(std::memory_order_acquire))
 				{
 					bWasBotActiveInTick = false;
+					Mode_Race::CancelPendingRandomize(client, "The integration is currently paused.");
 					PendingAction staleAction;
 					while (gameState.TryPopPendingAction(staleAction))
 					{
