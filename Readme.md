@@ -39,11 +39,15 @@ SizeCooldown = 15
 ### Twitch configs for manual override from twitch chat in case something happens
 
 # The username of the channel from which the bot will read the messages
-# only lowercase
 TwitchChannelname = patesz_3
-# Who can trigger *any* of the manual actions
-# only lowercase
+# Comma-separated Twitch usernames allowed to trigger !#override_* commands (case-insensitive)
 AdminUsers = patesz_3,vedal987
+# Comma-separated usernames protected from kick_player in addition to the active character & channel owner
+ProtectedUsers = vedal987
+
+### Debug Options
+# 0 = disabled (default), 1 = inspect hovered UI widgets on left-click while paused
+DebugWidgetInspector = 0
 ```
 ---
 

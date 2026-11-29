@@ -12,8 +12,15 @@ namespace MemoryHelpers
     // Find any active Object/Widget by its string name
     inline SDK::UObject* FindObjectByName(const std::string& ObjectName, bool bRequireTransient = false)
     {
-        for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
+        if (!SDK::UObject::GObjects)
+            return nullptr;
+
+        const int initialCount = SDK::UObject::GObjects->Num();
+        for (int i = initialCount - 1; i >= 0; --i)
         {
+            if (i >= SDK::UObject::GObjects->Num())
+                break;
+
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
             int32_t d; float df;
             if (!Obj || !SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
@@ -39,15 +46,26 @@ namespace MemoryHelpers
     // Find any Blueprint Function in memory by its string name
     inline SDK::UFunction* FindFunctionByName(const std::string& FunctionName)
     {
+        if (!SDK::UObject::GObjects)
+            return nullptr;
+
         // Functions are loaded early, so we sweep forward!
-        for (int i = 0; i < SDK::UObject::GObjects->Num(); ++i)
+        const int numObjects = SDK::UObject::GObjects->Num();
+        for (int i = 0; i < numObjects; ++i)
         {
+            if (i >= SDK::UObject::GObjects->Num())
+                break;
+
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            if (!Obj) 
+            int32_t d; float df;
+            if (!Obj || !SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
+                continue;
+
+            if (!Obj->IsA(SDK::UFunction::StaticClass()))
                 continue;
 
             std::string fullName = Obj->GetFullName();
-            if (fullName.find("Function") != std::string::npos && fullName.find(FunctionName) != std::string::npos)
+            if (fullName.find(FunctionName) != std::string::npos)
             {
                 return static_cast<SDK::UFunction*>(Obj);
             }

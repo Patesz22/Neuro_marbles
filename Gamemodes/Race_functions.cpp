@@ -1,136 +1,371 @@
 #include "Race.h"
 #include "../main.h"
+#include <cwchar>
 
 namespace Mode_Race
 {
-    volatile bool ShouldClickStart = false;
-    volatile bool ClickAcknowledged = false;
-    volatile bool MatchIDIntercepted = false;
-    bool bIsMenuHooked = false;
-    bool bIsHeartbeatHooked = false;
-
-    typedef void(__fastcall* tProcessEvent)(const SDK::UObject*, SDK::UFunction*, void*);
-    tProcessEvent OriginalProcessEvent = nullptr;
-
-    void __fastcall Hooked_ProcessEvent(const SDK::UObject* pThis, SDK::UFunction* Function, void* Parms)
+    namespace
     {
-        if (ShouldClickStart)
+        template <typename T>
+        struct CachedUObject
         {
-            ShouldClickStart = false;
+            T* Ptr = nullptr;
+            int32_t Index = -1;
 
-            SDK::UW_RaceUserFacingExperience_C* RaceMenu = nullptr;
-            for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
+            void Reset()
             {
-                SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-                int32_t d; float df;
+                Ptr = nullptr;
+                Index = -1;
+            }
 
-                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
-                    continue;
-
-                if (Obj->IsA(SDK::UW_RaceUserFacingExperience_C::StaticClass()) && !Obj->IsDefaultObject())
+            void Store(T* obj)
+            {
+                if (obj)
                 {
-                    if (Obj->GetFullName().find("Transient") != std::string::npos)
+                    Ptr = obj;
+                    Index = obj->Index;
+                }
+                else
+                {
+                    Reset();
+                }
+            }
+
+            T* GetIfValid()
+            {
+                if (!Ptr || Index < 0 || !SDK::UObject::GObjects)
+                {
+                    Reset();
+                    return nullptr;
+                }
+
+                if (Index >= SDK::UObject::GObjects->Num())
+                {
+                    Reset();
+                    return nullptr;
+                }
+
+                SDK::UObject* liveObj = SDK::UObject::GObjects->GetByIndex(Index);
+                if (liveObj != static_cast<SDK::UObject*>(Ptr))
+                {
+                    Reset();
+                    return nullptr;
+                }
+
+                int32_t d = 0;
+                float df = 0.0f;
+                if (!MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(liveObj), &d, &df) ||
+                    liveObj->IsDefaultObject() ||
+                    !liveObj->IsA(T::StaticClass()))
+                {
+                    Reset();
+                    return nullptr;
+                }
+
+                return Ptr;
+            }
+        };
+
+        CachedUObject<SDK::AMarbleRaceHUDY2> g_CachedHUD;
+        CachedUObject<SDK::UTopRacePositionsWidgetY2> g_CachedTopPositionsHUD;
+        CachedUObject<SDK::URaceResultsWidgetY2> g_CachedResultsWidget;
+        int g_ResultsScrollIndex = 0;
+
+        SDK::APlayerController* GetLocalPlayerController()
+        {
+            SDK::UWorld* World = SDK::UWorld::GetWorld();
+            int32_t d = 0;
+            float df = 0.0f;
+            if (World && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(World), &d, &df))
+            {
+                SDK::UGameInstance* GameInstance = World->OwningGameInstance;
+                if (GameInstance && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(GameInstance), &d, &df))
+                {
+                    if (GameInstance->LocalPlayers.Num() > 0)
                     {
-                        RaceMenu = static_cast<SDK::UW_RaceUserFacingExperience_C*>(Obj);
-                        break;
+                        SDK::ULocalPlayer* LocalPlayer = GameInstance->LocalPlayers[0];
+                        if (LocalPlayer && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(LocalPlayer), &d, &df))
+                        {
+                            SDK::APlayerController* PC = LocalPlayer->PlayerController;
+                            if (PC &&
+                                MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(PC), &d, &df) &&
+                                !PC->IsDefaultObject() &&
+                                PC->IsA(SDK::APlayerController::StaticClass()))
+                            {
+                                return PC;
+                            }
+                        }
                     }
                 }
             }
 
-            if (RaceMenu && RaceMenu->StartButton)
+            if (!SDK::UObject::GObjects)
+                return nullptr;
+
+            const int initialCount = SDK::UObject::GObjects->Num();
+            for (int i = initialCount - 1; i >= 0; --i)
             {
-                SDK::UFunction* BlueprintClickEvent = SDK::UObject::FindObject<SDK::UFunction>("Function W_RaceUserFacingExperience.W_RaceUserFacingExperience_C.BndEvt__W_RaceUserFacingExperience_StartButton_K2Node_ComponentBoundEvent_6_CommonButtonBaseClicked__DelegateSignature");
+                if (i >= SDK::UObject::GObjects->Num())
+                    break;
 
-                if (BlueprintClickEvent && OriginalProcessEvent)
+                SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+                    continue;
+
+                if (Obj->IsA(SDK::APlayerController::StaticClass()))
                 {
-                    struct FClickParams { void* Button; };
-                    FClickParams Params;
-                    Params.Button = RaceMenu->StartButton;
-
-                    printf("[Action Function]: Hooked_ProcessEvent injecting blueprint...\n");
-                    OriginalProcessEvent(RaceMenu, BlueprintClickEvent, &Params);
-                    ClickAcknowledged = true;
+                    return static_cast<SDK::APlayerController*>(Obj);
                 }
             }
+
+            return nullptr;
         }
 
-        if (OriginalProcessEvent)
+        SDK::AMarbleRaceHUDY2* GetActiveMarbleHUD()
         {
-            OriginalProcessEvent(pThis, Function, Parms);
+            int32_t d = 0;
+            float df = 0.0f;
+
+            if (SDK::APlayerController* PC = GetLocalPlayerController())
+            {
+                SDK::AHUD* Hud = PC->MyHUD;
+                if (Hud &&
+                    MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Hud), &d, &df) &&
+                    !Hud->IsDefaultObject() &&
+                    Hud->IsA(SDK::AMarbleRaceHUDY2::StaticClass()))
+                {
+                    auto* MarbleHud = static_cast<SDK::AMarbleRaceHUDY2*>(Hud);
+                    g_CachedHUD.Store(MarbleHud);
+                    return MarbleHud;
+                }
+            }
+
+            if (SDK::AMarbleRaceHUDY2* Cached = g_CachedHUD.GetIfValid())
+            {
+                return Cached;
+            }
+
+            if (!SDK::UObject::GObjects)
+                return nullptr;
+
+            const int initialCount = SDK::UObject::GObjects->Num();
+            for (int i = initialCount - 1; i >= 0; --i)
+            {
+                if (i >= SDK::UObject::GObjects->Num())
+                    break;
+
+                SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+                    continue;
+
+                if (!Obj->IsA(SDK::AMarbleRaceHUDY2::StaticClass()))
+                    continue;
+
+                std::string objName = Obj->GetName();
+                if (objName.find("TRASH") != std::string::npos ||
+                    objName.find("Default__") != std::string::npos ||
+                    objName.find("REINST") != std::string::npos)
+                {
+                    continue;
+                }
+
+                auto* HUD = static_cast<SDK::AMarbleRaceHUDY2*>(Obj);
+                g_CachedHUD.Store(HUD);
+                return HUD;
+            }
+
+            return nullptr;
+        }
+
+        SDK::URaceResultsWidgetY2* GetActiveRaceResultsWidget()
+        {
+            int32_t d = 0;
+            float df = 0.0f;
+
+            if (SDK::URaceResultsWidgetY2* Cached = g_CachedResultsWidget.GetIfValid())
+            {
+                if (Cached->RaceResultsListView &&
+                    MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Cached->RaceResultsListView), &d, &df))
+                {
+                    return Cached;
+                }
+                g_CachedResultsWidget.Reset();
+            }
+
+            if (!SDK::UObject::GObjects)
+                return nullptr;
+
+            const int initialCount = SDK::UObject::GObjects->Num();
+            for (int i = initialCount - 1; i >= 0; --i)
+            {
+                if (i >= SDK::UObject::GObjects->Num())
+                    break;
+
+                SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+                    continue;
+
+                if (!Obj->IsA(SDK::URaceResultsWidgetY2::StaticClass()))
+                    continue;
+
+                if (Obj->GetFullName().find("Transient") != std::string::npos)
+                {
+                    auto* resultsWidget = static_cast<SDK::URaceResultsWidgetY2*>(Obj);
+                    if (resultsWidget->RaceResultsListView &&
+                        MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(resultsWidget->RaceResultsListView), &d, &df))
+                    {
+                        g_CachedResultsWidget.Store(resultsWidget);
+                        return resultsWidget;
+                    }
+                }
+            }
+
+            return nullptr;
+        }
+
+        SDK::UTopRacePositionsWidgetY2* GetActiveTopPositionsHUD()
+        {
+            int32_t d = 0;
+            float df = 0.0f;
+
+            if (SDK::UTopRacePositionsWidgetY2* Cached = g_CachedTopPositionsHUD.GetIfValid())
+            {
+                if (Cached->PositionsPanel &&
+                    MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Cached->PositionsPanel), &d, &df))
+                {
+                    return Cached;
+                }
+                g_CachedTopPositionsHUD.Reset();
+            }
+
+            if (!SDK::UObject::GObjects)
+                return nullptr;
+
+            const int initialCount = SDK::UObject::GObjects->Num();
+            for (int i = initialCount - 1; i >= 0; --i)
+            {
+                if (i >= SDK::UObject::GObjects->Num())
+                    break;
+
+                SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+                    continue;
+
+                if (!Obj->IsA(SDK::UTopRacePositionsWidgetY2::StaticClass()))
+                    continue;
+
+                if (Obj->GetFullName().find("Transient") != std::string::npos)
+                {
+                    auto* TopPositionsHUD = static_cast<SDK::UTopRacePositionsWidgetY2*>(Obj);
+                    if (TopPositionsHUD->PositionsPanel &&
+                        MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(TopPositionsHUD->PositionsPanel), &d, &df))
+                    {
+                        g_CachedTopPositionsHUD.Store(TopPositionsHUD);
+                        return TopPositionsHUD;
+                    }
+                }
+            }
+
+            return nullptr;
+        }
+
+        std::string ExtractMarbleNameUtf8(SDK::AMarble* Marble)
+        {
+            if (!Marble)
+                return "";
+
+            int32_t d = 0;
+            float df = 0.0f;
+            if (!MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Marble), &d, &df))
+                return "";
+
+            if (Marble->PlayerState && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Marble->PlayerState), &d, &df))
+            {
+                SDK::FString fName = Marble->PlayerState->GetPlayerName();
+                std::string cleanName = CleanPlayerNameUtf8(fName.ToWString());
+                if (!cleanName.empty())
+                    return cleanName;
+            }
+
+            if (Marble->_Username.IsValid())
+            {
+                std::string cleanName = CleanPlayerNameUtf8(Marble->_Username.ToWString());
+                if (!cleanName.empty())
+                    return cleanName;
+            }
+
+            return "";
         }
     }
 
+    void ResetCachedRacePointers()
+    {
+        g_CachedHUD.Reset();
+        g_CachedTopPositionsHUD.Reset();
+        g_CachedResultsWidget.Reset();
+        g_ResultsScrollIndex = 0;
+    }
 
     bool StartRaceMatch()
     {
-        SDK::UW_RaceUserFacingExperience_C* RaceMenu = nullptr;
-        SDK::APlayerController* HeartbeatController = nullptr;
+        if (!SDK::UObject::GObjects)
+            return false;
 
-        for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
+        SDK::UW_RaceUserFacingExperience_C* RaceMenu = nullptr;
+
+        const int initialCount = SDK::UObject::GObjects->Num();
+        for (int i = initialCount - 1; i >= 0; --i)
         {
+            if (i >= SDK::UObject::GObjects->Num())
+                break;
+
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t dummy; float dummyF;
+            int32_t dummy = 0; float dummyF = 0.0f;
             if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &dummy, &dummyF))
                 continue;
 
-            if (!RaceMenu && Obj->IsA(SDK::UW_RaceUserFacingExperience_C::StaticClass()) && !Obj->IsDefaultObject())
+            if (Obj->IsA(SDK::UW_RaceUserFacingExperience_C::StaticClass()) && !Obj->IsDefaultObject())
             {
                 if (Obj->GetFullName().find("Transient") != std::string::npos)
                 {
                     RaceMenu = static_cast<SDK::UW_RaceUserFacingExperience_C*>(Obj);
+                    break;
                 }
             }
-            else if (!HeartbeatController && Obj->IsA(SDK::APlayerController::StaticClass()) && !Obj->IsDefaultObject())
-            {
-                HeartbeatController = static_cast<SDK::APlayerController*>(Obj);
-            }
-
-            if (RaceMenu && HeartbeatController) 
-                break;
         }
 
-        if (!RaceMenu || !HeartbeatController)
+        int32_t btnD = 0; float btnF = 0.0f;
+        if (!RaceMenu || !RaceMenu->StartButton ||
+            !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(RaceMenu->StartButton), &btnD, &btnF))
         {
-            printf("[Action Function]: Could not find Menu or PlayerController.\n");
+            Logger::Printf("[Action Function]: Could not find RaceMenu or StartButton.\n");
             return false;
         }
 
-        if (!bIsMenuHooked)
+        SDK::UFunction* BlueprintClickEvent = SDK::UObject::FindObject<SDK::UFunction>(
+            "Function W_RaceUserFacingExperience.W_RaceUserFacingExperience_C.BndEvt__W_RaceUserFacingExperience_StartButton_K2Node_ComponentBoundEvent_6_CommonButtonBaseClicked__DelegateSignature");
+
+        if (!BlueprintClickEvent)
         {
-            void** VTable = *(void***)RaceMenu;
-            OriginalProcessEvent = (tProcessEvent)VTable[SDK::Offsets::ProcessEventIdx];
-
-            DWORD oldProtect;
-            VirtualProtect(&VTable[SDK::Offsets::ProcessEventIdx], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect);
-            VTable[SDK::Offsets::ProcessEventIdx] = &Hooked_ProcessEvent;
-            VirtualProtect(&VTable[SDK::Offsets::ProcessEventIdx], sizeof(void*), oldProtect, &oldProtect);
-
-            bIsMenuHooked = true;
-            printf("[Action Function]: VTable Hook successfully installed into Race Menu.\n");
+            Logger::Printf("[Action Function]: Could not find StartButton BlueprintClickEvent.\n");
+            return false;
         }
 
-        if (!bIsHeartbeatHooked)
-        {
-            void** VTable = *(void***)HeartbeatController;
-            DWORD oldProtect;
-            VirtualProtect(&VTable[SDK::Offsets::ProcessEventIdx], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect);
-            VTable[SDK::Offsets::ProcessEventIdx] = &Hooked_ProcessEvent;
-            VirtualProtect(&VTable[SDK::Offsets::ProcessEventIdx], sizeof(void*), oldProtect, &oldProtect);
+        struct FClickParams { void* Button; };
+        FClickParams Params{ RaceMenu->StartButton };
 
-            bIsHeartbeatHooked = true;
-            printf("[Action Function]: VTable Hook successfully installed into Player Controller.\n");
-        }
-
-        ShouldClickStart = true;
-        ClickAcknowledged = false;
-
+        Logger::Printf("[Action Function]: Triggering StartRaceMatch on GameThread...\n");
+        GameThreadHook::CallOriginalProcessEvent(RaceMenu, BlueprintClickEvent, &Params);
         return true;
     }
 
     bool PressInGameButton(const std::string& buttonName)
     {
+        if (!SDK::UObject::GObjects)
+            return false;
+
         bool bClickedAtLeastOne = false;
-        int initialObjectCount = SDK::UObject::GObjects->Num();
+        const int initialObjectCount = SDK::UObject::GObjects->Num();
 
         for (int i = initialObjectCount - 1; i >= 0; --i)
         {
@@ -138,12 +373,12 @@ namespace Mode_Race
                 break;
 
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t d; float df;
+            int32_t d = 0; float df = 0.0f;
 
             if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
                 continue;
 
-            if (Obj->IsDefaultObject())
+            if (Obj->IsDefaultObject() || !Obj->IsA(SDK::UW_MOSButton_Small_C::StaticClass()))
                 continue;
 
             // Skip garbage collected items
@@ -155,26 +390,22 @@ namespace Mode_Race
                 continue;
             }
 
-            if (Obj->IsA(SDK::UW_MOSButton_Small_C::StaticClass()))
+            std::string fullName = Obj->GetFullName();
+
+            // Loose matching: As long as it's the right button inside the Race Form
+            if (fullName.find(buttonName) != std::string::npos &&
+                fullName.find("RaceFormWidget") != std::string::npos)
             {
-                std::string fullName = Obj->GetFullName();
+                SDK::UW_MOSButton_Small_C* JoinBtn = static_cast<SDK::UW_MOSButton_Small_C*>(Obj);
 
-                // Loose matching: As long as it's the right button inside the Race Form
-                if (fullName.find(buttonName) != std::string::npos &&
-                    fullName.find("RaceFormWidget") != std::string::npos)
-                {
-                    SDK::UW_MOSButton_Small_C* JoinBtn = static_cast<SDK::UW_MOSButton_Small_C*>(Obj);
+                Logger::Printf("[Action Function]: Forcing click on: %s\n", fullName.c_str());
 
-                    printf("[Action Function]: Forcing click on: %s\n", fullName.c_str());
+                // Click it!
+                JoinBtn->HandleButtonPressed();
+                JoinBtn->HandleButtonClicked();
+                JoinBtn->HandleButtonReleased();
 
-                    // Click it!
-                    JoinBtn->HandleButtonPressed();
-                    JoinBtn->HandleButtonClicked();
-                    JoinBtn->HandleButtonReleased();
-
-                    bClickedAtLeastOne = true;
-
-                }
+                bClickedAtLeastOne = true;
             }
         }
 
@@ -183,53 +414,40 @@ namespace Mode_Race
 
     int GetRaceTotalPlayerCount()
     {
-        SDK::UWorld* World = SDK::UWorld::GetWorld();
-
-        if (!World) 
-            return 0;
-
-        SDK::AGameModeBase* CurrentGameMode = World->AuthorityGameMode;
-        if (CurrentGameMode && CurrentGameMode->IsA(SDK::AMarbleRaceGameMode::StaticClass()))
-        {
-            return static_cast<SDK::AMarbleRaceGameMode*>(CurrentGameMode)->PlayersJoined;
-        }
-        return 0;
+        SDK::AMarbleRaceGameMode* CurrentGameMode = GetMarbleGameMode();
+        return CurrentGameMode ? CurrentGameMode->PlayersJoined : 0;
     }
 
     int GetRaceDeadPlayerCount()
     {
-        SDK::UWorld* World = SDK::UWorld::GetWorld();
-        if (!World) 
-            return 0;
-
-        SDK::AGameModeBase* CurrentGameMode = World->AuthorityGameMode;
-
-        if (CurrentGameMode && CurrentGameMode->IsA(SDK::AMarbleRaceGameMode::StaticClass()))
-        {
-            return static_cast<SDK::AMarbleRaceGameMode*>(CurrentGameMode)->PlayersEliminated;
-        }
-        return 0;
+        SDK::AMarbleRaceGameMode* CurrentGameMode = GetMarbleGameMode();
+        return CurrentGameMode ? CurrentGameMode->PlayersEliminated : 0;
     }
 
     int GetRaceFinishedPlayerCount()
     {
-        SDK::UWorld* World = SDK::UWorld::GetWorld();
-        if (!World) return 0;
-        SDK::AGameModeBase* CurrentGameMode = World->AuthorityGameMode;
-        if (CurrentGameMode && CurrentGameMode->IsA(SDK::AMarbleRaceGameMode::StaticClass()))
-        {
-            return static_cast<SDK::AMarbleRaceGameMode*>(CurrentGameMode)->PlayersFinished;
-        }
-        return 0;
+        SDK::AMarbleRaceGameMode* CurrentGameMode = GetMarbleGameMode();
+        return CurrentGameMode ? CurrentGameMode->PlayersFinished : 0;
     }
 
     void ForceProceedToResults()
     {
+        if (!SDK::UObject::GObjects)
+            return;
+
         SDK::URaceWinnerWidgetY2* winnerWidget = nullptr;
-        for (int i = 0; i < SDK::UObject::GObjects->Num(); ++i)
+        const int initialCount = SDK::UObject::GObjects->Num();
+        for (int i = initialCount - 1; i >= 0; --i)
         {
+            if (i >= SDK::UObject::GObjects->Num())
+                break;
+
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            if (Obj && Obj->IsA(SDK::URaceWinnerWidgetY2::StaticClass()) && !Obj->IsDefaultObject())
+            int32_t d = 0; float df = 0.0f;
+            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+                continue;
+
+            if (Obj->IsA(SDK::URaceWinnerWidgetY2::StaticClass()))
             {
                 winnerWidget = static_cast<SDK::URaceWinnerWidgetY2*>(Obj);
                 break;
@@ -238,109 +456,95 @@ namespace Mode_Race
 
         if (winnerWidget)
         {
-            printf("[Action Function]: Forcing game out of 'Awaiting' state and triggering Continue...\n");
+            Logger::Printf("[Action Function]: Forcing game out of 'Awaiting' state and triggering Continue...\n");
             winnerWidget->SetIsAwaitingMatchResults(false);
             winnerWidget->OnContinueButtonClicked();
         }
         else
         {
-            printf("[Action Function]: RaceWinnerWidgetY2 not found in memory.\n");
+            Logger::Printf("[Action Function]: RaceWinnerWidgetY2 not found in memory.\n");
         }
     }
 
     std::vector<RaceResult> ExtractResultsFromListView(int maxPlayersToFetch)
     {
+        if (maxPlayersToFetch <= 0)
+            return {};
+
         std::vector<RaceResult> resultsArray(maxPlayersToFetch);
-        SDK::URaceResultsWidgetY2* resultsWidget = nullptr;
-
-        for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
-        {
-            SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t d; float df;
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
-                continue;
-
-            if (Obj->IsA(SDK::URaceResultsWidgetY2::StaticClass()) && !Obj->IsDefaultObject())
-            {
-                if (Obj->GetFullName().find("Transient") != std::string::npos)
-                {
-                    resultsWidget = static_cast<SDK::URaceResultsWidgetY2*>(Obj);
-                    break;
-                }
-            }
-        }
+        SDK::URaceResultsWidgetY2* resultsWidget = GetActiveRaceResultsWidget();
 
         if (!resultsWidget || !resultsWidget->RaceResultsListView)
         {
-            printf("[Action Function]: Could not find active Race Results Widget.\n");
+            Logger::Printf("[Action Function]: Could not find active Race Results Widget.\n");
             return resultsArray;
         }
 
         auto* listView = resultsWidget->RaceResultsListView;
-        int totalPlayers = listView->ListItems.Num();
+        const int totalPlayers = listView->ListItems.Num();
 
-        for (int i = 0; i < totalPlayers; i++)
+        auto tryReadFStringAt = [](uintptr_t fstringAddr, std::wstring& outStr) -> bool
+        {
+            wchar_t* strPtr = nullptr;
+            int32_t strCount = 0;
+            if (!MemoryHelpers::SafeCopyMemory(&strPtr, reinterpret_cast<void*>(fstringAddr), sizeof(strPtr)))
+                return false;
+            if (!MemoryHelpers::SafeCopyMemory(&strCount, reinterpret_cast<void*>(fstringAddr + sizeof(void*)), sizeof(strCount)))
+                return false;
+
+            if (strPtr == nullptr || strCount <= 1 || strCount > 128)
+                return false;
+
+            wchar_t tempBuffer[128] = { 0 };
+            const size_t charCount = static_cast<size_t>(strCount - 1);
+            const size_t bytesToCopy = charCount * sizeof(wchar_t);
+            if (!MemoryHelpers::SafeCopyMemory(tempBuffer, strPtr, bytesToCopy))
+                return false;
+
+            tempBuffer[charCount] = L'\0';
+            outStr.assign(tempBuffer, wcsnlen(tempBuffer, charCount));
+            return !outStr.empty();
+        };
+
+        for (int i = 0; i < totalPlayers; ++i)
         {
             SDK::UObject* rawItem = listView->ListItems[i];
-            if (!rawItem)
+            int32_t d = 0;
+            float df = 0.0f;
+            if (!rawItem ||
+                !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(rawItem), &d, &df) ||
+                rawItem->IsDefaultObject() ||
+                !rawItem->IsA(SDK::UPlayerRaceResultEntryDataObject::StaticClass()))
+            {
                 continue;
+            }
 
-            uintptr_t baseAddr = reinterpret_cast<uintptr_t>(rawItem);
-            int32_t rank = *reinterpret_cast<int32_t*>(baseAddr + 0xC8);
-            float metricValue = *reinterpret_cast<float*>(baseAddr + 0xCC);
-            int32_t statusFlag = *reinterpret_cast<int32_t*>(baseAddr + 0xF0);
-            int placementIndex = rank - 1;
+            const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(rawItem);
+            int32_t rank = 0;
+            float metricValue = 0.0f;
+            int32_t statusFlag = 0;
 
+            if (!MemoryHelpers::SafeCopyMemory(&rank, reinterpret_cast<void*>(baseAddr + 0xC8), sizeof(rank)) ||
+                !MemoryHelpers::SafeCopyMemory(&metricValue, reinterpret_cast<void*>(baseAddr + 0xCC), sizeof(metricValue)) ||
+                !MemoryHelpers::SafeCopyMemory(&statusFlag, reinterpret_cast<void*>(baseAddr + 0xF0), sizeof(statusFlag)))
+            {
+                continue;
+            }
+
+            const int placementIndex = rank - 1;
             if (placementIndex >= 0 && placementIndex < maxPlayersToFetch)
             {
                 resultsArray[placementIndex].Rank = rank;
+                resultsArray[placementIndex].RaceTime = (statusFlag > 0) ? metricValue : -1.0f;
 
-                if (statusFlag > 0)
-                {
-                    resultsArray[placementIndex].RaceTime = metricValue;
-                    int minutes = static_cast<int>(std::floor(metricValue / 60.0f));
-                    int seconds = static_cast<int>(std::floor(std::fmod(metricValue, 60.0f)));
-                    int milliseconds = static_cast<int>(std::round(std::fmod(metricValue, 1.0f) * 1000.0f));
-                }
-                else
-                {
-                    resultsArray[placementIndex].RaceTime = -1.0f;
-                }
-
-                uintptr_t primaryNameAddr = baseAddr + 0x38;
-                uintptr_t fallbackNameAddr = baseAddr + 0x28;
-                wchar_t* nameData = *reinterpret_cast<wchar_t**>(primaryNameAddr);
-                int32_t nameCount = *reinterpret_cast<int32_t*>(primaryNameAddr + 8);
-                bool bNameFound = false;
-
-                if (nameData != nullptr && nameCount > 0 && nameCount < 100)
-                {
-                    wchar_t tempBuffer[128] = { 0 };
-                    size_t bytesToCopy = (nameCount - 1) * sizeof(wchar_t);
-                    if (MemoryHelpers::SafeCopyMemory(tempBuffer, nameData, bytesToCopy))
-                    {
-                        resultsArray[placementIndex].PlayerName = std::wstring(tempBuffer, nameCount - 1);
-                        bNameFound = true;
-                    }
-                }
-
+                std::wstring playerName;
+                bool bNameFound = tryReadFStringAt(baseAddr + 0x38, playerName);
                 if (!bNameFound)
                 {
-                    wchar_t* fallbackData = *reinterpret_cast<wchar_t**>(fallbackNameAddr);
-                    int32_t fallbackCount = *reinterpret_cast<int32_t*>(fallbackNameAddr + 8);
-                    if (fallbackData != nullptr && fallbackCount > 0 && fallbackCount < 100)
-                    {
-                        wchar_t tempBuffer[128] = { 0 };
-                        size_t bytesToCopy = (fallbackCount - 1) * sizeof(wchar_t);
-                        if (MemoryHelpers::SafeCopyMemory(tempBuffer, fallbackData, bytesToCopy))
-                        {
-                            resultsArray[placementIndex].PlayerName = std::wstring(tempBuffer, fallbackCount - 1);
-                            bNameFound = true;
-                        }
-                    }
+                    bNameFound = tryReadFStringAt(baseAddr + 0x28, playerName);
                 }
 
-                if (!bNameFound) resultsArray[placementIndex].PlayerName = L"Unknown";
+                resultsArray[placementIndex].PlayerName = bNameFound ? std::move(playerName) : L"Unknown";
                 resultsArray[placementIndex].bIsValid = true;
             }
         }
@@ -349,21 +553,23 @@ namespace Mode_Race
 
     std::string ProcessRaceResults(const int playersWanted)
     {
-        // add logging
+        if (playersWanted <= 0)
+            return "[Action Function]: Invalid player count requested.";
+
         std::vector<RaceResult> topPlayers = ExtractResultsFromListView(playersWanted);
-        std::string finalResults = "";
-        printf("\n========== RACE RESULTS ==========\n");
+        std::string finalResults;
+        Logger::Printf("\n========== RACE RESULTS ==========\n");
 
         int validCount = 0;
-        for (int i = 0; i < playersWanted; i++)
+        const int countToCheck = static_cast<int>(topPlayers.size());
+        for (int i = 0; i < countToCheck; ++i)
         {
             if (topPlayers[i].bIsValid)
             {
                 validCount++;
-                std::string playerNameStr;
-                for (wchar_t c : topPlayers[i].PlayerName) {
-                    playerNameStr += static_cast<char>(c);
-                }
+                std::string playerNameStr = CleanPlayerNameUtf8(topPlayers[i].PlayerName);
+                if (playerNameStr.empty())
+                    playerNameStr = "Unknown";
 
                 finalResults.append("#");
                 finalResults.append(std::to_string(topPlayers[i].Rank));
@@ -397,20 +603,41 @@ namespace Mode_Race
 
     void TurnCamera()
     {
+        SDK::APlayerController* playerController = GetLocalPlayerController();
         SDK::APlayerCameraManager* cameraManager = nullptr;
-        for (int i = 0; i < SDK::UObject::GObjects->Num(); ++i)
+        int32_t d = 0; float df = 0.0f;
+
+        if (playerController &&
+            playerController->PlayerCameraManager &&
+            MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(playerController->PlayerCameraManager), &d, &df))
         {
-            SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            if (Obj && Obj->IsA(SDK::APlayerCameraManager::StaticClass()) && !Obj->IsDefaultObject())
+            cameraManager = playerController->PlayerCameraManager;
+        }
+        else if (SDK::UObject::GObjects)
+        {
+            const int initialCount = SDK::UObject::GObjects->Num();
+            for (int i = initialCount - 1; i >= 0; --i)
             {
-                cameraManager = static_cast<SDK::APlayerCameraManager*>(Obj);
-                break;
+                if (i >= SDK::UObject::GObjects->Num())
+                    break;
+
+                SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+                    continue;
+
+                if (Obj->IsA(SDK::APlayerCameraManager::StaticClass()))
+                {
+                    cameraManager = static_cast<SDK::APlayerCameraManager*>(Obj);
+                    break;
+                }
             }
         }
 
-        if (cameraManager && cameraManager->PCOwner)
+        if (cameraManager &&
+            cameraManager->PCOwner &&
+            MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(cameraManager->PCOwner), &d, &df))
         {
-            SDK::APlayerController* playerController = cameraManager->PCOwner;
+            playerController = cameraManager->PCOwner;
             SDK::FRotator currentRot = playerController->K2_GetActorRotation();
 
             currentRot.Pitch = -89.0f;
@@ -423,130 +650,51 @@ namespace Mode_Race
         }
         else
         {
-            printf("[!] Camera Manager or Player Controller not found.\n");
+            Logger::Printf("[!] Camera Manager or Player Controller not found.\n");
         }
     }
 
     bool ClickNextRandomTrack()
     {
-        // Scan backwards to find the live HUD
-        for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
+        SDK::AMarbleRaceHUDY2* HUD = GetActiveMarbleHUD();
+        int32_t d = 0; float df = 0.0f;
+        if (HUD &&
+            HUD->MarbleRaceWidget &&
+            MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(HUD->MarbleRaceWidget), &d, &df))
         {
-            if (i >= SDK::UObject::GObjects->Num())
-                break;
-
-            SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t dummy; float dummyF;
-
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &dummy, &dummyF))
-                continue;
-
-            if (Obj->IsDefaultObject())
-                continue;
-
-            // Ghost Object Filter
-            std::string objName = Obj->GetName();
-            if (objName.find("TRASH") != std::string::npos ||
-                objName.find("Default__") != std::string::npos ||
-                objName.find("REINST") != std::string::npos)
-            {
-                continue;
-            }
-
-            // Find the active HUD
-            if (Obj->IsA(SDK::AMarbleRaceHUDY2::StaticClass()))
-            {
-                SDK::AMarbleRaceHUDY2* HUD = static_cast<SDK::AMarbleRaceHUDY2*>(Obj);
-
-                // Access the HUD's official, verified pointer to the active Race Widget!
-                if (HUD->MarbleRaceWidget)
-                {
-                    printf("[Action Function]: Safely firing Random Track via the HUD! <<\n");
-                    HUD->MarbleRaceWidget->OnRandomTrackButtonClicked();
-
-                    // Return immediately so we don't accidentally double-click!
-                    return true;
-                }
-            }
+            Logger::Printf("[Action Function]: Safely firing Random Track via the HUD! <<\n");
+            HUD->MarbleRaceWidget->OnRandomTrackButtonClicked();
+            return true;
         }
 
-        printf("[Action Function]: Could not find active HUD or MarbleRaceWidget.\n");
+        Logger::Printf("[Action Function]: Could not find active HUD or MarbleRaceWidget.\n");
         return false;
     }
 
     bool ClickReturnToRaceMenu()
     {
-        // Scan backwards to find the live HUD
-        for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
+        SDK::AMarbleRaceHUDY2* HUD = GetActiveMarbleHUD();
+        int32_t d = 0; float df = 0.0f;
+        if (HUD &&
+            HUD->MarbleRaceWidget &&
+            MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(HUD->MarbleRaceWidget), &d, &df))
         {
-            if (i >= SDK::UObject::GObjects->Num())
-                break;
-
-            SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t dummy; float dummyF;
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &dummy, &dummyF))
-                continue;
-
-            if (Obj->IsDefaultObject())
-                continue;
-
-            // Ghost Object Filter
-            std::string objName = Obj->GetName();
-            if (objName.find("TRASH") != std::string::npos ||
-                objName.find("Default__") != std::string::npos ||
-                objName.find("REINST") != std::string::npos)
-            {
-                continue;
-            }
-
-            // Find the active HUD
-            if (Obj->IsA(SDK::AMarbleRaceHUDY2::StaticClass()))
-            {
-                SDK::AMarbleRaceHUDY2* HUD = static_cast<SDK::AMarbleRaceHUDY2*>(Obj);
-
-                // Access the HUD's official, verified pointer to the active Race Widget!
-                if (HUD->MarbleRaceWidget)
-                {
-                    printf("[Action Function]: Safely firing Main Menu via the HUD! <<\n");
-                    HUD->MarbleRaceWidget->OnMainMenuButtonClicked();
-
-                    // Return immediately so we don't accidentally double-click!
-                    return true;
-                }
-            }
+            Logger::Printf("[Action Function]: Safely firing Main Menu via the HUD! <<\n");
+            HUD->MarbleRaceWidget->OnMainMenuButtonClicked();
+            return true;
         }
 
-        printf("[Action Function]: Could not find active HUD or MarbleRaceWidget.\n");
+        Logger::Printf("[Action Function]: Could not find active HUD or MarbleRaceWidget.\n");
         return false;
     }
 
     std::vector<RaceResult> ExtractLiveScoreboard(int maxPlayersToFetch)
     {
         std::vector<RaceResult> liveResults;
-        SDK::UTopRacePositionsWidgetY2* TopPositionsHUD = nullptr;
+        if (maxPlayersToFetch <= 0)
+            return liveResults;
 
-        // Find the Live Race HUD
-        for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
-        {
-            SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t dummy; float dummyF;
-
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &dummy, &dummyF))
-                continue;
-
-            if (Obj->IsDefaultObject())
-                continue;
-
-            if (Obj->IsA(SDK::UTopRacePositionsWidgetY2::StaticClass()))
-            {
-                if (Obj->GetFullName().find("Transient") != std::string::npos)
-                {
-                    TopPositionsHUD = static_cast<SDK::UTopRacePositionsWidgetY2*>(Obj);
-                    break;
-                }
-            }
-        }
-
+        SDK::UTopRacePositionsWidgetY2* TopPositionsHUD = GetActiveTopPositionsHUD();
         if (!TopPositionsHUD || !TopPositionsHUD->PositionsPanel)
         {
             return liveResults;
@@ -554,24 +702,30 @@ namespace Mode_Race
 
         // Extract from the Vertical Box
         // UVerticalBox inherits from UPanelWidget, which contains the children array.
-        int childCount = TopPositionsHUD->PositionsPanel->GetChildrenCount();
-        int fetchCount = (maxPlayersToFetch < childCount) ? maxPlayersToFetch : childCount;
+        const int childCount = TopPositionsHUD->PositionsPanel->GetChildrenCount();
+        const int fetchCount = (maxPlayersToFetch < childCount) ? maxPlayersToFetch : childCount;
 
-        for (int i = 0; i < fetchCount; i++)
+        for (int i = 0; i < fetchCount; ++i)
         {
             // Get the raw child widget from the UI slot
             SDK::UWidget* rawChild = TopPositionsHUD->PositionsPanel->GetChildAt(i);
-            if (!rawChild || !rawChild->IsA(SDK::UTopRacePositionEntryWidgetY2::StaticClass()))
+            int32_t d = 0; float df = 0.0f;
+            if (!rawChild ||
+                !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(rawChild), &d, &df) ||
+                !rawChild->IsA(SDK::UTopRacePositionEntryWidgetY2::StaticClass()))
+            {
                 continue;
+            }
 
-            // Cast it to the Entry Widget you dumped
+            // Cast it to the Entry Widget
             SDK::UTopRacePositionEntryWidgetY2* Entry = static_cast<SDK::UTopRacePositionEntryWidgetY2*>(rawChild);
 
             RaceResult result;
             result.Rank = i + 1; // 0th index is 1st place, 1st index is 2nd place, etc.
             result.bIsValid = true;
 
-            if (Entry->PlayerNameTextBlock)
+            if (Entry->PlayerNameTextBlock &&
+                MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Entry->PlayerNameTextBlock), &d, &df))
             {
                 // Get the raw FText from the UI element
                 // (UCommonTextBlock inherits GetText() from UTextBlock)
@@ -596,124 +750,79 @@ namespace Mode_Race
 
     bool AutoScrollRaceResults(int searchTick)
     {
-        SDK::URaceResultsWidgetY2* resultsWidget = nullptr;
+        if (searchTick % 20 != 0)
+            return false;
 
-        // Find the Live Results HUD
-        for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
-        {
-            SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t d; float df;
-
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
-                continue;
-
-            if (Obj->IsDefaultObject())
-                continue;
-
-            if (Obj->IsA(SDK::URaceResultsWidgetY2::StaticClass()))
-            {
-                if (Obj->GetFullName().find("Transient") != std::string::npos)
-                {
-                    resultsWidget = static_cast<SDK::URaceResultsWidgetY2*>(Obj);
-                    break;
-                }
-            }
-        }
-
+        SDK::URaceResultsWidgetY2* resultsWidget = GetActiveRaceResultsWidget();
         if (!resultsWidget || !resultsWidget->RaceResultsListView)
             return false;
 
-        if (searchTick % 20 == 0)
+        const int totalItems = resultsWidget->RaceResultsListView->ListItems.Num();
+        if (totalItems > 0)
         {
-            static int currentItemIndex = 0;
-            int totalItems = resultsWidget->RaceResultsListView->ListItems.Num();
+            if (g_ResultsScrollIndex >= totalItems || g_ResultsScrollIndex < 0)
+                g_ResultsScrollIndex = 0;
 
-            if (totalItems > 0)
+            // Bring the next item into view
+            resultsWidget->RaceResultsListView->ScrollIndexIntoView(g_ResultsScrollIndex);
+
+            g_ResultsScrollIndex++;
+
+            // Loop back to the top when it reaches the bottom
+            if (g_ResultsScrollIndex >= totalItems)
             {
-                // Bring the next item into view
-                resultsWidget->RaceResultsListView->ScrollIndexIntoView(currentItemIndex);
-
-                currentItemIndex++;
-
-                // Loop back to the top when it reaches the bottom
-                if (currentItemIndex >= totalItems)
-                {
-                    currentItemIndex = 0;
-                }
+                g_ResultsScrollIndex = 0;
             }
-            return true;
         }
-
-        return false;
+        return true;
     }
 
 
     std::string GetFirstPlaceFinishedPlayer()
     {
         // Get the GameMode
-        SDK::AMarbleRaceGameMode* GameMode = GetMarbleGameMode(); // Uses your helper from earlier
+        SDK::AMarbleRaceGameMode* GameMode = GetMarbleGameMode();
         if (!GameMode) return "";
 
         // Ask the Engine for the finished marble at position 1
         SDK::AMarble* FirstPlaceMarble = GameMode->FindMarbleAtPosition(1);
-
-        if (FirstPlaceMarble)
-        {
-            // Read from the persistent APlayerState (Safest)
-            if (FirstPlaceMarble->PlayerState)
-            {
-                SDK::FString fName = FirstPlaceMarble->PlayerState->GetPlayerName();
-                std::wstring wName = fName.ToWString();
-                std::string cleanName = "";
-
-                for (wchar_t c : wName)
-                {
-                    if (c >= 32 && c <= 126) cleanName += static_cast<char>(c);
-                }
-
-                if (!cleanName.empty())
-                {
-                    return cleanName;
-                }
-            }
-
-            // Fallback to the raw internal _Username variable
-            if (FirstPlaceMarble->_Username.IsValid())
-            {
-                std::wstring wName = FirstPlaceMarble->_Username.ToWString();
-                std::string cleanName = "";
-
-                for (wchar_t c : wName)
-                {
-                    if (c >= 32 && c <= 126) cleanName += static_cast<char>(c);
-                }
-
-                if (!cleanName.empty())
-                {
-                    return cleanName;
-                }
-            }
-        }
-
-        // Return empty if the race isn't over yet, or no one has finished
-        return "";
+        return ExtractMarbleNameUtf8(FirstPlaceMarble);
     }
 
     SDK::AMarbleRaceGameMode* GetMarbleGameMode()
     {
-        // Scan backwards for the active GameMode
-        for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
+        int32_t d = 0;
+        float df = 0.0f;
+
+        // Fast-path via UWorld -> AuthorityGameMode
+        SDK::UWorld* World = SDK::UWorld::GetWorld();
+        if (World && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(World), &d, &df))
+        {
+            SDK::AGameModeBase* CurrentGameMode = World->AuthorityGameMode;
+            if (CurrentGameMode &&
+                MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(CurrentGameMode), &d, &df) &&
+                !CurrentGameMode->IsDefaultObject() &&
+                CurrentGameMode->IsA(SDK::AMarbleRaceGameMode::StaticClass()))
+            {
+                return static_cast<SDK::AMarbleRaceGameMode*>(CurrentGameMode);
+            }
+        }
+
+        if (!SDK::UObject::GObjects)
+            return nullptr;
+
+        // Fallback: scan backwards for the active GameMode
+        const int initialCount = SDK::UObject::GObjects->Num();
+        for (int i = initialCount - 1; i >= 0; --i)
         {
             if (i >= SDK::UObject::GObjects->Num())
                 break;
 
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t d; float df;
-
             if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
                 continue;
 
-            if (Obj->IsA(SDK::AMarbleRaceGameMode::StaticClass()) && !Obj->IsDefaultObject())
+            if (!Obj->IsDefaultObject() && Obj->IsA(SDK::AMarbleRaceGameMode::StaticClass()))
             {
                 return static_cast<SDK::AMarbleRaceGameMode*>(Obj);
             }
@@ -724,123 +833,80 @@ namespace Mode_Race
 
     bool IsRaceJoinable()
     {
-        // Scan backwards to find the active GameMode
-        for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
-        {
-            if (i >= SDK::UObject::GObjects->Num())
-                break;
-
-            SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t d; float df;
-
-            // Memory safety check
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
-                continue;
-
-            if (Obj->IsDefaultObject())
-                continue;
-
-            // Find the specific Marbles Game Mode
-            if (Obj->IsA(SDK::AMarbleRaceGameMode::StaticClass()))
-            {
-                SDK::AMarbleRaceGameMode* GameMode = static_cast<SDK::AMarbleRaceGameMode*>(Obj);
-
-                // This is false during the Map Intro, and flips to true the moment the intro ends
-                return GameMode->bCanJoinRace;
-            }
-        }
-
-        // Return false if the Game Mode hasn't loaded into memory yet
-        return false;
+        SDK::AMarbleRaceGameMode* GameMode = GetMarbleGameMode();
+        return GameMode ? GameMode->bCanJoinRace : false;
     }
 
     std::string GetSpectatedPlayerName()
     {
-        // Scan memory for the Local Player Controller
-        for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
+        SDK::APlayerController* PC = GetLocalPlayerController();
+        if (!PC)
+            return "";
+
+        // Ask the Engine which Actor the camera is currently attached to!
+        SDK::AActor* ViewTarget = PC->GetViewTarget();
+        int32_t d = 0; float df = 0.0f;
+        if (ViewTarget &&
+            MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(ViewTarget), &d, &df) &&
+            ViewTarget->IsA(SDK::AMarble::StaticClass()))
         {
-            if (i >= SDK::UObject::GObjects->Num())
-                break;
-
-            SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t d; float df;
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
-                continue;
-
-            if (Obj->IsDefaultObject())
-                continue;
-
-            if (Obj->IsA(SDK::APlayerController::StaticClass()))
-            {
-                SDK::APlayerController* PC = static_cast<SDK::APlayerController*>(Obj);
-
-                // Ask the Engine which Actor the camera is currently attached to!
-                SDK::AActor* ViewTarget = PC->GetViewTarget();
-
-                if (ViewTarget && ViewTarget->IsA(SDK::AMarble::StaticClass()))
-                {
-                    SDK::AMarble* SpectatedMarble = static_cast<SDK::AMarble*>(ViewTarget);
-
-                    if (SpectatedMarble->PlayerState)
-                    {
-                        SDK::FString fName = SpectatedMarble->PlayerState->GetPlayerName();
-                        std::wstring wName = fName.ToWString();
-                        std::string cleanName = "";
-
-                        for (wchar_t c : wName)
-                        {
-                            if (c >= 32 && c <= 126) cleanName += static_cast<char>(c);
-                        }
-
-                        if (!cleanName.empty())
-                            return cleanName;
-                    }
-
-                    // Fallback: If PlayerState is missing, check the internal _Username we found earlier
-                    if (SpectatedMarble->_Username.IsValid())
-                    {
-                        std::wstring wName = SpectatedMarble->_Username.ToWString();
-                        std::string cleanName = "";
-
-                        for (wchar_t c : wName)
-                        {
-                            if (c >= 32 && c <= 126) cleanName += static_cast<char>(c);
-                        }
-
-                        return cleanName;
-                    }
-                }
-            }
+            return ExtractMarbleNameUtf8(static_cast<SDK::AMarble*>(ViewTarget));
         }
 
         return "";
     }
 
-    std::string GetJoinedPlayers(int amount)
+    std::string GetJoinedPlayers(int amount, bool* outSuccess)
     {
+        if (outSuccess) *outSuccess = false;
+
         if (amount <= 0) 
             return "Invalid amount requested.";
 
         if (amount > 1000) amount = 1000;
 
         SDK::AMOSGameState* ActiveGameState = nullptr;
+        int32_t d = 0; float df = 0.0f;
 
-        // Find the active Game State
-        for (int i = 0; i < SDK::UObject::GObjects->Num(); ++i)
+        // Fast-path via UWorld -> GameState
+        SDK::UWorld* World = SDK::UWorld::GetWorld();
+        if (World && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(World), &d, &df))
         {
-            SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            if (!Obj)
-                continue;
-
-            if (!Obj->IsDefaultObject() && Obj->IsA(SDK::AMOSGameState::StaticClass()))
+            SDK::AGameStateBase* GS = World->GameState;
+            if (GS &&
+                MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(GS), &d, &df) &&
+                !GS->IsDefaultObject() &&
+                GS->IsA(SDK::AMOSGameState::StaticClass()))
             {
-                ActiveGameState = static_cast<SDK::AMOSGameState*>(Obj);
-                break; // Found it! Stop searching.
+                ActiveGameState = static_cast<SDK::AMOSGameState*>(GS);
+            }
+        }
+
+        // Fallback: scan GObjects backwards
+        if (!ActiveGameState && SDK::UObject::GObjects)
+        {
+            const int initialCount = SDK::UObject::GObjects->Num();
+            for (int i = initialCount - 1; i >= 0; --i)
+            {
+                if (i >= SDK::UObject::GObjects->Num())
+                    break;
+
+                SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
+                    continue;
+
+                if (!Obj->IsDefaultObject() && Obj->IsA(SDK::AMOSGameState::StaticClass()))
+                {
+                    ActiveGameState = static_cast<SDK::AMOSGameState*>(Obj);
+                    break;
+                }
             }
         }
 
         if (!ActiveGameState) 
             return "Could not find active game state.";
+
+        if (outSuccess) *outSuccess = true;
 
         // Grab the native array of viewers!
         SDK::TArray<SDK::AMOSPlayerState*> ViewersArray = ActiveGameState->GetViewers();
@@ -848,45 +914,50 @@ namespace Mode_Race
         if (ViewersArray.Num() == 0) 
             return "No players have joined the lobby yet.";
 
-        std::string result = "";
-        int limit = amount < ViewersArray.Num() ? amount : ViewersArray.Num();
+        std::string result;
+        const int limit = amount < ViewersArray.Num() ? amount : ViewersArray.Num();
 
         // Iterate through their array
         for (int i = 0; i < limit; ++i)
         {
             SDK::AMOSPlayerState* PlayerState = ViewersArray[i];
-            if (!PlayerState)
+            if (!PlayerState || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(PlayerState), &d, &df))
                 continue;
 
-            // Extract and sanitize the name
-            std::string cleanName = "";
-            SDK::FString ueName = PlayerState->GetPlayerName(); // Assuming standard APlayerState inherited function
-            std::wstring wName = ueName.ToWString();
-
-            for (wchar_t c : wName)
-            {
-                if (c >= 32 && c <= 126) cleanName += static_cast<char>(c);
-            }
+            // Extract and sanitize the name (UTF-8 safe)
+            SDK::FString ueName = PlayerState->GetPlayerName();
+            std::string cleanName = CleanPlayerNameUtf8(ueName.ToWString());
 
             if (!cleanName.empty())
             {
+                if (!result.empty()) result += ", ";
                 result += cleanName;
-                if (i < limit - 1) result += ", ";
             }
         }
 
-        return result;
+        return result.empty() ? "No valid player names found." : result;
     }
 
-    float ApplyGravity(float newGravity)
+    float ApplyGravity(float newGravity, bool* outApplied)
     {
         float oldGravity = -3920.0f; // fallback
+        bool bApplied = false;
 
-        for (int i = 0; i < SDK::UObject::GObjects->Num(); ++i)
+        if (!SDK::UObject::GObjects)
         {
+            if (outApplied) *outApplied = false;
+            return oldGravity;
+        }
+
+        const int numObjects = SDK::UObject::GObjects->Num();
+        for (int i = 0; i < numObjects; ++i)
+        {
+            if (i >= SDK::UObject::GObjects->Num())
+                break;
+
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
 
-            int32_t d; float df;
+            int32_t d = 0; float df = 0.0f;
             if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
                 continue;
 
@@ -895,42 +966,32 @@ namespace Mode_Race
             {
                 SDK::AWorldSettings* WorldSettings = static_cast<SDK::AWorldSettings*>(Obj);
 
-                // Grab the original gravity before overwriting (only if we haven't already modified it)
+                // Grab the original gravity before overwriting
                 oldGravity = WorldSettings->GlobalGravityZ;
 
                 // Apply new gravity
                 WorldSettings->GlobalGravityZ = newGravity;
                 WorldSettings->bGlobalGravitySet = true;
+                bApplied = true;
             }
         }
 
+        if (outApplied) *outApplied = bApplied;
         return oldGravity;
     }
 
     SDK::AMarble* FindMarble(const std::string& targetUsername)
     {
-        SDK::AMarbleRaceGameMode* ActiveGameMode = nullptr;
-
-        for (int i = 0; i < SDK::UObject::GObjects->Num(); ++i)
-        {
-            SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            if (!Obj || Obj->IsDefaultObject()) 
-                continue;
-
-            if (Obj->IsA(SDK::AMarbleRaceGameMode::StaticClass()))
-            {
-                ActiveGameMode = static_cast<SDK::AMarbleRaceGameMode*>(Obj);
-                break;
-            }
-        }
-
+        SDK::AMarbleRaceGameMode* ActiveGameMode = GetMarbleGameMode();
         if (!ActiveGameMode)
         {
             return nullptr; // Race hasn't started or GameMode couldn't be found
         }
 
-        // Convert standard C++ string into a wide string
-        std::wstring wUsername(targetUsername.begin(), targetUsername.end());
+        // Convert UTF-8 string into a wide string
+        std::wstring wUsername = Utf8ToWide(targetUsername);
+        if (wUsername.empty())
+            return nullptr;
 
         // Unreal FString 
         SDK::FString ueUsername(wUsername.c_str());
@@ -939,5 +1000,3 @@ namespace Mode_Race
     }
 
 }
-
-

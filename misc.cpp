@@ -7,6 +7,9 @@ namespace MemoryHelpers
 {
     bool SafeRead4Bytes(uintptr_t address, int32_t* outInt, float* outFloat)
     {
+        if (!address || !outInt || !outFloat)
+            return false;
+
         __try
         {
             *outInt = *reinterpret_cast<int32_t*>(address);
@@ -35,6 +38,51 @@ namespace MemoryHelpers
     }
 };
 
+std::string WideToUtf8(const std::wstring& wide)
+{
+    if (wide.empty())
+        return {};
+
+    const int sizeNeeded = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (sizeNeeded <= 0)
+        return {};
+
+    std::string result(static_cast<size_t>(sizeNeeded), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), result.data(), sizeNeeded, nullptr, nullptr);
+    return result;
+}
+
+std::wstring Utf8ToWide(const std::string& utf8)
+{
+    if (utf8.empty())
+        return {};
+
+    const int sizeNeeded = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (sizeNeeded <= 0)
+        return {};
+
+    std::wstring result(static_cast<size_t>(sizeNeeded), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), result.data(), sizeNeeded);
+    return result;
+}
+
+std::string CleanPlayerNameUtf8(const std::wstring& wide)
+{
+    std::string utf8 = WideToUtf8(wide);
+    std::string cleaned;
+    cleaned.reserve(utf8.size());
+
+    for (unsigned char c : utf8)
+    {
+        if (c >= 0x20 && c != 0x7F)
+        {
+            cleaned.push_back(static_cast<char>(c));
+        }
+    }
+
+    return cleaned;
+}
+
 void PressKey(char key)
 {
     HWND gameWindow = FindWindowA("UnrealWindow", "Marbles On Stream");
@@ -56,30 +104,40 @@ void PressKey(char key)
         Sleep(50); // Important: Give UE's tick rate time to process the Down state
         PostMessage(gameWindow, WM_KEYUP, (WPARAM)key, lParamUp);
 
-        printf("[Action]: Sent UE-Formatted Background Key: %c\n", key);
+        Logger::Printf("[Action]: Sent UE-Formatted Background Key: %c\n", key);
     }
     else
     {
-        printf("[ERROR] Could not find the UnrealWindow!\n");
+        Logger::Printf("[ERROR] Could not find the UnrealWindow!\n");
     }
 }
 
 void InspectUIWidgets()
 {
-    for (int i = 0; i < SDK::UObject::GObjects->Num(); ++i)
+    if (!SDK::UObject::GObjects)
+        return;
+
+    const int numObjects = SDK::UObject::GObjects->Num();
+    for (int i = 0; i < numObjects; ++i)
     {
+        if (i >= SDK::UObject::GObjects->Num())
+            break;
+
         SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-        if (!Obj || Obj->IsDefaultObject()) continue;
+        int32_t d = 0;
+        float df = 0.0f;
+        if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+            continue;
 
         if (Obj->IsA(SDK::UUserWidget::StaticClass()))
         {
             SDK::UUserWidget* Widget = static_cast<SDK::UUserWidget*>(Obj);
 
-            if (Widget->IsHovered())
+            if (Widget->IsVisible() && Widget->IsHovered())
             {
-                printf("\n[UI WIDGET CLICKED]\n");
-                printf("Instance: %s\n", Widget->GetName().c_str());
-                printf("Class:    %s\n", Widget->GetFullName().c_str());
+                Logger::Printf("\n[UI WIDGET CLICKED]\n");
+                Logger::Printf("Instance: %s\n", Widget->GetName().c_str());
+                Logger::Printf("Class:    %s\n", Widget->GetFullName().c_str());
             }
         }
     }

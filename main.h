@@ -26,4 +26,4 @@
 #include "Config/NeuroConfig.h"
 #include "Gamemodes/Race.h"
 #include "FunctionHelpers/DynamicMemory.h"
-
+#include "FunctionHelpers/GameThreadHook.h"

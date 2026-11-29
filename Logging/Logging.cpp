@@ -22,7 +22,11 @@ int Logger::DualStreamBuf::overflow(int c)
 	{
 		std::lock_guard<std::mutex> lock(Logger::logMutex);
 		if (originalBuffer) originalBuffer->sputc(c);
-		if (outFile.is_open()) outFile.put(c);
+		if (outFile.is_open())
+		{
+			outFile.put(c);
+			if (c == '\n') outFile.flush();
+		}
 	}
 	return c;
 }
@@ -50,8 +54,8 @@ int Logger::DualStreamBuf::sync()
 // --- Logger Core Implementation ---
 void Logger::Init()
 {
-	// Create logs directory if it doesn't exist
-	std::filesystem::create_directory("logs");
+	if (logFile.is_open())
+		return;
 
 	// Generate Timestamp (e.g., 2026-07-21_18-30-23)
 	auto now = std::chrono::system_clock::now();
@@ -59,17 +63,26 @@ void Logger::Init()
 	std::tm timeInfo;
 	localtime_s(&timeInfo, &now_c); // Use localtime_s for thread safety on Windows
 
-	std::string logDir = GetConfigString("LogDirectory", "logs/");
+	std::string logDirStr = GetConfigString("LogDirectory", "logs/");
+	if (logDirStr.empty())
+		logDirStr = "logs/";
 
-	if (!logDir.empty() && logDir.back() != '/' && logDir.back() != '\\')
+	std::filesystem::path logDirPath = ResolvePathRelativeToConfig(logDirStr);
+	if (logDirPath.empty())
+		logDirPath = std::filesystem::path("logs");
+
+	std::error_code ec;
+	std::filesystem::create_directories(logDirPath, ec);
+	if (ec)
 	{
-		logDir += "/";
+		std::cerr << "[Logger] Failed to create log directory '" << logDirPath.string() << "': " << ec.message() << "\n";
 	}
 
-	std::stringstream filename;
-	filename << logDir << "Log_" << std::put_time(&timeInfo, "%Y-%m-%d_%H-%M-%S") << ".txt";
+	std::stringstream fileName;
+	fileName << "Log_" << std::put_time(&timeInfo, "%Y-%m-%d_%H-%M-%S") << ".txt";
+	const std::filesystem::path fullLogPath = logDirPath / fileName.str();
 
-	logFile.open(filename.str(), std::ios::out | std::ios::app);
+	logFile.open(fullLogPath, std::ios::out | std::ios::app);
 
 	// 4. Hijack std::cout
 	if (logFile.is_open())
@@ -78,12 +91,18 @@ void Logger::Init()
 		customBuf = new DualStreamBuf(originalCoutBuffer, logFile);
 		std::cout.rdbuf(customBuf);
 
-		std::cout << "[Logger] Initialized successfully. File: " << filename.str() << "\n";
+		std::cout << "[Logger] Initialized successfully. File: " << fullLogPath.string() << "\n";
+	}
+	else
+	{
+		std::cerr << "[Logger] Failed to open log file: " << fullLogPath.string() << "\n";
 	}
 }
 
 void Logger::Shutdown()
 {
+	std::lock_guard<std::mutex> lock(logMutex);
+
 	// Restore original cout buffer so the game doesn't crash on exit
 	if (originalCoutBuffer)
 	{
@@ -99,6 +118,7 @@ void Logger::Shutdown()
 
 	if (logFile.is_open())
 	{
+		logFile.flush();
 		logFile.close();
 	}
 }

@@ -9,6 +9,7 @@
 #include <string>
 #include <queue>
 #include <mutex>
+#include <atomic>
 #include <condition_variable>
 
 #include "json/json.hpp"
@@ -173,12 +174,17 @@ namespace NeuroIXWebsocket
     public:
         virtual ~NeuroGameClient()
         {
-            shutting_down = true;
-            if (connected)
+            stop();
+        }
+
+        void stop()
+        {
+            bool expected = false;
+            if (shutting_down.compare_exchange_strong(expected, true))
             {
                 ws_client.stop();
+                condition.notify_all();
             }
-            condition.notify_all();
         }
 
         NeuroGameClient(const std::string& uri, std::string game_name, std::ostream* output_stream = &std::cout, std::ostream* error_stream = &std::cerr, int timeout = -1, bool retry_on_fail = true)
@@ -195,22 +201,33 @@ namespace NeuroIXWebsocket
         void _connect()
         {
             std::unique_lock<std::mutex> lock(reconnectMutex);
-            if (shutting_down) 
+            if (shutting_down.load())
                 return;
 
             std::string finalUri;
             const char* env_url = std::getenv("NEURO_SDK_WS_URL");
 
-            if (env_url != nullptr && std::string(env_url) != "")
+            if (env_url != nullptr && env_url[0] != '\0')
             {
                 finalUri = std::string(env_url);
                 std::cout << "[DEBUG] Connecting via Environment Variable: " << finalUri << std::endl;
             }
             else
             {
+                const bool useTls = (GetConfigInt("WebSocketTLS1_2", 0) != 0);
                 std::string wsIP = GetConfigString("WebSocketIP", "127.0.0.1");
+                if (wsIP.empty())
+                    wsIP = "127.0.0.1";
+
                 int wsPort = GetConfigInt("WebSocketPort", 8000);
-                finalUri = "ws://" + wsIP + ":" + std::to_string(wsPort);
+                if (wsPort <= 0 || wsPort > 65535)
+                    wsPort = 8000;
+
+                if (wsIP.rfind("ws://", 0) == 0 || wsIP.rfind("wss://", 0) == 0)
+                    finalUri = wsIP + ":" + std::to_string(wsPort);
+                else
+                    finalUri = std::string(useTls ? "wss://" : "ws://") + wsIP + ":" + std::to_string(wsPort);
+
                 std::cout << "[DEBUG] Connecting via Config File: " << finalUri << std::endl;
             }
 
@@ -228,27 +245,27 @@ namespace NeuroIXWebsocket
             // Start the connection in a background thread
             ws_client.start();
 
-            // Wait for the connection to establish
+            // Wait for the connection only when an explicit timeout is requested or retries are disabled
             if (timeout >= 0)
             {
                 bool success = condition.wait_for(lock, std::chrono::seconds(timeout), [this]()
                     {
-                        return connected || connection_failed || shutting_down;
+                        return connected.load() || connection_failed.load() || shutting_down.load();
                     });
 
-                if (!success || connection_failed)
+                if (!success || connection_failed.load())
                 {
                     *error << "Failed to connect to server" << std::endl;
                     throw std::runtime_error("Failed to connect to server");
                 }
             }
-            else
+            else if (!retry_on_fail)
             {
                 condition.wait(lock, [this]()
                     {
-                        return connected || connection_failed || shutting_down;
+                        return connected.load() || connection_failed.load() || shutting_down.load();
                     });
-                if (connection_failed && !retry_on_fail)
+                if (connection_failed.load())
                 {
                     *error << "Failed to connect to server" << std::endl;
                     throw std::runtime_error("Failed to connect to server");
@@ -261,17 +278,6 @@ namespace NeuroIXWebsocket
             nlohmann::json payload;
             payload["game"] = game_name;
             payload["command"] = "startup";
-
-            std::unique_lock<std::mutex> lock(reconnectMutex);
-
-            if (!(connected || shutting_down))
-            {
-                condition.wait(lock, [this]()
-                    {
-                        return connected || shutting_down;
-                    });
-            }
-            lock.unlock();
             send(payload.dump());
         }
 
@@ -297,7 +303,11 @@ namespace NeuroIXWebsocket
                 nlohmann::json action_json;
                 action_json["name"] = action.getName();
                 action_json["description"] = action.getDescription();
-                action_json["schema"] = action.getSchema();
+                const nlohmann::json schema = action.getSchema();
+                if (!schema.is_null() && !schema.empty())
+                {
+                    action_json["schema"] = schema;
+                }
                 payload["data"]["actions"].push_back(action_json);
             }
             send(payload.dump());
@@ -333,10 +343,15 @@ namespace NeuroIXWebsocket
 
         void sendActionResult(const NeuroResponse& neuroAction, bool success, const std::string& message)
         {
+            sendActionResultById(neuroAction.getId(), success, message);
+        }
+
+        void sendActionResultById(const std::string& actionId, bool success, const std::string& message)
+        {
             nlohmann::json payload;
             payload["command"] = "action/result";
             payload["game"] = game_name;
-            payload["data"]["id"] = neuroAction.getId();
+            payload["data"]["id"] = actionId;
             payload["data"]["success"] = success;
             payload["data"]["message"] = message;
             send(payload.dump());
@@ -353,9 +368,9 @@ namespace NeuroIXWebsocket
             {
                 bool success = condition.wait_for(lock, std::chrono::seconds(timeout), [this]()
                     {
-                        return !waitingForForcedAction || connection_failed || shutting_down;
+                        return !waitingForForcedAction || connection_failed.load() || shutting_down.load();
                     });
-                if (!success || connection_failed)
+                if (!success || connection_failed.load())
                 {
                     *error << "Error waiting for forced action" << std::endl;
                     throw std::runtime_error("Error waiting for forced action");
@@ -365,9 +380,9 @@ namespace NeuroIXWebsocket
             {
                 condition.wait(lock, [this]()
                     {
-                        return !waitingForForcedAction || connection_failed || shutting_down;
+                        return !waitingForForcedAction || connection_failed.load() || shutting_down.load();
                     });
-                if (connection_failed)
+                if (connection_failed.load())
                 {
                     *error << "Error waiting for forced action" << std::endl;
                     throw std::runtime_error("Error waiting for forced action");
@@ -407,6 +422,9 @@ namespace NeuroIXWebsocket
         {
             ws_client.setOnMessageCallback([this](const ix::WebSocketMessagePtr& msg)
                 {
+                    if (shutting_down.load())
+                        return;
+
                     if (msg->type == ix::WebSocketMessageType::Open)
                     {
                         on_open();
@@ -428,6 +446,9 @@ namespace NeuroIXWebsocket
 
         void on_open()
         {
+            if (shutting_down.load())
+                return;
+
             *output << "Connection established!" << std::endl;
             {
                 std::lock_guard<std::mutex> lock(reconnectMutex);
@@ -439,7 +460,12 @@ namespace NeuroIXWebsocket
                 {
                     std::string msg = messageQueue.front();
                     messageQueue.pop();
-                    ws_client.sendText(msg);
+                    auto result = ws_client.sendText(msg);
+                    Logger::Printf("[Client sent] %s\n", msg.c_str());
+                    if (!result.success && error)
+                    {
+                        *error << "Error sending queued message." << std::endl;
+                    }
                 }
             }
             condition.notify_all();
@@ -447,16 +473,26 @@ namespace NeuroIXWebsocket
 
         void on_message(const std::string& message)
         {
+            if (shutting_down.load())
+                return;
+
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                printf("[Neuro says] %s\n", message.c_str());
+                Logger::Printf("[Neuro says] %s\n", message.c_str());
 
-                auto JsonMessage = nlohmann::json::parse(message);
-                if (JsonMessage["command"] == "actions/reregister_all") return;
-
-                NeuroResponse const response = NeuroResponse(message);
-                handleMessage(response);
-                lastResponse = response;
+                try
+                {
+                    NeuroResponse const response = NeuroResponse(message);
+                    handleMessage(response);
+                    lastResponse = response;
+                }
+                catch (const std::exception& e)
+                {
+                    if (error)
+                    {
+                        *error << "Error parsing incoming message: " << e.what() << std::endl;
+                    }
+                }
             }
             condition.notify_all();
         }
@@ -464,14 +500,20 @@ namespace NeuroIXWebsocket
         void on_close()
         {
             connected = false;
-            *output << "Connection closed." << (retry_on_fail ? " Starting auto-reconnect..." : "") << std::endl;
+            if (!shutting_down.load())
+            {
+                *output << "Connection closed." << (retry_on_fail ? " Starting auto-reconnect..." : "") << std::endl;
+            }
             condition.notify_all();
         }
 
         void on_fail(const std::string& error_msg)
         {
             std::lock_guard<std::mutex> lock(mutex);
-            *error << "Connection failed! Error: " << error_msg << std::endl;
+            if (!shutting_down.load())
+            {
+                *error << "Connection failed! Error: " << error_msg << std::endl;
+            }
 
             if (!retry_on_fail)
             {
@@ -483,12 +525,15 @@ namespace NeuroIXWebsocket
         void send(const std::string& message)
         {
             std::lock_guard<std::mutex> lock(reconnectMutex);
-            if (connection_failed)
+            if (shutting_down.load())
+                return;
+
+            if (connection_failed.load())
             {
                 *error << "Trying to send message on a failed connection" << std::endl;
                 throw std::runtime_error("Trying to send message on a failed connection");
             }
-            if (!connected)
+            if (!connected.load())
             {
                 std::cerr << "Connection closed. Storing message in queue." << std::endl;
                 messageQueue.push(message);
@@ -496,7 +541,7 @@ namespace NeuroIXWebsocket
             else
             {
                 auto result = ws_client.sendText(message);
-                printf("[Client sent] %s\n", message.c_str());
+                Logger::Printf("[Client sent] %s\n", message.c_str());
                 if (!result.success)
                 {
                     *error << "Error sending message. Storing message in queue." << std::endl;
@@ -515,23 +560,23 @@ namespace NeuroIXWebsocket
         NeuroResponse lastResponse;
 
         bool waitingForForcedAction = false;
-        bool connected = false;
+        std::atomic<bool> connected{ false };
 
     public:
         bool isConnected() const
         {
-            return connected;
+            return connected.load();
         }
 
     protected:
         std::vector<std::string> forcedActions;
         int timeout;
-        bool connection_failed = false;
+        std::atomic<bool> connection_failed{ false };
         std::vector<std::string> disposableActions;
         std::string uri;
         std::queue<std::string> messageQueue;
         bool retry_on_fail;
-        bool shutting_down = false;
+        std::atomic<bool> shutting_down{ false };
     };
 }
 #endif

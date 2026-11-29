@@ -17,18 +17,23 @@ namespace Mode_Menu
 
 	bool ClickGenericButton(const std::string& buttonName, bool bBailOutInstantly)
 	{
-		int initialObjectCount = SDK::UObject::GObjects->Num();
+		if (!SDK::UObject::GObjects)
+			return false;
+
+		const int initialObjectCount = SDK::UObject::GObjects->Num();
 
 		for (int i = initialObjectCount - 1; i >= 0; --i)
 		{
 			if (i >= SDK::UObject::GObjects->Num())
 			{
-				printf("[WARNING] Memory shifted! <<\n");
+				Logger::Printf("[WARNING] Memory shifted! <<\n");
 				break;
 			}
 
 			SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-			if (!Obj || Obj->IsDefaultObject()) continue;
+			int32_t d = 0; float df = 0.0f;
+			if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+				continue;
 
 			// Handle Default Menu Buttons
 			if (Obj->IsA(SDK::UW_MOSButton_Default_C::StaticClass()))
@@ -42,11 +47,11 @@ namespace Mode_Menu
 
 					if (!DefBtn->IsVisible())
 					{
-						printf("[DEBUG] Ignored hidden button: %s <<\n", fullName.c_str());
+						Logger::Printf("[DEBUG] Ignored hidden button: %s <<\n", fullName.c_str());
 						continue; // Skip to the next object
 					}
 
-					printf("[DEBUG] Clicking VISIBLE button: %s <<\n", fullName.c_str());
+					Logger::Printf("[DEBUG] Clicking VISIBLE button: %s <<\n", fullName.c_str());
 
 					if (bBailOutInstantly)
 					{
@@ -78,11 +83,11 @@ namespace Mode_Menu
 
 					if (!SmallBtn->IsVisible())
 					{
-						printf("[DEBUG] Ignored hidden button: %s <<\n", fullName.c_str());
+						Logger::Printf("[DEBUG] Ignored hidden button: %s <<\n", fullName.c_str());
 						continue; // Skip to the next object
 					}
 
-					printf("[DEBUG] Clicking VISIBLE button: %s <<\n", fullName.c_str());
+					Logger::Printf("[DEBUG] Clicking VISIBLE button: %s <<\n", fullName.c_str());
 
 					if (bBailOutInstantly)
 					{
@@ -111,11 +116,11 @@ namespace Mode_Menu
 
 					if (!BackBtn->IsVisible())
 					{
-						printf("[DEBUG] Ignored hidden Back button: %s <<\n", fullName.c_str());
+						Logger::Printf("[DEBUG] Ignored hidden Back button: %s <<\n", fullName.c_str());
 						continue;
 					}
 
-					printf("[DEBUG] Clicking VISIBLE Back button: %s <<\n", fullName.c_str());
+					Logger::Printf("[DEBUG] Clicking VISIBLE Back button: %s <<\n", fullName.c_str());
 
 					if (bBailOutInstantly)
 					{
@@ -140,34 +145,45 @@ namespace Mode_Menu
 
 	bool SelectExperienceCard(const std::string& targetModeName)
 	{
+		if (!SDK::UObject::GObjects)
+			return false;
+
 		SDK::UMOSUserFacingExperienceDescription* TargetData = nullptr;
 		SDK::UW_UserFacingExperienceSelector_C* SelectorMenu = nullptr;
 
-		for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
+		const int initialCount = SDK::UObject::GObjects->Num();
+		for (int i = initialCount - 1; i >= 0; --i)
 		{
+			if (i >= SDK::UObject::GObjects->Num())
+				break;
+
 			SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-			if (!Obj || Obj->IsDefaultObject()) continue;
+			int32_t d = 0; float df = 0.0f;
+			if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+				continue;
 
 			if (Obj->IsA(SDK::UW_UserFacingExperienceSelector_C::StaticClass()))
 			{
-				std::string fullName = Obj->GetFullName();
-				if (fullName.find("Transient") != std::string::npos)
+				SDK::UUserWidget* WidgetObj = static_cast<SDK::UUserWidget*>(Obj);
+				if (WidgetObj->IsVisible() && Obj->GetFullName().find("Transient") != std::string::npos)
 				{
-					SDK::UUserWidget* WidgetObj = static_cast<SDK::UUserWidget*>(Obj);
-					if (WidgetObj && WidgetObj->IsVisible())
-					{
-						SelectorMenu = static_cast<SDK::UW_UserFacingExperienceSelector_C*>(Obj);
-						break; // Found the active menu container!
-					}
+					SelectorMenu = static_cast<SDK::UW_UserFacingExperienceSelector_C*>(Obj);
+					break; // Found the active menu container!
 				}
 			}
 		}
 
 		// Find the Data Asset (Scan FORWARDS because Data Assets are persistent, not Transient)
-		for (int i = 0; i < SDK::UObject::GObjects->Num(); ++i)
+		const int forwardCount = SDK::UObject::GObjects->Num();
+		for (int i = 0; i < forwardCount; ++i)
 		{
+			if (i >= SDK::UObject::GObjects->Num())
+				break;
+
 			SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-			if (!Obj || Obj->IsDefaultObject()) continue;
+			int32_t d = 0; float df = 0.0f;
+			if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+				continue;
 
 			if (Obj->IsA(SDK::UMOSUserFacingExperienceDescription::StaticClass()))
 			{
@@ -176,7 +192,7 @@ namespace Mode_Menu
 				// Check if the internal data name contains "Race"
 				if (objName.find(targetModeName) != std::string::npos)
 				{
-					printf("[STAGE 2] Locked onto Data Asset: %s <<\n", objName.c_str());
+					Logger::Printf("[STAGE 2] Locked onto Data Asset: %s <<\n", objName.c_str());
 					TargetData = static_cast<SDK::UMOSUserFacingExperienceDescription*>(Obj);
 					break; // Found the data!
 				}
@@ -186,7 +202,7 @@ namespace Mode_Menu
 		// Native Engine Event!
 		if (TargetData && SelectorMenu)
 		{
-			printf("[STAGE 2] Firing the literal UI Mouse-Click Event! <<\n");
+			Logger::Printf("[STAGE 2] Firing the literal UI Mouse-Click Event! <<\n");
 
 			// Holy function name
 			SelectorMenu->BndEvt__W_UserFacingExperienceSelector_ExperienceDescriptionsListView_K2Node_ComponentBoundEvent_0_SimpleListItemEventDynamic__DelegateSignature(TargetData);
@@ -200,46 +216,52 @@ namespace Mode_Menu
 
 	std::string ClickRandomizeButton()
 	{
+		if (!SDK::UObject::GObjects)
+			return "";
+
 		SDK::UW_MOSButton_Default_C* ActiveRandomButton = nullptr;
-		SDK::UObject* ActiveMapListWidget = nullptr;
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = nullptr;
 		std::string mapName = "Unknown Map";
 
-		int initialObjectCount = SDK::UObject::GObjects->Num();
+		const int initialObjectCount = SDK::UObject::GObjects->Num();
 		for (int i = initialObjectCount - 1; i >= 0; --i)
 		{
 			if (i >= SDK::UObject::GObjects->Num())
 				break;
 
 			SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-			int32_t d; float df;
+			int32_t d = 0; float df = 0.0f;
 			if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
 				continue;
 
-			std::string fullName = Obj->GetFullName();
-
-			// SAFELY check MapList visibility using native SDK casting
-			if (!ActiveMapListWidget &&
-				fullName.find("W_RaceExperienceMapList") != std::string::npos &&
-				fullName.find("Transient") != std::string::npos)
+			// Check cheap IsA() before calling GetFullName()
+			if (!ActiveMapListWidget && Obj->IsA(SDK::UW_RaceExperienceMapList_C::StaticClass()))
 			{
-				// Cast to base UUserWidget to safely use the SDK's IsVisible()
-				SDK::UUserWidget* WidgetObj = static_cast<SDK::UUserWidget*>(Obj);
-
-				if (WidgetObj->IsVisible())
+				SDK::UW_RaceExperienceMapList_C* MapListWidget = static_cast<SDK::UW_RaceExperienceMapList_C*>(Obj);
+				if (MapListWidget->IsVisible() && Obj->GetFullName().find("Transient") != std::string::npos)
 				{
-					ActiveMapListWidget = Obj;
+					ActiveMapListWidget = MapListWidget;
+
+					int32_t bd = 0; float bdf = 0.0f;
+					if (!ActiveRandomButton &&
+						MapListWidget->RandomButton &&
+						MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(MapListWidget->RandomButton), &bd, &bdf) &&
+						MapListWidget->RandomButton->IsVisible())
+					{
+						ActiveRandomButton = MapListWidget->RandomButton;
+					}
 				}
 			}
 
-			// Safely grab the Random Button
+			// Fallback: grab the Random Button by class + name
 			if (!ActiveRandomButton && Obj->IsA(SDK::UW_MOSButton_Default_C::StaticClass()))
 			{
-				if (fullName.find("Transient") != std::string::npos &&
-					fullName.find("RandomButton") != std::string::npos)
+				SDK::UW_MOSButton_Default_C* Btn = static_cast<SDK::UW_MOSButton_Default_C*>(Obj);
+				if (Btn->IsVisible())
 				{
-					SDK::UW_MOSButton_Default_C* Btn = static_cast<SDK::UW_MOSButton_Default_C*>(Obj);
-
-					if (Btn->IsVisible())
+					std::string fullName = Obj->GetFullName();
+					if (fullName.find("Transient") != std::string::npos &&
+						fullName.find("RandomButton") != std::string::npos)
 					{
 						ActiveRandomButton = Btn;
 					}
@@ -253,8 +275,8 @@ namespace Mode_Menu
 
 		if (!ActiveRandomButton)
 		{
-			printf("[ERROR] Could not find VISIBLE Random Button! <<\n");
-			return mapName;
+			Logger::Printf("[ERROR] Could not find VISIBLE Random Button! <<\n");
+			return "";
 		}
 
 		// Scramble the Blueprint seed
@@ -279,24 +301,13 @@ namespace Mode_Menu
 
 		if (ActiveMapListWidget)
 		{
-			SDK::UFunction* GetMapFunc = nullptr;
-			int maxObjects = SDK::UObject::GObjects->Num();
-
-			for (int i = maxObjects - 1; i >= 0; --i)
+			static SDK::UFunction* GetMapFunc = nullptr;
+			int32_t fnD = 0; float fnDf = 0.0f;
+			if (!GetMapFunc ||
+				!MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(GetMapFunc), &fnD, &fnDf) ||
+				!GetMapFunc->IsA(SDK::UFunction::StaticClass()))
 			{
-				SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-				if (!Obj) continue;
-
-				std::string fullName = Obj->GetFullName();
-
-				// SAFELY ensure the function belongs to the MapList class!
-				if (fullName.find("Function") != std::string::npos &&
-					fullName.find("GetSelectedStudioMap") != std::string::npos &&
-					fullName.find("W_RaceExperienceMapList") != std::string::npos)
-				{
-					GetMapFunc = static_cast<SDK::UFunction*>(Obj);
-					break;
-				}
+				GetMapFunc = SDK::UObject::FindObject<SDK::UFunction>("Function W_RaceExperienceMapList.W_RaceExperienceMapList_C.GetSelectedStudioMap");
 			}
 
 			if (GetMapFunc)
@@ -308,20 +319,16 @@ namespace Mode_Menu
 
 				ActiveMapListWidget->ProcessEvent(GetMapFunc, &Params);
 
-				if (Params.SelectedMap)
+				if (Params.SelectedMap && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Params.SelectedMap), &fnD, &fnDf))
 				{
 					SDK::UMOSUserFacingExperienceDefinition* MapDef = static_cast<SDK::UMOSUserFacingExperienceDefinition*>(Params.SelectedMap);
-
-					if (MapDef)
-					{
-						mapName = MapDef->TileTitle.ToString();
-						printf("[DEBUG] Successfully extracted map name!\n");
-					}
+					mapName = MapDef->TileTitle.ToString();
+					Logger::Printf("[DEBUG] Successfully extracted map name!\n");
 				}
 			}
 		}
 
-		printf("[STAGE 3] Selected Map: %s <<\n", mapName.c_str());
+		Logger::Printf("[STAGE 3] Selected Map: %s <<\n", mapName.c_str());
 
 		return mapName;
 	}
@@ -330,27 +337,31 @@ namespace Mode_Menu
 
 	int GetMaxLobbySize()
 	{
+		if (!SDK::UObject::GObjects)
+			return -1;
+
 		SDK::UW_RaceUserFacingExperience_C* ActiveRaceMenu = nullptr;
 
 		// Sweep BACKWARDS to find the ACTIVE Race Menu widget
-		for (int i = SDK::UObject::GObjects->Num() - 1; i >= 0; --i)
+		const int initialCount = SDK::UObject::GObjects->Num();
+		for (int i = initialCount - 1; i >= 0; --i)
 		{
+			if (i >= SDK::UObject::GObjects->Num())
+				break;
+
 			SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
 
-			int32_t d; float df;
+			int32_t d = 0; float df = 0.0f;
 			if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df)) continue;
 
 			if (!Obj->IsDefaultObject() && Obj->IsA(SDK::UW_RaceUserFacingExperience_C::StaticClass()))
 			{
+				SDK::UUserWidget* WidgetObj = static_cast<SDK::UUserWidget*>(Obj);
 				// Ensure it's in the Transient package (meaning it is actively on screen)
-				if (Obj->GetFullName().find("Transient") != std::string::npos)
+				if (WidgetObj && WidgetObj->IsVisible() && Obj->GetFullName().find("Transient") != std::string::npos)
 				{
-					SDK::UUserWidget* WidgetObj = static_cast<SDK::UUserWidget*>(Obj);
-					if (WidgetObj && WidgetObj->IsVisible())
-					{
-						ActiveRaceMenu = static_cast<SDK::UW_RaceUserFacingExperience_C*>(Obj);
-						break;
-					}
+					ActiveRaceMenu = static_cast<SDK::UW_RaceUserFacingExperience_C*>(Obj);
+					break;
 				}
 			}
 		}
@@ -362,11 +373,11 @@ namespace Mode_Menu
 			// to determine the lobby size, 100% immune to offset changes!
 			int32_t maxPlayers = ActiveRaceMenu->GetMaxPlayers();
 
-			printf("[DEBUG] Active Race Menu found -> MaxPlayers: %d\n", maxPlayers);
+			Logger::Printf("[DEBUG] Active Race Menu found -> MaxPlayers: %d\n", maxPlayers);
 			return maxPlayers;
 		}
 
-		printf("[!] Could not find the active Race Menu widget in memory.\n");
+		Logger::Printf("[!] Could not find the active Race Menu widget in memory.\n");
 		return -1;
 	}
 

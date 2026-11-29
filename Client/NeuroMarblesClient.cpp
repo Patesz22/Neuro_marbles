@@ -2,6 +2,7 @@
 #include "Gamemodes/Menu.h"
 #include "Gamemodes/GameModes.h"
 #include "Gamemodes/Race.h"
+#include <cctype>
 
 // Ctor implementation
 NeuroMarbles::NeuroMarbles(const std::string& uri, const std::string& game_name, MarblesGameState& gameState,
@@ -25,36 +26,20 @@ void NeuroMarbles::handleMessage(const NeuroIXWebsocket::NeuroResponse& response
 		return;
 	}
 
-	if (response.getCommand() != "action")
+	if (response.getCommand() == "actions/reregister_all")
 	{
-		std::cout << "Not an action!";
+		std::cout << "[Neuro] Received actions/reregister_all; scheduling action re-registration on GameThread." << std::endl;
+		state.bReregisterAllRequested.store(true, std::memory_order_release);
 		return;
 	}
 
-	std::string raw_data = response.getData();
-	state.lastData = response.getData();
-	std::string actionName = "";
-	nlohmann::json parsed_data;
-
-	if (raw_data.empty() || raw_data == "undefined" || raw_data == "null")
+	if (response.getCommand() != "action")
 	{
-		parsed_data = nlohmann::json::object();
-	}
-	else
-	{
-		try
-		{
-			parsed_data = nlohmann::json::parse(raw_data);
-		}
-		catch (const nlohmann::json::parse_error& e)
-		{
-			std::string resp = "Your JSON data is malformed and could not be parsed.";
-			std::cerr << "Error parsing JSON: " << e.what() << std::endl;
-			sendActionResult(response, false, resp);
-			return;
-		}
+		std::cout << "Not an action!" << std::endl;
+		return;
 	}
 
+	std::string actionName;
 	try
 	{
 		actionName = response.getName();
@@ -67,415 +52,316 @@ void NeuroMarbles::handleMessage(const NeuroIXWebsocket::NeuroResponse& response
 		return;
 	}
 
-	std::string resp = "";
-	bool bSuccess = false;
-
-
-	if (state.LastNeuroAction.data())
+	if (!bBotActive.load(std::memory_order_acquire))
 	{
-		printf("%s\n", state.LastNeuroAction.data());
+		sendActionResult(response, false, "The integration is currently paused.");
+		return;
 	}
 
-	//std::cout << "State: " << state.CurrentState << std::endl;
+	const std::string raw_data = response.getData();
+	const ENeuroState currentState = state.CurrentState.load(std::memory_order_acquire);
 
-	// Check if her action matches the stage we are currently in
-	if (actionName == "click_welcome_continue" && state.CurrentState == STAGE_Welcome_Continue)
+	auto parseObjectData = [&raw_data](nlohmann::json& outJson) -> bool
 	{
-		resp = "We are continuing to the main menu!";
-		bSuccess = true;
-	}
-	else if (actionName == "menu_go_back" && (state.CurrentState == STAGE_Race_Map_Select || state.CurrentState == STAGE_Race_Lobby_Start))
-	{
-		resp = "Returning to the gamemode selection screen!";
-		bSuccess = true;
-	}
-	else if (actionName == "click_welcome_continue" && state.CurrentState == STAGE_Welcome_Continue)
-	{
-		resp = "Bypassed welcome screen!";
-		bSuccess = true;
-	}
-	else if (actionName == "select_race_mode" && state.CurrentState == STAGE_Gamemode_Select)
-	{
-		resp = "Selected Race mode!";
-		bSuccess = true;
-	}
-	else if (actionName == "randomize_race_map" && state.CurrentState == STAGE_Race_Map_Select)
-	{
-		resp = "Spinning the wheel for a random map!";
-		bSuccess = true;
-	}
-	else if (actionName == "race_start_lobby" && state.CurrentState == STAGE_Race_Lobby_Start)
-	{
-		resp = "Opening the lobby!";
-		bSuccess = true;
-	}
-	else if (actionName == "race_join_game" && state.CurrentState == STAGE_Race_Game_Joining)
-	{
-		if (Mode_Race::IsRaceJoinable())
+		if (raw_data.empty() || raw_data == "undefined" || raw_data == "null")
 		{
-			resp = "I have joined the race!";
-			bSuccess = true;
+			outJson = nlohmann::json::object();
+			return true;
+		}
+		try
+		{
+			outJson = nlohmann::json::parse(raw_data);
+			if (outJson.is_string())
+			{
+				outJson = nlohmann::json::parse(outJson.get<std::string>());
+			}
+			return outJson.is_object();
+		}
+		catch (...)
+		{
+			return false;
+		}
+	};
+
+	auto equalsIgnoreCase = [](const std::string& a, const std::string& b) -> bool
+	{
+		if (a.size() != b.size())
+			return false;
+		for (size_t i = 0; i < a.size(); ++i)
+		{
+			if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+				return false;
+		}
+		return true;
+	};
+
+	auto remainingCooldownSeconds = [](long long cooldownExpiry, long long currentTime) -> long long
+	{
+		long long diff = cooldownExpiry - currentTime;
+		return diff > 0 ? ((diff + 999) / 1000) : 1;
+	};
+
+	std::string resp;
+	bool bQueueAction = false;
+
+	if (actionName == "click_welcome_continue" && currentState == STAGE_Welcome_Continue)
+	{
+		bQueueAction = true;
+	}
+	else if (actionName == "menu_go_back" && (currentState == STAGE_Race_Map_Select || currentState == STAGE_Race_Lobby_Start))
+	{
+		bQueueAction = true;
+	}
+	else if (actionName == "select_race_mode" && currentState == STAGE_Gamemode_Select)
+	{
+		bQueueAction = true;
+	}
+	else if (actionName == "randomize_race_map" && currentState == STAGE_Race_Map_Select)
+	{
+		bQueueAction = true;
+	}
+	else if (actionName == "race_start_lobby" && currentState == STAGE_Race_Lobby_Start)
+	{
+		bQueueAction = true;
+	}
+	else if (actionName == "race_join_game" && currentState == STAGE_Race_Game_Joining)
+	{
+		// IsRaceJoinable() touches UE GObjects and is therefore evaluated safely on the GameThread
+		bQueueAction = true;
+	}
+	else if (actionName == "race_start_game" && currentState == STAGE_Race_Game_Waiting)
+	{
+		bQueueAction = true;
+	}
+	else if (actionName == "get_joined_players" && currentState == STAGE_Race_Game_Waiting)
+	{
+		nlohmann::json parsedData;
+		if (parseObjectData(parsedData) && parsedData.contains("amount") && parsedData["amount"].is_number_integer())
+		{
+			int requestedAmount = parsedData["amount"].get<int>();
+			if (requestedAmount >= 1 && requestedAmount <= 1000)
+			{
+				bQueueAction = true;
+			}
+			else
+			{
+				resp = "The amount must be between 1 and 1000.";
+			}
 		}
 		else
 		{
-			resp = "The race has not finished loading yet, please wait a bit.";
-			bSuccess = false;
+			resp = "The data format is incorrect, please provide an integer 'amount'.";
 		}
-
 	}
-	else if (actionName == "race_start_game" && state.CurrentState == STAGE_Race_Game_Waiting)
+	else if (actionName == "kick_player" && currentState == STAGE_Race_Game_Waiting)
 	{
-		resp = "I have started the race! Let's roll! Don't forget to rotate the camera next, so chat can see the race better.";
-		bSuccess = true;
-	}
-	else if (actionName == "get_joined_players" && state.CurrentState == STAGE_Race_Game_Waiting)
-	{
-		bool correct = false;
-		int requestedAmount = 0;
-
-		if (!state.lastData.empty())
+		nlohmann::json parsedData;
+		if (parseObjectData(parsedData) && parsedData.contains("username") && parsedData["username"].is_string())
 		{
-			try
+			std::string requestedUsername = parsedData["username"].get<std::string>();
+			auto isProtectedUser = [&](const std::string& username) -> bool
 			{
-				nlohmann::json parsedData = nlohmann::json::parse(state.lastData);
+				if (!state.ActiveCharacterName.empty() && equalsIgnoreCase(username, state.ActiveCharacterName))
+					return true;
 
-				if (parsedData.contains("amount") && parsedData["amount"].is_number())
+				std::string channelOwner = GetConfigString("TwitchChannelname", "");
+				while (!channelOwner.empty() && channelOwner.front() == '#')
+					channelOwner.erase(channelOwner.begin());
+				if (!channelOwner.empty() && equalsIgnoreCase(username, channelOwner))
+					return true;
+
+				const std::vector<std::string> protectedUsers = GetConfigStringList("ProtectedUsers", "vedal987");
+				for (const auto& entry : protectedUsers)
 				{
-					requestedAmount = parsedData["amount"].get<int>();
+					if (equalsIgnoreCase(username, entry))
+						return true;
+				}
+				return false;
+			};
 
-					// Validate bounds
-					if (requestedAmount >= 1 && requestedAmount <= 1000)
-					{
-						correct = true;
-					}
-					else
-					{
-						printf("[DEBUG] Amount out of bounds: %d\n", requestedAmount);
-					}
+			if (requestedUsername.empty())
+			{
+				resp = "Username cannot be empty.";
+			}
+			else if (isProtectedUser(requestedUsername))
+			{
+				resp = "You can't kick yourself or a protected player!";
+			}
+			else
+			{
+				std::lock_guard<std::mutex> cdLock(GetGlobalCooldownsMutex());
+				long long currentTime = GetCurrentTimeMs();
+				long long cooldownExpiry = GetGlobalCooldowns().contains("kick_cooldown")
+					? GetGlobalCooldowns()["kick_cooldown"].get<long long>()
+					: 0;
+
+				if (currentTime < cooldownExpiry)
+				{
+					long long remainingSeconds = remainingCooldownSeconds(cooldownExpiry, currentTime);
+					resp = "I can't do that right now! The kick command is on cooldown for another " + std::to_string(remainingSeconds) + " seconds.";
 				}
 				else
 				{
-					printf("[DEBUG] Payload missing 'amount' or not a number.\n");
+					int cd = GetConfigInt("KickCooldown", 1);
+					GetGlobalCooldowns()["kick_cooldown"] = currentTime + (static_cast<long long>(cd) * 1000);
+					bQueueAction = true;
 				}
 			}
-			catch (const std::exception& e)
-			{
-				// Print the exact error so we know if the parse fails!
-				printf("[DEBUG] JSON Validation Exception: %s\n", e.what());
-				correct = false;
-			}
-		}
-		else
-		{
-			printf("[DEBUG] state.lastData was empty!\n");
-		}
-
-		//validate here
-		if (correct) // if successfully validated
-		{
-			resp = "The data is correct, getting the requested number of players.";
-			bSuccess = true;
-		}
-		else // if incorrent
-		{
-			resp = "The data format is incorrect, please try again!";
-			bSuccess = false;
-		}
-
-	}
-	else if (actionName == "kick_player" && state.CurrentState == STAGE_Race_Game_Waiting)
-	{
-		bool correct = false;
-		std::string requestedUsername = "";
-
-		if (!state.lastData.empty())
-		{
-			try
-			{
-				nlohmann::json parsedData = nlohmann::json::parse(state.lastData);
-				if (parsedData.is_string()) parsedData = nlohmann::json::parse(parsedData.get<std::string>());
-
-				if (parsedData.is_object() && parsedData.contains("username") && parsedData["username"].is_string())
-				{
-					requestedUsername = parsedData["username"].get<std::string>();
-
-					if (requestedUsername.compare("vedal987") == 0) // add neuro's / evil's acc
-					{
-						resp = "You can't kick yourself!";
-						bSuccess = false;
-						std::cout << "Trying to kick myself!" << std::endl;
-						throw "Can't kick!";
-					}
-
-					long long currentTime = GetCurrentTimeMs();
-					long long cooldownExpiry = 0;
-
-					if (GetGlobalCooldowns().contains("kick_cooldown"))
-					{
-						cooldownExpiry = GetGlobalCooldowns()["kick_cooldown"].get<long long>();
-					}
-
-					if (currentTime < cooldownExpiry)
-					{
-						int remainingSeconds = (cooldownExpiry - currentTime) / 1000;
-						resp = "I can't do that right now! The kick command is on cooldown for another " + std::to_string(remainingSeconds) + " seconds.";
-						bSuccess = false;
-					}
-					else
-					{
-						correct = true;
-					}
-				}
-			}
-			catch (...)
-			{
-				printf("[DEBUG] JSON Parse Error: \n");
-			}
-		}
-
-		if (correct)
-		{
-			long long currentTime = GetCurrentTimeMs();
-			GetGlobalCooldowns()["kick_cooldown"] = currentTime + (1 * 1000);
-
-			resp = "Kicking " + requestedUsername + " from the race!";
-			bSuccess = true;
 		}
 		else
 		{
 			resp = "The data format is incorrect. Please provide a string 'username'.";
-			bSuccess = false;
 		}
 	}
-	else if (actionName == "race_focus_first_place" && state.CurrentState == STAGE_Race_Game_Started)
+	else if ((actionName == "race_focus_first_place" || actionName == "race_focus_second_place" || actionName == "race_focus_third_place" || actionName == "rotate_cam") &&
+		currentState == STAGE_Race_Game_Started)
 	{
-		resp = "I am currently watching first place. Let's cheer for them!";
-		bSuccess = true;
+		bQueueAction = true;
 	}
-	else if (actionName == "race_focus_second_place" && state.CurrentState == STAGE_Race_Game_Started)
+	else if (actionName == "set_global_gravity" && currentState == STAGE_Race_Game_Started)
 	{
-		resp = "I am currently watching second place. Let's cheer for them!";
-		bSuccess = true;
-	}
-	else if (actionName == "race_focus_third_place" && state.CurrentState == STAGE_Race_Game_Started)
-	{
-		resp = "I am currently watching third place. Let's cheer for them!";
-		bSuccess = true;
-	}
-	else if (actionName == "rotate_cam" && state.CurrentState == STAGE_Race_Game_Started)
-	{
-		resp = "Rotating the cam so chat can see better.";
-		bSuccess = true;
-	}
-	else if (actionName == "set_global_gravity" && state.CurrentState == STAGE_Race_Game_Started)
-	{
-		bool correct = false;
-		double requestedAmount = 0.0;
-		int requestedDuration = 0;
-		bool onCooldown = false;
-
-		if (!state.lastData.empty())
+		nlohmann::json parsedData;
+		if (parseObjectData(parsedData) &&
+			parsedData.contains("amount") && parsedData["amount"].is_number() &&
+			parsedData.contains("duration") && parsedData["duration"].is_number_integer())
 		{
-			try
+			double requestedAmount = parsedData["amount"].get<double>();
+			int requestedDuration = parsedData["duration"].get<int>();
+
+			if (std::isfinite(requestedAmount) && requestedAmount >= -5500.0 && requestedAmount <= 50.0 &&
+				requestedDuration >= 1 && requestedDuration <= 5)
 			{
-				nlohmann::json parsedData = nlohmann::json::parse(state.lastData);
+				std::lock_guard<std::mutex> cdLock(GetGlobalCooldownsMutex());
+				long long currentTime = GetCurrentTimeMs();
+				long long cooldownExpiry = GetGlobalCooldowns().contains("gravity_cooldown")
+					? GetGlobalCooldowns()["gravity_cooldown"].get<long long>()
+					: 0;
 
-				if (parsedData.is_string())
+				if (currentTime < cooldownExpiry)
 				{
-					parsedData = nlohmann::json::parse(parsedData.get<std::string>());
-				}
-
-				if (parsedData.is_object() &&
-					parsedData.contains("amount") && parsedData["amount"].is_number() &&
-					parsedData.contains("duration") && parsedData["duration"].is_number_integer())
-				{
-					requestedAmount = parsedData["amount"].get<double>();
-					requestedDuration = parsedData["duration"].get<int>();
-
-					if (requestedAmount >= -1500.0 && requestedAmount <= 100.0 && requestedDuration >= 1 && requestedDuration <= 5)
-					{
-						long long currentTime = GetCurrentTimeMs();
-						long long cooldownExpiry = 0;
-
-						if (GetGlobalCooldowns().contains("gravity_cooldown"))
-						{
-							cooldownExpiry = GetGlobalCooldowns()["gravity_cooldown"].get<long long>();
-						}
-
-						if (currentTime < cooldownExpiry)
-						{
-							int remainingSeconds = (cooldownExpiry - currentTime) / 1000;
-							bSuccess = false;
-							onCooldown = true;
-						}
-						else
-						{
-							correct = true; // Validation passed, not on cooldown!
-							onCooldown = false;
-						}
-					}
-					else
-					{
-						printf("[DEBUG] Amount or duration out of bounds: %f, %d\n", requestedAmount, requestedDuration);
-					}
+					long long remainingSeconds = remainingCooldownSeconds(cooldownExpiry, currentTime);
+					resp = "I can't do that right now! The gravity command is on cooldown for another " + std::to_string(remainingSeconds) + " seconds.";
 				}
 				else
 				{
-					printf("[DEBUG] JSON is missing 'amount' or 'duration', or they are the wrong types.\n");
+					int cd = GetConfigInt("GravityCooldown", 60);
+					GetGlobalCooldowns()["gravity_cooldown"] = currentTime + (static_cast<long long>(requestedDuration) * 1000) + (static_cast<long long>(cd) * 1000);
+					bQueueAction = true;
 				}
 			}
-			catch (...)
+			else
 			{
-				printf("[DEBUG] JSON Parse Error: \n");
+				resp = "Gravity amount must be between -5500 and 50, and duration must be between 1 and 5 seconds.";
 			}
-		}
-
-		if (correct)
-		{
-			long long currentTime = GetCurrentTimeMs();
-			long long newCooldownExpiry = currentTime + (requestedDuration * 1000) + (60 * 1000); //+ 60s cooldown
-			GetGlobalCooldowns()["gravity_cooldown"] = newCooldownExpiry;
-
-			resp = "Global gravity has been altered successfully!";
-			bSuccess = true;
-			onCooldown = false;
-		}
-		else if (!correct && onCooldown)
-		{
-			resp = "I can't do that right now! The gravity command is on cooldown!";
-			bSuccess = false;
 		}
 		else
 		{
-			resp = "The data format is incorrect, please try again!";
-			bSuccess = false;
+			resp = "The data format is incorrect, please provide numeric 'amount' and integer 'duration'.";
 		}
 	}
-	else if (actionName == "set_marble_mass" && state.CurrentState == STAGE_Race_Game_Started)
+	else if (actionName == "set_marble_mass" && currentState == STAGE_Race_Game_Started)
 	{
-		bool correct = false;
-		std::string requestedUsername = "";
-		double requestedAmount = 0.0;
-
-		if (!state.lastData.empty())
+		nlohmann::json parsedData;
+		if (parseObjectData(parsedData) &&
+			parsedData.contains("username") && parsedData["username"].is_string() &&
+			parsedData.contains("amount") && parsedData["amount"].is_number())
 		{
-			try
+			std::string requestedUsername = parsedData["username"].get<std::string>();
+			double requestedAmount = parsedData["amount"].get<double>();
+
+			if (requestedUsername.empty())
 			{
-				nlohmann::json parsedData = nlohmann::json::parse(state.lastData);
-				if (parsedData.is_string())
-					parsedData = nlohmann::json::parse(parsedData.get<std::string>());
+				resp = "Username cannot be empty.";
+			}
+			else if (!std::isfinite(requestedAmount) || requestedAmount < 1.0 || requestedAmount > 80.0)
+			{
+				resp = "Marble mass must be between 1 and 80.";
+			}
+			else
+			{
+				std::lock_guard<std::mutex> cdLock(GetGlobalCooldownsMutex());
+				long long currentTime = GetCurrentTimeMs();
+				long long cooldownExpiry = GetGlobalCooldowns().contains("mass_cooldown")
+					? GetGlobalCooldowns()["mass_cooldown"].get<long long>()
+					: 0;
 
-				if (parsedData.is_object() &&
-					parsedData.contains("username") && parsedData["username"].is_string() &&
-					parsedData.contains("amount") && parsedData["amount"].is_number())
+				if (currentTime < cooldownExpiry)
 				{
-					requestedUsername = parsedData["username"].get<std::string>();
-					requestedAmount = parsedData["amount"].get<double>();
-
-					long long currentTime = GetCurrentTimeMs();
-					long long cooldownExpiry = 0;
-
-					if (GetGlobalCooldowns().contains("mass_cooldown"))
-					{
-						cooldownExpiry = GetGlobalCooldowns()["mass_cooldown"].get<long long>();
-					}
-
-					if (currentTime < cooldownExpiry)
-					{
-						int remainingSeconds = (cooldownExpiry - currentTime) / 1000;
-						resp = "I can't do that right now! The mass command is on cooldown for another " + std::to_string(remainingSeconds) + " seconds.";
-						bSuccess = false;
-					}
-					else
-					{
-						correct = true;
-					}
+					long long remainingSeconds = remainingCooldownSeconds(cooldownExpiry, currentTime);
+					resp = "I can't do that right now! The mass command is on cooldown for another " + std::to_string(remainingSeconds) + " seconds.";
+				}
+				else
+				{
+					int cd = GetConfigInt("MassCooldown", 15);
+					GetGlobalCooldowns()["mass_cooldown"] = currentTime + (static_cast<long long>(cd) * 1000);
+					bQueueAction = true;
 				}
 			}
-			catch (...)
-			{
-				printf("[DEBUG] JSON Parse Error: \n");
-			}
-		}
-
-		if (correct)
-		{
-			// 15s cooldown
-			long long currentTime = GetCurrentTimeMs();
-			GetGlobalCooldowns()["mass_cooldown"] = currentTime + (15 * 1000);
-
-			resp = "Attempting to change the mass for " + requestedUsername + "!";
-			bSuccess = true;
 		}
 		else
 		{
 			resp = "The data format is incorrect. Please provide a string 'username' and numeric 'amount'.";
-			bSuccess = false;
 		}
 	}
-	else if (actionName == "set_marble_size" && state.CurrentState == STAGE_Race_Game_Started)
+	else if (actionName == "set_marble_size" && currentState == STAGE_Race_Game_Started)
 	{
-		bool correct = false;
-		std::string requestedUsername = "";
-
-		if (!state.lastData.empty())
+		nlohmann::json parsedData;
+		if (parseObjectData(parsedData) &&
+			parsedData.contains("username") && parsedData["username"].is_string() &&
+			parsedData.contains("amount") && parsedData["amount"].is_number())
 		{
-			try
+			std::string requestedUsername = parsedData["username"].get<std::string>();
+			double requestedAmount = parsedData["amount"].get<double>();
+
+			if (requestedUsername.empty())
 			{
-				nlohmann::json parsedData = nlohmann::json::parse(state.lastData);
-				if (parsedData.is_string()) parsedData = nlohmann::json::parse(parsedData.get<std::string>());
+				resp = "Username cannot be empty.";
+			}
+			else if (std::isfinite(requestedAmount) && requestedAmount >= 0.1 && requestedAmount <= 5.0)
+			{
+				std::lock_guard<std::mutex> cdLock(GetGlobalCooldownsMutex());
+				long long currentTime = GetCurrentTimeMs();
+				long long cooldownExpiry = GetGlobalCooldowns().contains("size_cooldown")
+					? GetGlobalCooldowns()["size_cooldown"].get<long long>()
+					: 0;
 
-				if (parsedData.is_object() && parsedData.contains("username") && parsedData.contains("amount"))
+				if (currentTime < cooldownExpiry)
 				{
-					requestedUsername = parsedData["username"].get<std::string>();
-					long long currentTime = GetCurrentTimeMs();
-					long long cooldownExpiry = GetGlobalCooldowns().contains("size_cooldown") ? GetGlobalCooldowns()["size_cooldown"].get<long long>() : 0;
-
-					if (currentTime < cooldownExpiry)
-					{
-						resp = "Size command is on cooldown for another " + std::to_string((cooldownExpiry - currentTime) / 1000) + " seconds.";
-						bSuccess = false;
-					}
-					else correct = true;
+					long long remainingSeconds = remainingCooldownSeconds(cooldownExpiry, currentTime);
+					resp = "Size command is on cooldown for another " + std::to_string(remainingSeconds) + " seconds.";
+				}
+				else
+				{
+					int cd = GetConfigInt("SizeCooldown", 15);
+					GetGlobalCooldowns()["size_cooldown"] = currentTime + (static_cast<long long>(cd) * 1000);
+					bQueueAction = true;
 				}
 			}
-			catch (...)
+			else
 			{
-				printf("[DEBUG] JSON Parse Error: \n");
+				resp = "Marble size multiplier must be between 0.1 and 5.0.";
 			}
 		}
-
-		if (correct)
+		else
 		{
-			int cd = GetConfigInt("SizeCooldown", 15);
-			GetGlobalCooldowns()["size_cooldown"] = GetCurrentTimeMs() + (cd * 1000);
-			resp = "Changing size for " + requestedUsername;
-			bSuccess = true;
+			resp = "The data format is incorrect. Please provide a string 'username' and numeric 'amount'.";
 		}
 	}
-	else if (actionName == "result_exit_race_menu" && state.CurrentState == STAGE_Race_Game_At_Results)
+	else if ((actionName == "result_exit_race_menu" || actionName == "result_next_random_map") && currentState == STAGE_Race_Game_At_Results)
 	{
-		resp = "I have exited to the main menu.";
-		bSuccess = true;
-	}
-	else if (actionName == "result_next_random_map" && state.CurrentState == STAGE_Race_Game_At_Results)
-	{
-		resp = "Starting the next race...";
-		bSuccess = true;
+		bQueueAction = true;
 	}
 	else
 	{
 		resp = "That's not a valid move for this state!";
-		bSuccess = false;
 	}
 
-	if (bSuccess)
+	if (bQueueAction)
 	{
-		state.LastNeuroAction = actionName;
-		state.NeuroDidAction = true;
+		state.PushPendingAction(PendingAction{ actionName, raw_data, response.getId(), true });
 	}
-
-	// Send the API response back to Neuro
-	sendActionResult(response, bSuccess, resp);
-
+	else
+	{
+		sendActionResult(response, false, resp.empty() ? "Invalid action or parameters." : resp);
+	}
 }

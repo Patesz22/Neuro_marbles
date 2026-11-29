@@ -8,7 +8,7 @@ namespace Mode_Menu
     extern NeuroIXWebsocket::Action actContinue;
     extern NeuroIXWebsocket::Action actSelectRace;
 
-    void ProcessAction(NeuroMarbles& client, MarblesGameState& state);
+    void ProcessAction(NeuroMarbles& client, MarblesGameState& state, const PendingAction& action);
     void ProcessIdle(NeuroMarbles& client, MarblesGameState& state, int searchTick);
 
     int GetMaxLobbySize();
@@ -35,14 +35,14 @@ namespace Mode_Race
     extern NeuroIXWebsocket::Action* actSetMarbleMass;
     extern NeuroIXWebsocket::Action* actKickPlayer;
 
-    void ProcessAction(NeuroMarbles& client, MarblesGameState& state);
+    void ProcessAction(NeuroMarbles& client, MarblesGameState& state, const PendingAction& action);
     void ProcessIdle(NeuroMarbles& client, MarblesGameState& state, int searchTick);
 }
 
 // Royale Routing
 namespace Mode_Royale
 {
-    void ProcessAction(NeuroMarbles& client, MarblesGameState& state);
+    void ProcessAction(NeuroMarbles& client, MarblesGameState& state, const PendingAction& action);
     void ProcessIdle(NeuroMarbles& client, MarblesGameState& state, int searchTick);
 }
 
@@ -53,4 +53,5 @@ enum class EActionRegistry
     Unregister
 };
 
-void RegisterAnAction(EActionRegistry operation, ENeuroState previousStage, ENeuroState currentStage, NeuroMarbles& client);
+void RegisterAnAction(EActionRegistry operation, ENeuroState previousStage, ENeuroState currentStage,
+                      NeuroMarbles& client);

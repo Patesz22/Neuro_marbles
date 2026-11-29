@@ -34,16 +34,21 @@ namespace Mode_Race
 
 		if (!actSetGlobalGravity)
 		{
+			const int gravityCooldown = GetConfigInt("GravityCooldown", 60);
+			const std::string gravityDesc =
+				"Changes the global race gravity for the specified duration. Default gravity is -3920. Use positive numbers to make marbles float up! Minimum is -5500, maximum is 50. Duration is between 1-5 sec. The cooldown is " +
+				std::to_string(gravityCooldown) + "s.";
+
 			actSetGlobalGravity = new NeuroIXWebsocket::Action(
 				"set_global_gravity",
-				"Changes the global race gravity for the specified duration. Default gravity is -3920. Use positive numbers to make marbles float up! Minimum is -5500, maximum is 50. Duration is between 1-5 sec. The cooldown is 60s.",
+				gravityDesc,
 				nlohmann::json::parse(R"(
                     {
                         "type": "object",
                         "properties": {
                             "amount": {
                                 "type": "number",
-                                "description": "The new gravity value. Default gravity is -3920. Use positive numbers to make marbles float up! Minimum is -5500, maximum is 50. The cooldown is 60s.",
+                                "description": "The new gravity value. Default gravity is -3920. Use positive numbers to make marbles float up! Minimum is -5500, maximum is 50.",
                                 "minimum": -5500,
                                 "maximum": 50
                             },

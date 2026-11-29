@@ -10,12 +10,6 @@
 
 namespace Mode_Race
 {
-	extern volatile bool ShouldClickStart;
-	extern volatile bool ClickAcknowledged;
-	extern volatile bool MatchIDIntercepted;
-	extern bool bIsMenuHooked;
-	extern bool bIsHeartbeatHooked;
-
 	struct RaceResult
 	{
 		int Rank = 0;
@@ -48,11 +42,9 @@ namespace Mode_Race
 	bool ClickReturnToRaceMenu();
 
 	bool AutoScrollRaceResults(int searchTick);
-	std::string GetJoinedPlayers(int amount);
+	std::string GetJoinedPlayers(int amount, bool* outSuccess = nullptr);
 	SDK::AMarble* FindMarble(const std::string& targetUsername);
 
-	float ApplyGravity(float newGravity);
-
-
-
+	float ApplyGravity(float newGravity, bool* outApplied = nullptr);
+	void ResetCachedRacePointers();
 }

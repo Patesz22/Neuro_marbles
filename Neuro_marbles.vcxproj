@@ -70,7 +70,7 @@
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
-  <PropertyGroup Label="Vcpkg" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+  <PropertyGroup Label="Vcpkg" Condition="'$(Platform)'=='x64'">
     <VcpkgUseStatic>true</VcpkgUseStatic>
     <VcpkgTriplet>x64-windows-static</VcpkgTriplet>
   </PropertyGroup>
@@ -104,16 +104,18 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_CONSOLE;_WIN64;UE_BUILD_DEVELOPMENT;_CRT_SECURE_NO_WARNINGS;IS_PROGRAM=0;UE_PROJECT_NAME="Neuro_marbles";WITH_EDITOR=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <LanguageStandard_C>stdclatest</LanguageStandard_C>
-      <AdditionalIncludeDirectories>C:\local\boost_1_86_0;$(ProjectDir);$(ProjectDir)\SDK;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)\SDK;$(ProjectDir)Dependencies\OpenSSL\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>C:\local\boost_1_86_0\lib64-msvc-14.3;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(ProjectDir)Dependencies\OpenSSL\lib\VC\x64\MTd;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>libssl.lib;libcrypto.lib;ws2_32.lib;crypt32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -141,6 +143,7 @@
     <ClCompile Include="Actions\Actions_Complex.cpp" />
     <ClCompile Include="Config\NeuroConfig.cpp" />
     <ClCompile Include="Dependencies\OpenSSL\include\openssl\applink.c" />
+    <ClCompile Include="FunctionHelpers\GameThreadHook.cpp" />
     <ClCompile Include="Gamemodes\Menu_functions.cpp" />
     <ClCompile Include="Gamemodes\Race_functions.cpp" />
     <ClCompile Include="Gamemodes\Royale.cpp" />
@@ -313,6 +316,7 @@
     <ClInclude Include="Dependencies\OpenSSL\include\openssl\__DECC_INCLUDE_EPILOGUE.H" />
     <ClInclude Include="Dependencies\OpenSSL\include\openssl\__DECC_INCLUDE_PROLOGUE.H" />
     <ClInclude Include="FunctionHelpers\DynamicMemory.h" />
+    <ClInclude Include="FunctionHelpers\GameThreadHook.h" />
     <ClInclude Include="Gamemodes\GameModes.h" />
     <ClInclude Include="Gamemodes\Menu.h" />
     <ClInclude Include="Gamemodes\Race.h" />

@@ -3,6 +3,8 @@
 #include <chrono>
 #include <queue>
 #include <mutex>
+#include <atomic>
+#include <vector>
 #include <json/json.hpp>
 
 // State Machine
@@ -20,13 +22,16 @@ enum ENeuroState
 };
 
 // Global variable declarations
-extern bool bBotActive;
+extern std::atomic<bool> bBotActive;
+extern std::atomic<bool> bInspectWidgetsRequested;
 extern std::wstring ActiveMatchID;
 extern std::string GameName;
 
-extern volatile bool ShouldClickStart;
-extern volatile bool ClickAcknowledged;
-extern volatile bool MatchIDIntercepted;
+inline std::mutex& GetGlobalCooldownsMutex()
+{
+	static std::mutex mtx;
+	return mtx;
+}
 
 inline nlohmann::json& GetGlobalCooldowns()
 {
@@ -45,19 +50,28 @@ namespace SDK
 	class AMarble;
 }
 
-// Holds our current state so both the Main Thread and the WebSocket thread can see it
+struct PendingAction
+{
+	std::string ActionName;
+	std::string RawData;
+	std::string ResponseId;
+	bool HasNeuroResponse = false;
+};
+
+// Holds our current state so the WebSocket thread, MainThread, and UE GameThread can coordinate safely
 class MarblesGameState
 {
 public:
-	ENeuroState CurrentState = STAGE_Welcome_Continue;
-	bool NeuroDidAction = false; // Flips to true when Neuro successfully sends a command
+	std::atomic<ENeuroState> CurrentState{ STAGE_Welcome_Continue };
+	std::atomic<bool> bReregisterAllRequested{ false };
 	bool successfulLastAction = false;
 
+	// Only accessed on the GameThread
 	bool IsGravityModified = false;
 	float OriginalGravityZ = -980.0f; // Default Unreal gravity
 	std::chrono::time_point<std::chrono::steady_clock> GravityResetTime;
 
-	//Mass action
+	// Mass action (GameThread only)
 	struct ActiveMassModifier
 	{
 		SDK::AMarble* MarblePtr;
@@ -66,7 +80,7 @@ public:
 	};
 	std::vector<ActiveMassModifier> ActiveMassModifiers;
 
-	// Size action
+	// Size action (GameThread only)
 	struct ActiveSizeModifier
 	{
 		SDK::AMarble* MarblePtr;
@@ -75,21 +89,53 @@ public:
 	};
 	std::vector<ActiveSizeModifier> ActiveSizeModifiers;
 
-	std::string LastNeuroAction = "";
 	std::string ActiveCharacterId;
 	std::string ActiveCharacterName;
-	std::string lastData = "";
+
+	void PushPendingAction(PendingAction action)
+	{
+		std::lock_guard<std::mutex> lock(pendingActionsMutex);
+		pendingActions.push(std::move(action));
+	}
+
+	bool TryPopPendingAction(PendingAction& outAction)
+	{
+		std::lock_guard<std::mutex> lock(pendingActionsMutex);
+		if (pendingActions.empty())
+			return false;
+		outAction = std::move(pendingActions.front());
+		pendingActions.pop();
+		return true;
+	}
+
+	bool HasPendingActions()
+	{
+		std::lock_guard<std::mutex> lock(pendingActionsMutex);
+		return !pendingActions.empty();
+	}
+
+	void ClearPendingActions()
+	{
+		std::lock_guard<std::mutex> lock(pendingActionsMutex);
+		while (!pendingActions.empty())
+			pendingActions.pop();
+	}
+
+private:
+	std::mutex pendingActionsMutex;
+	std::queue<PendingAction> pendingActions;
 };
 
 
 struct TwitchOverride
 {
 	std::string CommandType; // "STATE", "BUTTON", "ACTION"
-	std::string Payload;     // data
+	std::string Payload;     // sanitized state/button/action name
+	std::string RawData;     // optional validated JSON payload for ACTION overrides
 };
 
 extern std::queue<TwitchOverride> OverrideQueue;
 extern std::mutex OverrideMutex;
 
-void PushOverride(const std::string& type, const std::string& payload);
+void PushOverride(const std::string& type, const std::string& payload, const std::string& rawData = "");
 

@@ -1,7 +1,12 @@
 #pragma once
 #include <cstdint>
+#include <string>
 
 void PressKey(char key);
+
+std::string WideToUtf8(const std::wstring& wide);
+std::wstring Utf8ToWide(const std::string& utf8);
+std::string CleanPlayerNameUtf8(const std::wstring& wide);
 
 namespace MemoryHelpers
 {
@@ -10,4 +15,3 @@ namespace MemoryHelpers
 }
 
 void InspectUIWidgets();
-

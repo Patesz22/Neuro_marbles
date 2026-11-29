@@ -46,7 +46,6 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 		else
 		{
 			client.sendUnregisterActions({ "race_start_game", "get_joined_players", "kick_player" });
-			Sleep(10000); // race start delay
 		}
 		break;
 
