@@ -37,6 +37,7 @@ namespace Mode_Race
 
     void ProcessAction(NeuroMarbles& client, MarblesGameState& state, const PendingAction& action);
     void ProcessIdle(NeuroMarbles& client, MarblesGameState& state, int searchTick);
+    bool AreRaceFocusActionsReady();
 }
 
 // Royale Routing

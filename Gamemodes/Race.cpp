@@ -25,8 +25,15 @@ namespace Mode_Race
 	static int lastDeadCount = 0;
 
 	static std::chrono::steady_clock::time_point raceCommentaryReadyTime{};
+	static std::chrono::steady_clock::time_point raceFocusActionsReadyTime{};
+	static bool raceFocusActionsRegistered = false;
 	static int raceFinishStep = 0;
 	static std::chrono::steady_clock::time_point raceFinishStepTime{};
+
+	bool AreRaceFocusActionsReady()
+	{
+		return raceFocusActionsRegistered;
+	}
 
 	// Race-Specific Neuro Actions
 	nlohmann::json empty_schema;
@@ -60,6 +67,8 @@ namespace Mode_Race
 		lastAnnouncementTick = 0;
 		lastDeadCount = 0;
 		raceCommentaryReadyTime = {};
+		raceFocusActionsReadyTime = {};
+		raceFocusActionsRegistered = false;
 		raceFinishStep = 0;
 		raceFinishStepTime = {};
 		state.ActiveMassModifiers.clear();
@@ -188,8 +197,11 @@ namespace Mode_Race
 			{
 				if (PressInGameButton("StartButton"))
 				{
+					const auto now = std::chrono::steady_clock::now();
 					state.CurrentState.store(STAGE_Race_Game_Started, std::memory_order_release);
-					raceCommentaryReadyTime = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+					raceCommentaryReadyTime = now + std::chrono::seconds(10);
+					raceFocusActionsReadyTime = now + std::chrono::seconds(11);
+					raceFocusActionsRegistered = false;
 					TurnCamera();
 					bSuccess = true;
 					resp = "I have started the race! Let's roll!";
@@ -296,32 +308,43 @@ namespace Mode_Race
 				break;
 			}
 
-			if (action.ActionName == "race_focus_first_place")
+			if (action.ActionName == "race_focus_first_place" ||
+				action.ActionName == "race_focus_second_place" ||
+				action.ActionName == "race_focus_third_place")
 			{
-				PressKey('1');
-				std::string tmp = "Currently viewing ";
-				tmp.append(GetSpectatedPlayerName());
-				client.sendContext(tmp, false);
-				bSuccess = true;
-				resp = "I am currently watching first place. Let's cheer for them!";
-			}
-			else if (action.ActionName == "race_focus_second_place")
-			{
-				PressKey('2');
-				std::string tmp = "Currently viewing ";
-				tmp.append(GetSpectatedPlayerName());
-				client.sendContext(tmp, false);
-				bSuccess = true;
-				resp = "I am currently watching second place. Let's cheer for them!";
-			}
-			else if (action.ActionName == "race_focus_third_place")
-			{
-				PressKey('3');
-				std::string tmp = "Currently viewing ";
-				tmp.append(GetSpectatedPlayerName());
-				client.sendContext(tmp, false);
-				bSuccess = true;
-				resp = "I am currently watching third place. Let's cheer for them!";
+				if (!raceFocusActionsRegistered)
+				{
+					resp = "The race is still starting! Wait until the countdown finishes before focusing players.";
+					break;
+				}
+
+				if (action.ActionName == "race_focus_first_place")
+				{
+					PressKey('1');
+					std::string tmp = "Currently viewing ";
+					tmp.append(GetSpectatedPlayerName());
+					client.sendContext(tmp, false);
+					bSuccess = true;
+					resp = "I am currently watching first place. Let's cheer for them!";
+				}
+				else if (action.ActionName == "race_focus_second_place")
+				{
+					PressKey('2');
+					std::string tmp = "Currently viewing ";
+					tmp.append(GetSpectatedPlayerName());
+					client.sendContext(tmp, false);
+					bSuccess = true;
+					resp = "I am currently watching second place. Let's cheer for them!";
+				}
+				else
+				{
+					PressKey('3');
+					std::string tmp = "Currently viewing ";
+					tmp.append(GetSpectatedPlayerName());
+					client.sendContext(tmp, false);
+					bSuccess = true;
+					resp = "I am currently watching third place. Let's cheer for them!";
+				}
 			}
 			else if (action.ActionName == "set_global_gravity")
 			{
@@ -650,9 +673,17 @@ namespace Mode_Race
 		{
 		case STAGE_Race_Game_Started:
 		{
-			if (std::chrono::steady_clock::now() < raceCommentaryReadyTime)
+			const auto now = std::chrono::steady_clock::now();
+			if (now < raceCommentaryReadyTime)
 			{
 				break;
+			}
+
+			if (!raceFocusActionsRegistered && now >= raceFocusActionsReadyTime)
+			{
+				client.sendRegisterActions({ actRaceFocusFirst, actRaceFocusSecond, actRaceFocusThird });
+				client.sendContext("The race has started! You can now use the focus player actions (race_focus_first_place, race_focus_second_place, race_focus_third_place) to spectate 1st, 2nd, or 3rd place.", true);
+				raceFocusActionsRegistered = true;
 			}
 
 			int totalPlayers = GetRaceTotalPlayerCount();

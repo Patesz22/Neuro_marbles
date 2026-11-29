@@ -47,4 +47,5 @@ namespace Mode_Race
 
 	float ApplyGravity(float newGravity, bool* outApplied = nullptr);
 	void ResetCachedRacePointers();
+	bool AreRaceFocusActionsReady();
 }
