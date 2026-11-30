@@ -45,6 +45,8 @@ namespace Mode_Race
 	static std::chrono::steady_clock::time_point pendingMapMinWaitTime{};
 	static std::chrono::steady_clock::time_point pendingMapDeadline{};
 	static bool pendingSearchSawLoading = false;
+	static bool pendingSearchWasReset = false;
+	static std::string pendingSearchQuery;
 
 	static bool pendingExitToMenu = false;
 	static PendingAction pendingExitAction{};
@@ -104,6 +106,7 @@ namespace Mode_Race
 		}
 		else
 		{
+			Mode_Menu::ClearCommunityMapFilter();
 			if (communitySearchActionsRegistered)
 			{
 				client.sendUnregisterActions({ "search_community_maps", "select_community_map" });
@@ -145,18 +148,40 @@ namespace Mode_Race
 		return false;
 	}
 
-	static std::string FormatCommunityMapListMessage(const std::vector<Mode_Menu::CommunityMapInfo>& maps, bool bIsSearchResult)
+	static std::string FormatCommunityMapListMessage(
+		const std::vector<Mode_Menu::CommunityMapInfo>& maps,
+		bool bIsSearchResult,
+		bool bWasReset = false,
+		const std::string& filterQuery = "")
 	{
 		if (maps.empty())
 		{
+			if (bWasReset)
+			{
+				return "Reset the Community map search, but 0 maps are currently listed yet. Try waiting a moment or running search_community_maps again.";
+			}
 			return bIsSearchResult
-				? "Community search finished, but 0 maps matched. Try a different query or pass an empty string \"\" to clear the search."
+				? "Community search finished, but 0 maps matched '" + filterQuery + "'. Try a different map name keyword or creator username, or pass an empty string \"\" to reset to Latest maps."
 				: "Switched to the Community track category! No maps are currently listed yet; use search_community_maps to search or try randomize_race_map once maps load.";
 		}
 
-		std::string msg = bIsSearchResult
-			? ("Found " + std::to_string(maps.size()) + " community map(s)" + (maps.size() >= 15 ? " (showing top 15)" : "") + ":\n")
-			: ("Switched to the Community track category! Showing " + std::to_string(maps.size()) + " listed map(s)" + (maps.size() >= 10 ? " (preview)" : "") + ":\n");
+		std::string msg;
+		if (!bIsSearchResult)
+		{
+			msg = "Switched to the Community track category! Showing " + std::to_string(maps.size()) + " listed map(s)" + (maps.size() >= 10 ? " (preview)" : "") + ":\n";
+		}
+		else if (bWasReset)
+		{
+			msg = "Reset the Community map list to Latest! Showing " + std::to_string(maps.size()) + " map(s)" + (maps.size() >= 15 ? " (top 15)" : "") + ":\n";
+		}
+		else if (!filterQuery.empty())
+		{
+			msg = "Found " + std::to_string(maps.size()) + " community map(s) matching '" + filterQuery + "'" + (maps.size() >= 15 ? " (showing top 15)" : "") + ":\n";
+		}
+		else
+		{
+			msg = "Found " + std::to_string(maps.size()) + " community map(s)" + (maps.size() >= 15 ? " (showing top 15)" : "") + ":\n";
+		}
 
 		for (size_t i = 0; i < maps.size(); ++i)
 		{
@@ -193,11 +218,14 @@ namespace Mode_Race
 		return true;
 	}
 
-	static bool FinishCommunitySearchNow(std::string& outResp)
+	static bool FinishCommunitySearchNow(std::string& outResp, bool bWasReset, const std::string& query)
 	{
 		const std::vector<Mode_Menu::CommunityMapInfo> maps = Mode_Menu::GetVisibleCommunityMaps(15);
-		Logger::Printf("[Action]: STAGE 3: Community search completed with %zu visible map(s).\n", maps.size());
-		outResp = FormatCommunityMapListMessage(maps, true);
+		Logger::Printf("[Action]: STAGE 3: Community search completed (reset=%d, query='%s') with %zu visible map(s).\n",
+			bWasReset ? 1 : 0,
+			query.c_str(),
+			maps.size());
+		outResp = FormatCommunityMapListMessage(maps, true, bWasReset, query);
 		return true;
 	}
 
@@ -212,6 +240,8 @@ namespace Mode_Race
 		pendingMapMinWaitTime = {};
 		pendingMapDeadline = {};
 		pendingSearchSawLoading = false;
+		pendingSearchWasReset = false;
+		pendingSearchQuery.clear();
 
 		if (stale.HasNeuroResponse)
 		{
@@ -263,6 +293,9 @@ namespace Mode_Race
 		pendingMapMinWaitTime = {};
 		pendingMapDeadline = {};
 		pendingSearchSawLoading = false;
+		pendingSearchWasReset = false;
+		pendingSearchQuery.clear();
+		Mode_Menu::ClearCommunityMapFilter();
 		pendingExitToMenu = false;
 		pendingExitAction = {};
 		pendingExitMinWaitTime = {};
@@ -469,16 +502,26 @@ namespace Mode_Race
 					break;
 				}
 
+				if (searchStart.bCompletedSynchronously)
+				{
+					bSuccess = FinishCommunitySearchNow(resp, searchStart.bWasReset, searchStart.AppliedQuery);
+					break;
+				}
+
 				const auto now = std::chrono::steady_clock::now();
 				pendingMapOp = EPendingMapOp::CommunitySearch;
 				pendingMapCategory = Mode_Menu::ERaceMapCategory::Community;
 				pendingMapAction = action;
 				pendingSearchSawLoading = searchStart.bSawLoading;
+				pendingSearchWasReset = searchStart.bWasReset;
+				pendingSearchQuery = searchStart.AppliedQuery;
 				pendingMapMinWaitTime = now + std::chrono::milliseconds(500);
 				pendingMapDeadline = now + std::chrono::seconds(15);
 
-				Logger::Printf("[STAGE 3] Waiting for Community map search results for '%s'...\n", query.c_str());
-				return; // Defer action result until search finishes in ProcessIdle
+				Logger::Printf("[STAGE 3] Waiting for Community map %s results for '%s'...\n",
+					searchStart.bWasReset ? "Latest reset" : "search",
+					searchStart.AppliedQuery.c_str());
+				return; // Defer action result until search/reset finishes in ProcessIdle
 			}
 			else if (action.ActionName == "select_community_map")
 			{
@@ -1095,14 +1138,18 @@ namespace Mode_Race
 					if (bReady)
 					{
 						const PendingAction completedAction = std::move(pendingMapAction);
+						const bool bWasReset = pendingSearchWasReset;
+						const std::string completedQuery = std::move(pendingSearchQuery);
 						pendingMapOp = EPendingMapOp::None;
 						pendingMapAction = {};
 						pendingMapMinWaitTime = {};
 						pendingMapDeadline = {};
 						pendingSearchSawLoading = false;
+						pendingSearchWasReset = false;
+						pendingSearchQuery.clear();
 
 						std::string resp;
-						const bool bOk = FinishCommunitySearchNow(resp);
+						const bool bOk = FinishCommunitySearchNow(resp, bWasReset, completedQuery);
 						if (completedAction.HasNeuroResponse)
 						{
 							client.sendActionResultById(completedAction.ResponseId, bOk, resp);
@@ -1122,6 +1169,10 @@ namespace Mode_Race
 			if (Mode_Menu::GetCurrentRaceMapCategory(activeCategory))
 			{
 				SyncCommunityActionsForCategory(client, activeCategory);
+				if (activeCategory == Mode_Menu::ERaceMapCategory::Community)
+				{
+					Mode_Menu::SyncCommunityManualUiReset();
+				}
 			}
 		}
 

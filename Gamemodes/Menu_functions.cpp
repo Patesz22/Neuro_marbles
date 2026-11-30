@@ -1,6 +1,7 @@
 #include "../main.h"
 #include "../misc.h"
 #include "Menu.h"
+#include <algorithm>
 #include <cctype>
 #include <random>
 
@@ -489,6 +490,81 @@ namespace Mode_Menu
 			}
 		}
 
+		std::string g_activeCommunityFilterQuery;
+		bool g_usedOnlineCommunitySearch = false;
+		bool g_expectedSearchFieldNonEmpty = false;
+
+		std::string TrimAsciiWhitespace(std::string s)
+		{
+			const auto isSpace = [](unsigned char c) { return std::isspace(c) != 0; };
+			while (!s.empty() && isSpace(static_cast<unsigned char>(s.front())))
+			{
+				s.erase(s.begin());
+			}
+			while (!s.empty() && isSpace(static_cast<unsigned char>(s.back())))
+			{
+				s.pop_back();
+			}
+			return s;
+		}
+
+		std::string NormalizeSearchTokenText(const std::string& input)
+		{
+			std::string out;
+			out.reserve(input.size());
+			bool prevSpace = true;
+			for (unsigned char ch : input)
+			{
+				if (ch == '_' || ch == '-' || ch == '.' || std::isspace(ch) != 0)
+				{
+					if (!prevSpace)
+					{
+						out.push_back(' ');
+						prevSpace = true;
+					}
+				}
+				else
+				{
+					out.push_back(static_cast<char>(std::tolower(ch)));
+					prevSpace = false;
+				}
+			}
+			if (!out.empty() && out.back() == ' ')
+				out.pop_back();
+			return out;
+		}
+
+		std::string FTextToUtf8(const SDK::FText& text)
+		{
+			const SDK::FString asString = SDK::UKismetTextLibrary::Conv_TextToString(text);
+			return CleanPlayerNameUtf8(asString.ToWString());
+		}
+
+		std::string ReadSearchFieldTextUtf8(SDK::UMOSEditableTextBox* SearchField)
+		{
+			if (!IsValidLiveObject(SearchField))
+				return {};
+			std::string s = FTextToUtf8(SearchField->GetText());
+			if (s.empty() && IsValidLiveObject(SearchField->TextBox))
+			{
+				s = FTextToUtf8(SearchField->TextBox->GetText());
+			}
+			return s;
+		}
+
+		const char* SlateVisibilityToString(SDK::ESlateVisibility vis)
+		{
+			switch (vis)
+			{
+			case SDK::ESlateVisibility::Visible: return "Visible";
+			case SDK::ESlateVisibility::Collapsed: return "Collapsed";
+			case SDK::ESlateVisibility::Hidden: return "Hidden";
+			case SDK::ESlateVisibility::HitTestInvisible: return "HitTestInvisible";
+			case SDK::ESlateVisibility::SelfHitTestInvisible: return "SelfHitTestInvisible";
+			default: return "Unknown";
+			}
+		}
+
 		std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> CollectCommunityEntries(SDK::UMapBuilderSearchWidget* SearchWidget)
 		{
 			std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> entries;
@@ -526,6 +602,503 @@ namespace Mode_Menu
 
 			return entries;
 		}
+
+		void SyncCommunityListViewToEntries(
+			SDK::UCMBGlobalMapListWidget* GlobalListWidget,
+			const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*>& targetEntries)
+		{
+			if (!IsValidLiveObject(GlobalListWidget) || !IsValidLiveObject(GlobalListWidget->MapListView))
+				return;
+
+			SDK::UMOSListView* listView = GlobalListWidget->MapListView;
+			if (targetEntries.empty())
+			{
+				if (listView->GetNumItems() > 0)
+				{
+					listView->ClearListItems();
+				}
+				return;
+			}
+
+			if (targetEntries.size() <= 100)
+			{
+				listView->ClearListItems();
+				for (SDK::UCMBGlobalMapListEntryWidgetObject* entry : targetEntries)
+				{
+					if (IsValidLiveObject(entry))
+					{
+						listView->AddItem(entry);
+					}
+				}
+			}
+			else
+			{
+				SDK::TAllocatedArray<SDK::UObject*> listItems(static_cast<int32_t>(targetEntries.size()));
+				for (SDK::UCMBGlobalMapListEntryWidgetObject* entry : targetEntries)
+				{
+					if (IsValidLiveObject(entry))
+					{
+						listItems.Add(entry);
+					}
+				}
+				listView->BP_SetListItems(listItems);
+			}
+
+			if (listView->GetNumItems() > 0)
+			{
+				listView->ScrollIndexIntoView(0);
+			}
+		}
+
+		int ScoreCommunityEntryMatch(
+			SDK::UCMBGlobalMapListEntryWidgetObject* entry,
+			const std::string& queryLower,
+			const std::string& queryNorm)
+		{
+			if (!IsValidLiveObject(entry) || queryLower.empty())
+				return 0;
+
+			const std::string mapRaw = CleanPlayerNameUtf8(entry->MapData.MapName.ToWString());
+			const std::string creatorRaw = CleanPlayerNameUtf8(entry->MapData.CreatorName.ToWString());
+			const std::string mapLower = ToLowerAscii(mapRaw);
+			const std::string creatorLower = ToLowerAscii(creatorRaw);
+
+			if (!mapLower.empty())
+			{
+				if (mapLower == queryLower)
+					return 12;
+				if (mapLower.rfind(queryLower, 0) == 0)
+					return 8;
+				if (mapLower.find(queryLower) != std::string::npos)
+					return 4;
+			}
+
+			if (!creatorLower.empty())
+			{
+				if (creatorLower == queryLower)
+					return 10;
+				if (creatorLower.rfind(queryLower, 0) == 0)
+					return 6;
+				if (creatorLower.find(queryLower) != std::string::npos)
+					return 2;
+			}
+
+			if (!queryNorm.empty())
+			{
+				const std::string mapNorm = NormalizeSearchTokenText(mapRaw);
+				const std::string creatorNorm = NormalizeSearchTokenText(creatorRaw);
+
+				if (!mapNorm.empty())
+				{
+					if (mapNorm == queryNorm)
+						return 11;
+					if (mapNorm.rfind(queryNorm, 0) == 0)
+						return 7;
+					if (mapNorm.find(queryNorm) != std::string::npos)
+						return 3;
+				}
+
+				if (!creatorNorm.empty())
+				{
+					if (creatorNorm == queryNorm)
+						return 9;
+					if (creatorNorm.rfind(queryNorm, 0) == 0)
+						return 5;
+					if (creatorNorm.find(queryNorm) != std::string::npos)
+						return 1;
+				}
+			}
+
+			return 0;
+		}
+
+		std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> CollectFilteredCommunityEntries(
+			SDK::UMapBuilderSearchWidget* SearchWidget,
+			const std::string& filterQuery)
+		{
+			std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> entries = CollectCommunityEntries(SearchWidget);
+			const std::string trimmed = TrimAsciiWhitespace(filterQuery);
+			if (trimmed.empty() || entries.empty())
+				return entries;
+
+			const std::string queryLower = ToLowerAscii(trimmed);
+			const std::string queryNorm = NormalizeSearchTokenText(trimmed);
+			struct ScoredEntry
+			{
+				SDK::UCMBGlobalMapListEntryWidgetObject* Entry;
+				int Score;
+			};
+
+			std::vector<ScoredEntry> matched;
+			matched.reserve(entries.size());
+			for (SDK::UCMBGlobalMapListEntryWidgetObject* entry : entries)
+			{
+				const int score = ScoreCommunityEntryMatch(entry, queryLower, queryNorm);
+				if (score > 0)
+				{
+					matched.push_back({ entry, score });
+				}
+			}
+
+			std::stable_sort(matched.begin(), matched.end(), [](const ScoredEntry& a, const ScoredEntry& b)
+			{
+				return a.Score > b.Score;
+			});
+
+			std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> filtered;
+			filtered.reserve(matched.size());
+			for (const ScoredEntry& item : matched)
+			{
+				filtered.push_back(item.Entry);
+			}
+			return filtered;
+		}
+
+		int32_t FindCommunityEntryListIndex(
+			SDK::UCMBGlobalMapListWidget* GlobalListWidget,
+			SDK::UCMBGlobalMapListEntryWidgetObject* targetEntry)
+		{
+			if (!IsValidLiveObject(GlobalListWidget) || !IsValidLiveObject(targetEntry))
+				return -1;
+
+			if (IsValidLiveObject(GlobalListWidget->MapListView))
+			{
+				const SDK::TArray<SDK::UObject*>& items = GlobalListWidget->MapListView->GetListItems();
+				for (int32_t i = 0; i < items.Num(); ++i)
+				{
+					if (items[i] == targetEntry)
+						return i;
+				}
+			}
+
+			for (int32_t i = 0; i < GlobalListWidget->MapListData.Num(); ++i)
+			{
+				if (GlobalListWidget->MapListData[i] == targetEntry)
+					return i;
+			}
+
+			return -1;
+		}
+
+		std::string DescribeButtonDelegates(SDK::UButton* Button)
+		{
+			if (!IsValidLiveObject(Button))
+				return "<null>";
+
+			const auto& invList = Button->OnClicked.InvocationList;
+			std::string out = "[count=" + std::to_string(invList.Num());
+			for (int32_t i = 0; i < invList.Num(); ++i)
+			{
+				SDK::UObject* targetObj = invList[i].Object.Get();
+				const std::string fnName = invList[i].FunctionName.ToString();
+				out += " {" + fnName;
+				if (IsValidLiveObject(targetObj) && targetObj->Class)
+				{
+					if (SDK::UFunction* fn = targetObj->Class->GetFunction(invList[i].FunctionName))
+					{
+						out += " flags=0x" + std::to_string(static_cast<uint32_t>(fn->FunctionFlags));
+					}
+				}
+				out += "}";
+			}
+			out += "]";
+			return out;
+		}
+
+		void LogCommunitySearchWidgetDiagnostics(
+			const char* phase,
+			SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget,
+			SDK::UMapBuilderSearchWidget* SearchWidget)
+		{
+			if (!IsValidLiveObject(SearchWidget))
+				return;
+
+			const std::string fieldText = IsValidLiveObject(SearchWidget->SearchField)
+				? FTextToUtf8(SearchWidget->SearchField->GetText())
+				: "<null>";
+			const std::string tbText = (IsValidLiveObject(SearchWidget->SearchField) && IsValidLiveObject(SearchWidget->SearchField->TextBox))
+				? FTextToUtf8(SearchWidget->SearchField->TextBox->GetText())
+				: "<null>";
+			const int searchEnabled = IsValidLiveObject(SearchWidget->SearchButton) ? (SearchWidget->SearchButton->GetIsEnabled() ? 1 : 0) : -1;
+			const int latestEnabled = IsValidLiveObject(SearchWidget->LatestButton) ? (SearchWidget->LatestButton->GetIsEnabled() ? 1 : 0) : -1;
+			const int switcherIdx = IsValidLiveObject(SearchWidget->MapsWidgetSwitcher) ? SearchWidget->MapsWidgetSwitcher->GetActiveWidgetIndex() : -1;
+			const int dataCount = IsValidLiveObject(SearchWidget->MapListWidget) ? SearchWidget->MapListWidget->MapListData.Num() : -1;
+			const int viewCount = (IsValidLiveObject(SearchWidget->MapListWidget) && IsValidLiveObject(SearchWidget->MapListWidget->MapListView))
+				? SearchWidget->MapListWidget->MapListView->GetNumItems()
+				: -1;
+			const char* mapListVis = IsValidLiveObject(SearchWidget->MapListWidget)
+				? SlateVisibilityToString(SearchWidget->MapListWidget->GetVisibility())
+				: "<null>";
+
+			std::string communityTab = "<none>";
+			if (IsValidLiveObject(ActiveMapListWidget) &&
+				IsValidLiveObject(ActiveMapListWidget->CommunityMapTabList) &&
+				ActiveMapListWidget->CommunityMapTabList->IsA(SDK::UCommonTabListWidgetBase::StaticClass()))
+			{
+				communityTab = ActiveMapListWidget->CommunityMapTabList->GetSelectedTabId().ToString();
+			}
+
+			std::string searchTypeTab = "<none>";
+			const char* loadingVis = "<none>";
+			const char* throbberVis = "<none>";
+			if (SearchWidget->IsA(SDK::UMapBuilderSearchWidget_BP_C::StaticClass()))
+			{
+				auto* SearchBP = static_cast<SDK::UMapBuilderSearchWidget_BP_C*>(SearchWidget);
+				if (IsValidLiveObject(SearchBP->SearchTypeTabList) &&
+					SearchBP->SearchTypeTabList->IsA(SDK::UCommonTabListWidgetBase::StaticClass()))
+				{
+					searchTypeTab = SearchBP->SearchTypeTabList->GetSelectedTabId().ToString();
+				}
+				if (IsValidLiveObject(SearchBP->LoadingOverlay))
+				{
+					loadingVis = SlateVisibilityToString(SearchBP->LoadingOverlay->GetVisibility());
+				}
+				if (IsValidLiveObject(SearchBP->LoadingMapsThrobber))
+				{
+					throbberVis = SlateVisibilityToString(SearchBP->LoadingMapsThrobber->GetVisibility());
+				}
+			}
+
+			Logger::Printf(
+				"[STAGE 3][Diag:%s] field='%s' tb='%s' localFilter='%s' online=%d searchEn=%d latestEn=%d switcherIdx=%d mapListVis=%s loadingVis=%s throbberVis=%s data=%d view=%d commTab=%s typeTab=%s\n",
+				phase,
+				fieldText.c_str(),
+				tbText.c_str(),
+				g_activeCommunityFilterQuery.c_str(),
+				g_usedOnlineCommunitySearch ? 1 : 0,
+				searchEnabled,
+				latestEnabled,
+				switcherIdx,
+				mapListVis,
+				loadingVis,
+				throbberVis,
+				dataCount,
+				viewCount,
+				communityTab.c_str(),
+				searchTypeTab.c_str());
+
+			if (GetConfigInt("DebugWidgetInspector", 0) != 0)
+			{
+				Logger::Printf("[STAGE 3][Diag:%s] SearchBtnDelegates=%s LatestBtnDelegates=%s\n",
+					phase,
+					DescribeButtonDelegates(SearchWidget->SearchButton).c_str(),
+					DescribeButtonDelegates(SearchWidget->LatestButton).c_str());
+			}
+		}
+
+		bool EnsureCommunityAllMapsView(
+			SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget,
+			SDK::UMapBuilderSearchWidget* SearchWidget)
+		{
+			if (!IsValidLiveObject(SearchWidget))
+				return false;
+
+			bool bChanged = false;
+
+			if (IsValidLiveObject(ActiveMapListWidget) &&
+				IsValidLiveObject(ActiveMapListWidget->CommunityMapTabList) &&
+				ActiveMapListWidget->CommunityMapTabList->IsA(SDK::UCommonTabListWidgetBase::StaticClass()))
+			{
+				SDK::UCommonTabListWidgetBase* CommTabs = ActiveMapListWidget->CommunityMapTabList;
+				const std::string activeTabLower = ToLowerAscii(CommTabs->GetSelectedTabId().ToString());
+				if (activeTabLower.find("fav") != std::string::npos)
+				{
+					const int32_t tabCount = CommTabs->GetTabCount();
+					for (int32_t i = 0; i < tabCount; ++i)
+					{
+						const SDK::FName tabId = CommTabs->GetTabIdAtIndex(i);
+						const std::string idLower = ToLowerAscii(tabId.ToString());
+						if (idLower.find("fav") == std::string::npos)
+						{
+							CommTabs->SelectTabByID(tabId, false);
+							bChanged = true;
+							break;
+						}
+					}
+				}
+			}
+
+			if (IsValidLiveObject(SearchWidget->MapsWidgetSwitcher) &&
+				SearchWidget->MapsWidgetSwitcher->GetActiveWidgetIndex() != 0)
+			{
+				if (SearchWidget->IsA(SDK::UMapBuilderSearchWidget_BP_C::StaticClass()))
+				{
+					static SDK::UFunction* OnAllMapsFunc = nullptr;
+					if (FindCachedUFunction(OnAllMapsFunc, "Function MapBuilderSearchWidget_BP.MapBuilderSearchWidget_BP_C.OnGetAllMapsSelected"))
+					{
+						SearchWidget->ProcessEvent(OnAllMapsFunc, nullptr);
+						bChanged = true;
+					}
+				}
+
+				if (SearchWidget->MapsWidgetSwitcher->GetActiveWidgetIndex() != 0)
+				{
+					SearchWidget->MapsWidgetSwitcher->SetActiveWidgetIndex(0);
+					bChanged = true;
+				}
+			}
+
+			return bChanged;
+		}
+
+		void SetCommunitySearchFieldTextCleanly(
+			SDK::UMapBuilderSearchWidget* SearchWidget,
+			SDK::UMOSEditableTextBox* SearchField,
+			const SDK::FText& targetText,
+			const std::string& targetUtf8)
+		{
+			if (!IsValidLiveObject(SearchWidget) || !IsValidLiveObject(SearchField))
+				return;
+
+			const std::string currentUtf8 = ReadSearchFieldTextUtf8(SearchField);
+			if (targetUtf8.empty())
+			{
+				g_expectedSearchFieldNonEmpty = false;
+				if (currentUtf8.empty())
+					return;
+
+				if (IsValidLiveObject(SearchField->ClearTextButton) &&
+					SearchField->ClearTextButton->IsVisible() &&
+					SearchField->ClearTextButton->GetIsEnabled())
+				{
+					SearchField->ClearTextButton->HandleButtonClicked();
+				}
+
+				if (!FTextToUtf8(SearchField->GetText()).empty())
+				{
+					SearchField->SetText(targetText);
+				}
+				if (IsValidLiveObject(SearchField->TextBox) &&
+					!FTextToUtf8(SearchField->TextBox->GetText()).empty())
+				{
+					SearchField->TextBox->SetText(targetText);
+				}
+				SearchWidget->OnSearchFieldTextChanged(targetText);
+				return;
+			}
+
+			if (FTextToUtf8(SearchField->GetText()) != targetUtf8)
+			{
+				SearchField->SetText(targetText);
+			}
+			if (IsValidLiveObject(SearchField->TextBox) &&
+				FTextToUtf8(SearchField->TextBox->GetText()) != targetUtf8)
+			{
+				SearchField->TextBox->SetText(targetText);
+			}
+			SearchWidget->OnSearchFieldTextChanged(targetText);
+			g_expectedSearchFieldNonEmpty = !ReadSearchFieldTextUtf8(SearchField).empty();
+		}
+
+		bool TriggerSearchWidgetButton(
+			SDK::UMapBuilderSearchWidget* SearchWidget,
+			SDK::UButton* Button,
+			const char* expectedNativeMethodName,
+			void (SDK::UMapBuilderSearchWidget::*nativeMethod)())
+		{
+			if (!IsValidLiveObject(SearchWidget))
+				return false;
+
+			bool bInvokedAny = false;
+			bool bInvokedNative = false;
+
+			if (IsValidLiveObject(Button))
+			{
+				const auto& clickedInvList = Button->OnClicked.InvocationList;
+				for (int32_t i = 0; i < clickedInvList.Num(); ++i)
+				{
+					const SDK::FScriptDelegate& del = clickedInvList[i];
+					SDK::UObject* targetObj = del.Object.Get();
+					if (!IsValidLiveObject(targetObj) || !targetObj->Class)
+						continue;
+
+					const std::string delName = del.FunctionName.ToString();
+					if (targetObj == SearchWidget && delName == expectedNativeMethodName)
+					{
+						(SearchWidget->*nativeMethod)();
+						bInvokedAny = true;
+						bInvokedNative = true;
+						continue;
+					}
+
+					if (SDK::UFunction* fn = targetObj->Class->GetFunction(del.FunctionName))
+					{
+						const bool bIsNative = (static_cast<uint32_t>(fn->FunctionFlags) & static_cast<uint32_t>(SDK::EFunctionFlags::Native)) != 0;
+						if (bIsNative)
+						{
+							auto savedFlags = fn->FunctionFlags;
+							fn->FunctionFlags |= SDK::EFunctionFlags::Native;
+							targetObj->ProcessEvent(fn, nullptr);
+							fn->FunctionFlags = savedFlags;
+						}
+						else
+						{
+							targetObj->ProcessEvent(fn, nullptr);
+						}
+						bInvokedAny = true;
+					}
+				}
+			}
+
+			if (!bInvokedNative)
+			{
+				(SearchWidget->*nativeMethod)();
+				bInvokedAny = true;
+			}
+
+			return bInvokedAny;
+		}
+	}
+
+	void ClearCommunityMapFilter()
+	{
+		const bool hadLocalFilter = !g_activeCommunityFilterQuery.empty();
+		g_activeCommunityFilterQuery.clear();
+		g_expectedSearchFieldNonEmpty = false;
+
+		if (hadLocalFilter && !g_usedOnlineCommunitySearch)
+		{
+			if (SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget())
+			{
+				SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
+				if (IsValidLiveObject(SearchWidget) && IsValidLiveObject(SearchWidget->MapListWidget))
+				{
+					const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> allEntries =
+						CollectCommunityEntries(SearchWidget);
+					if (!allEntries.empty() &&
+						IsValidLiveObject(SearchWidget->MapListWidget->MapListView) &&
+						static_cast<size_t>(SearchWidget->MapListWidget->MapListView->GetNumItems()) != allEntries.size())
+					{
+						SyncCommunityListViewToEntries(SearchWidget->MapListWidget, allEntries);
+					}
+				}
+			}
+		}
+	}
+
+	void SyncCommunityManualUiReset()
+	{
+		if (g_activeCommunityFilterQuery.empty() || !g_expectedSearchFieldNonEmpty)
+			return;
+
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+			return;
+
+		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
+		if (!IsValidLiveObject(SearchWidget) || !IsValidLiveObject(SearchWidget->SearchField))
+			return;
+
+		if (!IsCommunityMapsFetching() && ReadSearchFieldTextUtf8(SearchWidget->SearchField).empty())
+		{
+			ClearCommunityMapFilter();
+			Logger::Printf("[STAGE 3] SearchField was cleared manually in UI; restored full Community map list.\n");
+		}
+	}
+
+	std::string GetActiveCommunityMapFilter()
+	{
+		return g_activeCommunityFilterQuery;
 	}
 
 	bool GetCurrentRaceMapCategory(ERaceMapCategory& outCategory)
@@ -598,6 +1171,11 @@ namespace Mode_Menu
 		const SDK::ERaceExperienceMapListRaceType targetUeType = ToUeRaceType(targetCategory);
 		if (TryGetSelectedRaceType(ActiveMapListWidget, currentUeType) && currentUeType == targetUeType)
 		{
+			if (targetCategory != ERaceMapCategory::Community)
+			{
+				ClearCommunityMapFilter();
+				g_usedOnlineCommunitySearch = false;
+			}
 			return true;
 		}
 
@@ -645,6 +1223,9 @@ namespace Mode_Menu
 				return false;
 			}
 		}
+
+		ClearCommunityMapFilter();
+		g_usedOnlineCommunitySearch = false;
 
 		if (outDidSwitch)
 			*outDidSwitch = true;
@@ -756,7 +1337,7 @@ namespace Mode_Menu
 		if (IsCommunityMapsFetching())
 			return false;
 
-		return !CollectCommunityEntries(SearchWidget).empty();
+		return !CollectFilteredCommunityEntries(SearchWidget, g_activeCommunityFilterQuery).empty();
 	}
 
 	CommunitySearchStartResult StartCommunityMapSearch(const std::string& query)
@@ -791,76 +1372,131 @@ namespace Mode_Menu
 			return result;
 		}
 
-		std::wstring wQuery;
-		if (!query.empty())
+		const std::string trimmedQuery = TrimAsciiWhitespace(query);
+		LogCommunitySearchWidgetDiagnostics("PreSearch", ActiveMapListWidget, SearchWidget);
+
+		// Reset path (""): clear local filter, clear SearchField cleanly, and either restore MapListView or click Latest
+		if (trimmedQuery.empty())
 		{
-			wQuery = Utf8ToWide(query);
-			if (wQuery.empty())
+			const bool wasOnlineSearch = g_usedOnlineCommunitySearch;
+			ClearCommunityMapFilter();
+			EnsureCommunityAllMapsView(ActiveMapListWidget, SearchWidget);
+
+			const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> allDataEntries = CollectCommunityEntries(SearchWidget);
+			const SDK::FText emptyText = SDK::UKismetTextLibrary::Conv_StringToText(SDK::FString(L""));
+			SetCommunitySearchFieldTextCleanly(SearchWidget, SearchField, emptyText, "");
+
+			result.bStarted = true;
+			result.bWasReset = true;
+
+			if (!wasOnlineSearch && !allDataEntries.empty() && !IsCommunityMapsFetching())
 			{
-				result.ErrorMessage = "Invalid UTF-8 encoding in search query.";
+				if (IsValidLiveObject(SearchWidget->MapListWidget) &&
+					IsValidLiveObject(SearchWidget->MapListWidget->MapListView) &&
+					static_cast<size_t>(SearchWidget->MapListWidget->MapListView->GetNumItems()) != allDataEntries.size())
+				{
+					SyncCommunityListViewToEntries(SearchWidget->MapListWidget, allDataEntries);
+				}
+
+				result.bCompletedSynchronously = true;
+				LogCommunitySearchWidgetDiagnostics("PostLocalReset", ActiveMapListWidget, SearchWidget);
+				Logger::Printf("[STAGE 3] Reset Community map filter locally (UI shows %zu Latest map(s)).\n",
+					allDataEntries.size());
 				return result;
 			}
-		}
 
-		SDK::FString ueQuery(wQuery.c_str());
-		SDK::FText ueText = SDK::UKismetTextLibrary::Conv_StringToText(ueQuery);
-
-		SearchField->SetText(ueText);
-		if (IsValidLiveObject(SearchField->TextBox))
-		{
-			SearchField->TextBox->SetText(ueText);
-		}
-		SearchField->OnTextChangedInternal(ueText);
-
-		// Ensure MapBuilderSearchWidget updates its query state even if delegate invocation list differs
-		bool bNotifiedSearchWidget = false;
-		const auto& textChangedInvList = SearchField->OnTextChanged.InvocationList;
-		for (int32_t i = 0; i < textChangedInvList.Num(); ++i)
-		{
-			if (textChangedInvList[i].Object.Get() == SearchWidget)
+			g_usedOnlineCommunitySearch = false;
+			if (IsValidLiveObject(SearchWidget->LatestButton) && SearchWidget->LatestButton->GetIsEnabled())
 			{
-				bNotifiedSearchWidget = true;
-				break;
+				TriggerSearchWidgetButton(
+					SearchWidget,
+					SearchWidget->LatestButton,
+					"OnLatestButtonClicked",
+					&SDK::UMapBuilderSearchWidget::OnLatestButtonClicked);
 			}
-		}
-		if (!bNotifiedSearchWidget)
-		{
-			SearchWidget->OnSearchFieldTextChanged(ueText);
-		}
-
-		bool bTriggeredSearchButton = false;
-		if (IsValidLiveObject(SearchWidget->SearchButton))
-		{
-			const auto& clickedInvList = SearchWidget->SearchButton->OnClicked.InvocationList;
-			for (int32_t i = 0; i < clickedInvList.Num(); ++i)
+			else
 			{
-				const SDK::FScriptDelegate& del = clickedInvList[i];
-				SDK::UObject* targetObj = del.Object.Get();
-				if (IsValidLiveObject(targetObj) && targetObj->Class)
-				{
-					if (SDK::UFunction* fn = targetObj->Class->GetFunction(del.FunctionName))
-					{
-						targetObj->ProcessEvent(fn, nullptr);
-						bTriggeredSearchButton = true;
-					}
-				}
+				SearchWidget->OnLatestButtonClicked();
 			}
+
+			if (!IsCommunityMapsFetching() && CollectCommunityEntries(SearchWidget).empty())
+			{
+				SearchWidget->GetMaps();
+			}
+
+			result.bSawLoading = IsCommunityMapsFetching();
+			LogCommunitySearchWidgetDiagnostics("PostReset", ActiveMapListWidget, SearchWidget);
+			Logger::Printf("[STAGE 3] Triggered Community Latest reset (sawLoading=%d)\n",
+				result.bSawLoading ? 1 : 0);
+			return result;
 		}
 
-		if (!bTriggeredSearchButton)
+		const std::wstring wQuery = Utf8ToWide(trimmedQuery);
+		if (wQuery.empty())
 		{
-			SearchWidget->OnSearchButtonClicked();
+			result.ErrorMessage = "Invalid UTF-8 encoding in search query.";
+			return result;
+		}
+		const SDK::FText ueText = SDK::UKismetTextLibrary::Conv_StringToText(SDK::FString(wQuery.c_str()));
+
+		// Non-destructive local filter first: matches map names OR creators in MapListData,
+		// updates SearchField visually and filters MapListView without wiping MapListData via SearchButton.
+		const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> localMatches =
+			CollectFilteredCommunityEntries(SearchWidget, trimmedQuery);
+		if (!localMatches.empty())
+		{
+			g_activeCommunityFilterQuery = trimmedQuery;
+			EnsureCommunityAllMapsView(ActiveMapListWidget, SearchWidget);
+			SetCommunitySearchFieldTextCleanly(SearchWidget, SearchField, ueText, trimmedQuery);
+			SyncCommunityListViewToEntries(SearchWidget->MapListWidget, localMatches);
+
+			result.bStarted = true;
+			result.bCompletedSynchronously = true;
+			result.bUsedLocalFilter = true;
+			result.AppliedQuery = trimmedQuery;
+			LogCommunitySearchWidgetDiagnostics("PostLocalFilter", ActiveMapListWidget, SearchWidget);
+			Logger::Printf("[STAGE 3] Matched %zu loaded Community map(s) locally for '%s' (SearchField & MapListView updated).\n",
+				localMatches.size(),
+				trimmedQuery.c_str());
+			return result;
 		}
 
-		if (query.empty() && !IsCommunityMapsFetching())
+		// Fallback to in-game Creator/StreamerTag search when nothing in the currently loaded list matches
+		if (IsCommunityMapsFetching())
 		{
-			SearchWidget->GetMaps();
+			result.ErrorMessage = "Community maps are still loading. Wait a moment and try again.";
+			return result;
 		}
+
+		if (IsValidLiveObject(SearchWidget->SearchButton) && !SearchWidget->SearchButton->GetIsEnabled())
+		{
+			result.ErrorMessage = "The Community search button is currently disabled (possibly on search cooldown). Try again in a moment or pass \"\" to reset.";
+			return result;
+		}
+
+		ClearCommunityMapFilter();
+		EnsureCommunityAllMapsView(ActiveMapListWidget, SearchWidget);
+		SetCommunitySearchFieldTextCleanly(SearchWidget, SearchField, ueText, trimmedQuery);
+
+		if (IsValidLiveObject(SearchWidget->SearchButton) && !SearchWidget->SearchButton->GetIsEnabled())
+		{
+			result.ErrorMessage = "The Community search button is currently disabled for that query. Try again in a moment or pass \"\" to reset.";
+			return result;
+		}
+
+		g_usedOnlineCommunitySearch = true;
+		TriggerSearchWidgetButton(
+			SearchWidget,
+			SearchWidget->SearchButton,
+			"OnSearchButtonClicked",
+			&SDK::UMapBuilderSearchWidget::OnSearchButtonClicked);
 
 		result.bStarted = true;
+		result.AppliedQuery = trimmedQuery;
 		result.bSawLoading = IsCommunityMapsFetching();
-		Logger::Printf("[STAGE 3] Started Community map search for '%s' (sawLoading=%d)\n",
-			query.c_str(),
+		LogCommunitySearchWidgetDiagnostics("PostSearch", ActiveMapListWidget, SearchWidget);
+		Logger::Printf("[STAGE 3] Started online Community UI search for '%s' (sawLoading=%d)\n",
+			trimmedQuery.c_str(),
 			result.bSawLoading ? 1 : 0);
 		return result;
 	}
@@ -877,7 +1513,8 @@ namespace Mode_Menu
 		if (!IsValidLiveObject(SearchWidget))
 			return outMaps;
 
-		const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> entries = CollectCommunityEntries(SearchWidget);
+		const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> entries =
+			CollectFilteredCommunityEntries(SearchWidget, g_activeCommunityFilterQuery);
 		const size_t limit = (maxResults > 0 && entries.size() > maxResults) ? maxResults : entries.size();
 		outMaps.reserve(limit);
 
@@ -931,38 +1568,77 @@ namespace Mode_Menu
 			return result;
 		}
 
-		const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> entries = CollectCommunityEntries(SearchWidget);
+		std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> entries =
+			CollectFilteredCommunityEntries(SearchWidget, g_activeCommunityFilterQuery);
+		if (entries.empty())
+		{
+			entries = CollectCommunityEntries(SearchWidget);
+		}
 		if (entries.empty())
 		{
 			result.ErrorMessage = "No community maps are currently listed. Try searching with search_community_maps first.";
 			return result;
 		}
 
-		const std::string queryLower = ToLowerAscii(mapName);
-		int bestIdx = -1;
-		int bestScore = 0; // 3 = exact, 2 = prefix, 1 = substring
-
-		for (size_t i = 0; i < entries.size(); ++i)
+		const std::string trimmedMapName = TrimAsciiWhitespace(mapName);
+		const std::string queryLower = ToLowerAscii(trimmedMapName);
+		const std::string queryNorm = NormalizeSearchTokenText(trimmedMapName);
+		auto findBestMatch = [&queryLower, &queryNorm](const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*>& pool) -> int
 		{
-			const std::string candidateName = CleanPlayerNameUtf8(entries[i]->MapData.MapName.ToWString());
-			const std::string candidateLower = ToLowerAscii(candidateName);
-			if (candidateLower.empty())
-				continue;
-
-			int score = 0;
-			if (candidateLower == queryLower)
-				score = 3;
-			else if (candidateLower.rfind(queryLower, 0) == 0)
-				score = 2;
-			else if (candidateLower.find(queryLower) != std::string::npos)
-				score = 1;
-
-			if (score > bestScore)
+			int bestIdx = -1;
+			int bestScore = 0; // 6=exact, 5=exact(norm), 4=prefix, 3=prefix(norm), 2=substr, 1=substr(norm)
+			for (size_t i = 0; i < pool.size(); ++i)
 			{
-				bestScore = score;
-				bestIdx = static_cast<int>(i);
-				if (score == 3)
-					break;
+				const std::string candidateName = CleanPlayerNameUtf8(pool[i]->MapData.MapName.ToWString());
+				const std::string candidateLower = ToLowerAscii(candidateName);
+				if (candidateLower.empty())
+					continue;
+
+				int score = 0;
+				if (!queryLower.empty())
+				{
+					if (candidateLower == queryLower)
+						score = 6;
+					else if (candidateLower.rfind(queryLower, 0) == 0)
+						score = 4;
+					else if (candidateLower.find(queryLower) != std::string::npos)
+						score = 2;
+				}
+
+				if (score == 0 && !queryNorm.empty())
+				{
+					const std::string candidateNorm = NormalizeSearchTokenText(candidateName);
+					if (!candidateNorm.empty())
+					{
+						if (candidateNorm == queryNorm)
+							score = 5;
+						else if (candidateNorm.rfind(queryNorm, 0) == 0)
+							score = 3;
+						else if (candidateNorm.find(queryNorm) != std::string::npos)
+							score = 1;
+					}
+				}
+
+				if (score > bestScore)
+				{
+					bestScore = score;
+					bestIdx = static_cast<int>(i);
+					if (score == 6)
+						break;
+				}
+			}
+			return bestIdx;
+		};
+
+		int bestIdx = findBestMatch(entries);
+		if (bestIdx < 0 && !g_activeCommunityFilterQuery.empty())
+		{
+			const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> allEntries = CollectCommunityEntries(SearchWidget);
+			const int fallbackIdx = findBestMatch(allEntries);
+			if (fallbackIdx >= 0)
+			{
+				entries = std::move(allEntries);
+				bestIdx = fallbackIdx;
 			}
 		}
 
@@ -974,10 +1650,11 @@ namespace Mode_Menu
 
 		SDK::UCMBGlobalMapListEntryWidgetObject* chosenEntry = entries[static_cast<size_t>(bestIdx)];
 		SDK::UCMBGlobalMapListWidget* GlobalListWidget = SearchWidget->MapListWidget;
-		if (IsValidLiveObject(GlobalListWidget) && IsValidLiveObject(GlobalListWidget->MapListView))
+		const int32_t realListIndex = FindCommunityEntryListIndex(GlobalListWidget, chosenEntry);
+		if (realListIndex >= 0 && IsValidLiveObject(GlobalListWidget) && IsValidLiveObject(GlobalListWidget->MapListView))
 		{
-			GlobalListWidget->MapListView->SetSelectedIndex(bestIdx);
-			GlobalListWidget->MapListView->ScrollIndexIntoView(bestIdx);
+			GlobalListWidget->MapListView->SetSelectedIndex(realListIndex);
+			GlobalListWidget->MapListView->ScrollIndexIntoView(realListIndex);
 		}
 
 		SearchWidget->OnMapClicked(chosenEntry);
@@ -998,10 +1675,11 @@ namespace Mode_Menu
 				result.MapName = "Community Map #" + std::to_string(customMap.mapid);
 
 			result.bSuccess = true;
-			Logger::Printf("[STAGE 3] Selected Community Map by search/name: %s (ID=%d, Creator=%s) <<\n",
+			Logger::Printf("[STAGE 3] Selected Community Map by search/name: %s (ID=%d, Creator=%s, listIdx=%d) <<\n",
 				result.MapName.c_str(),
 				customMap.mapid,
-				result.CreatorName.c_str());
+				result.CreatorName.c_str(),
+				realListIndex);
 			return result;
 		}
 
@@ -1112,28 +1790,33 @@ namespace Mode_Menu
 
 		// Community category
 		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
-		const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> candidates = CollectCommunityEntries(SearchWidget);
+		const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> candidates =
+			CollectFilteredCommunityEntries(SearchWidget, g_activeCommunityFilterQuery);
 		if (candidates.empty())
 		{
 			result.ErrorMessage = "No community maps are currently listed to randomize from. Try clearing or changing the search query.";
 			return result;
 		}
 
-		if (ActiveRandomButton)
+		SDK::FGlobalCustomMap customMap{};
+		if (g_activeCommunityFilterQuery.empty())
 		{
-			ActiveRandomButton->BP_OnPressed();
-			ActiveRandomButton->HandleButtonPressed();
-			ActiveRandomButton->HandleButtonClicked();
-			ActiveRandomButton->BP_OnReleased();
-			ActiveRandomButton->HandleButtonReleased();
-		}
+			if (ActiveRandomButton)
+			{
+				ActiveRandomButton->BP_OnPressed();
+				ActiveRandomButton->HandleButtonPressed();
+				ActiveRandomButton->HandleButtonClicked();
+				ActiveRandomButton->BP_OnReleased();
+				ActiveRandomButton->HandleButtonReleased();
+			}
 
-		SDK::FGlobalCustomMap customMap = ActiveMapListWidget->GetSelectedCustomMap();
-
-		if ((customMap.mapid == 0 || customMap.MapName.ToWString().empty()) && IsValidLiveObject(SearchWidget))
-		{
-			SearchWidget->SelectRandomMap();
 			customMap = ActiveMapListWidget->GetSelectedCustomMap();
+
+			if ((customMap.mapid == 0 || customMap.MapName.ToWString().empty()) && IsValidLiveObject(SearchWidget))
+			{
+				SearchWidget->SelectRandomMap();
+				customMap = ActiveMapListWidget->GetSelectedCustomMap();
+			}
 		}
 
 		if (customMap.mapid == 0 || customMap.MapName.ToWString().empty())
@@ -1141,11 +1824,12 @@ namespace Mode_Menu
 			const int chosenIdx = PickRandomIndex(static_cast<int>(candidates.size()));
 			SDK::UCMBGlobalMapListEntryWidgetObject* chosenEntry = candidates[static_cast<size_t>(chosenIdx)];
 			SDK::UCMBGlobalMapListWidget* GlobalListWidget = SearchWidget->MapListWidget;
+			const int32_t realListIndex = FindCommunityEntryListIndex(GlobalListWidget, chosenEntry);
 
-			if (IsValidLiveObject(GlobalListWidget) && IsValidLiveObject(GlobalListWidget->MapListView))
+			if (realListIndex >= 0 && IsValidLiveObject(GlobalListWidget) && IsValidLiveObject(GlobalListWidget->MapListView))
 			{
-				GlobalListWidget->MapListView->SetSelectedIndex(chosenIdx);
-				GlobalListWidget->MapListView->ScrollIndexIntoView(chosenIdx);
+				GlobalListWidget->MapListView->SetSelectedIndex(realListIndex);
+				GlobalListWidget->MapListView->ScrollIndexIntoView(realListIndex);
 			}
 
 			SearchWidget->OnMapClicked(chosenEntry);

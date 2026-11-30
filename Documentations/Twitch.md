@@ -99,7 +99,7 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 | `select_race_mode` | `1` | *(none)* | Selects Race mode and advances to stage `2`. |
 | `randomize_race_map` | `2` | *(none)* | Picks a random track from the currently selected category (`standard`, `laps`, or `community`) and advances to stage `3`. |
 | `switch_race_category` | `2` | `{"category": "standard"\|"laps"\|"community"}` | Switches the race track category tab on the map selection screen (stays on stage `2`). |
-| `search_community_maps` | `2` | `{"query": "<string>"}` | Searches community maps while on the `community` tab (pass `""` to reset the search filter). |
+| `search_community_maps` | `2` | `{"query": "<string>"}` | Filters loaded community maps by name/creator or searches creators online while on the `community` tab (pass `""` to reset to Latest maps). |
 | `select_community_map` | `2` | `{"map_name": "<string>"}` | Selects a community map matching `map_name` from the current `community` list and advances to stage `3`. |
 | `race_start_lobby` | `3` | *(none)* | Opens the race lobby and advances to stage `4`. |
 | `menu_go_back` | `2`, `3` | *(none)* | Clicks the Back button and returns to stage `1`. |

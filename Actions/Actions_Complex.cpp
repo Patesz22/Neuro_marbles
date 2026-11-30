@@ -38,14 +38,14 @@ namespace Mode_Race
 		{
 			actSearchCommunityMaps = new NeuroIXWebsocket::Action(
 				"search_community_maps",
-				"Search for player-made community maps in the Community tab! Pass an empty string to reset the search filter.",
+				"Search or filter player-made community maps in the Community tab! Matches loaded map names/creators locally or searches creators online. Pass an empty string to reset to Latest maps.",
 				nlohmann::json::parse(R"(
                     {
                         "type": "object",
                         "properties": {
                             "query": {
                                 "type": "string",
-                                "description": "Search text for community map name or keyword (empty string clears the search)."
+                                "description": "Community map name keyword (filters loaded maps) or creator username to search (empty string resets to Latest maps)."
                             }
                         },
                         "required": ["query"]

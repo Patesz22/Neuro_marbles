@@ -30,7 +30,11 @@ namespace Mode_Menu
 	struct CommunitySearchStartResult
 	{
 		bool bStarted = false;
+		bool bCompletedSynchronously = false;
+		bool bUsedLocalFilter = false;
+		bool bWasReset = false;
 		bool bSawLoading = false;
+		std::string AppliedQuery;
 		std::string ErrorMessage;
 	};
 
@@ -45,6 +49,9 @@ namespace Mode_Menu
 	bool AreRaceMapsReady(ERaceMapCategory targetCategory);
 	bool IsRaceCategoryLoading(ERaceMapCategory targetCategory);
 	bool IsCommunityMapsFetching();
+	void ClearCommunityMapFilter();
+	void SyncCommunityManualUiReset();
+	std::string GetActiveCommunityMapFilter();
 	CommunitySearchStartResult StartCommunityMapSearch(const std::string& query);
 	std::vector<CommunityMapInfo> GetVisibleCommunityMaps(size_t maxResults = 25);
 	RandomizeMapResult SelectCommunityMap(const std::string& mapName);
