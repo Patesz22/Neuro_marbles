@@ -88,7 +88,7 @@ This project requires a C++ compiler compatible with C++17 or higher.
 
 - [ ] more gamemodes
 - [x] ~~Organize project files~~
-- [ ] support for community maps
+- [x] ~~support for community maps~~ (and laps maps)
 - [x] ~~change "force action menu navigation" to normal action based~~
 - [x] ~~send neuro context on race results (finished, DNF) - without context flooding (top 10 sent)~~
 - [x] ~~make camera automatically rotate on race start~~ **manual action**
