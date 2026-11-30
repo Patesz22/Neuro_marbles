@@ -93,6 +93,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 				{
 					bWasBotActiveInTick = false;
 					Mode_Race::CancelPendingRandomize(client, "The integration is currently paused.");
+					Mode_Race::CancelPendingExitToMenu(client, "The integration is currently paused.");
 					PendingAction staleAction;
 					while (gameState.TryPopPendingAction(staleAction))
 					{

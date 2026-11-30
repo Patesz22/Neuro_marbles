@@ -25,21 +25,61 @@ namespace Mode_Race
 	static int lastDeadCount = 0;
 
 	static std::chrono::steady_clock::time_point raceCommentaryReadyTime{};
-	static std::chrono::steady_clock::time_point raceFocusActionsReadyTime{};
-	static bool raceFocusActionsRegistered = false;
+	static std::chrono::steady_clock::time_point raceStartActionsReadyTime{};
+	static bool raceStartedActionsRegistered = false;
+	static bool communitySearchActionsRegistered = false;
 	static int raceFinishStep = 0;
 	static std::chrono::steady_clock::time_point raceFinishStepTime{};
 
-	bool AreRaceFocusActionsReady()
+	enum class EPendingMapOp
 	{
-		return raceFocusActionsRegistered;
+		None,
+		Randomize,
+		SwitchCategory,
+		CommunitySearch
+	};
+
+	static EPendingMapOp pendingMapOp = EPendingMapOp::None;
+	static Mode_Menu::ERaceMapCategory pendingMapCategory = Mode_Menu::ERaceMapCategory::Standard;
+	static PendingAction pendingMapAction{};
+	static std::chrono::steady_clock::time_point pendingMapMinWaitTime{};
+	static std::chrono::steady_clock::time_point pendingMapDeadline{};
+	static bool pendingSearchSawLoading = false;
+
+	static bool pendingExitToMenu = false;
+	static PendingAction pendingExitAction{};
+	static std::chrono::steady_clock::time_point pendingExitMinWaitTime{};
+	static std::chrono::steady_clock::time_point pendingExitNextPollTime{};
+	static std::chrono::steady_clock::time_point pendingExitDeadline{};
+	static std::chrono::steady_clock::time_point pendingFocusCameraDistanceApplyUntil{};
+
+	bool AreRaceStartedActionsReady()
+	{
+		return raceStartedActionsRegistered;
+	}
+
+	void SetRaceStartedActionsRegistered(bool bRegistered)
+	{
+		raceStartedActionsRegistered = bRegistered;
+	}
+
+	bool AreCommunitySearchActionsReady()
+	{
+		Mode_Menu::ERaceMapCategory currentCategory = Mode_Menu::ERaceMapCategory::Standard;
+		return Mode_Menu::GetCurrentRaceMapCategory(currentCategory) &&
+			currentCategory == Mode_Menu::ERaceMapCategory::Community;
+	}
+
+	void SetCommunitySearchActionsRegistered(bool bRegistered)
+	{
+		communitySearchActionsRegistered = bRegistered;
 	}
 
 	// Race-Specific Neuro Actions
 	nlohmann::json empty_schema;
 	NeuroIXWebsocket::Action actMenuGoBack("menu_go_back", "Go back to the gamemode selection menu screen.", empty_schema);
 
-	NeuroIXWebsocket::Action actRaceRandomMap("randomize_race_map", "Pick a random track to race on!", empty_schema);
+	NeuroIXWebsocket::Action actRaceRandomMap("randomize_race_map", "Randomize the race map from the currently selected track category!", empty_schema);
 	NeuroIXWebsocket::Action actRaceStartLobby("race_start_lobby", "Start the lobby so players can join!", empty_schema);
 	NeuroIXWebsocket::Action actRaceJoinGame("race_join_game", "Spawn your own marble into the race!", empty_schema);
 	NeuroIXWebsocket::Action actRaceStartGame("race_start_game", "Start the race on the current map once chat has finished joining or the lobby is full.", empty_schema);
@@ -50,6 +90,152 @@ namespace Mode_Race
 	NeuroIXWebsocket::Action actRotateCamera("rotate_cam", "Rotate the camera so chat can see better", empty_schema);
 	NeuroIXWebsocket::Action actResultMainMenu("result_exit_race_menu", "Exit to main menu after seeing the results.", empty_schema);
 	NeuroIXWebsocket::Action actResultNextRandomMap("result_next_random_map", "Start the next map, randomly", empty_schema);
+
+	static void SyncCommunityActionsForCategory(NeuroMarbles& client, Mode_Menu::ERaceMapCategory category)
+	{
+		if (category == Mode_Menu::ERaceMapCategory::Community)
+		{
+			if (!communitySearchActionsRegistered && actSearchCommunityMaps && actSelectCommunityMap)
+			{
+				client.sendRegisterActions({ *actSearchCommunityMaps, *actSelectCommunityMap });
+				communitySearchActionsRegistered = true;
+				Logger::Printf("[STAGE 3] Registered community map search/select actions.\n");
+			}
+		}
+		else
+		{
+			if (communitySearchActionsRegistered)
+			{
+				client.sendUnregisterActions({ "search_community_maps", "select_community_map" });
+				communitySearchActionsRegistered = false;
+				Logger::Printf("[STAGE 3] Unregistered community map search/select actions.\n");
+			}
+		}
+	}
+
+	static std::string FormatSelectedMapSummary(Mode_Menu::ERaceMapCategory category, const Mode_Menu::RandomizeMapResult& res)
+	{
+		std::string summary = "Map selected (";
+		summary.append(Mode_Menu::RaceMapCategoryToString(category));
+		summary.append("): ");
+		summary.append(res.MapName);
+		if (!res.CreatorName.empty())
+		{
+			summary.append(" by ");
+			summary.append(res.CreatorName);
+		}
+		return summary;
+	}
+
+	static bool FinishRandomizeNow(NeuroMarbles& client, MarblesGameState& state, Mode_Menu::ERaceMapCategory category, const PendingAction& action, std::string& outResp)
+	{
+		const Mode_Menu::RandomizeMapResult mapRes = Mode_Menu::RandomizeRaceMap(category);
+		if (mapRes.bSuccess)
+		{
+			const std::string summary = FormatSelectedMapSummary(category, mapRes);
+			Logger::Printf("[Action]: STAGE 3: %s\n", summary.c_str());
+			state.CurrentState.store(STAGE_Race_Lobby_Start, std::memory_order_release);
+			client.sendContext(summary, false);
+			outResp = "Picked a random " + std::string(Mode_Menu::RaceMapCategoryToString(category)) + " map: " + mapRes.MapName +
+				(!mapRes.CreatorName.empty() ? (" by " + mapRes.CreatorName) : "") + "!";
+			return true;
+		}
+
+		outResp = mapRes.ErrorMessage.empty() ? "Could not randomize a map for that category." : mapRes.ErrorMessage;
+		return false;
+	}
+
+	static std::string FormatCommunityMapListMessage(const std::vector<Mode_Menu::CommunityMapInfo>& maps, bool bIsSearchResult)
+	{
+		if (maps.empty())
+		{
+			return bIsSearchResult
+				? "Community search finished, but 0 maps matched. Try a different query or pass an empty string \"\" to clear the search."
+				: "Switched to the Community track category! No maps are currently listed yet; use search_community_maps to search or try randomize_race_map once maps load.";
+		}
+
+		std::string msg = bIsSearchResult
+			? ("Found " + std::to_string(maps.size()) + " community map(s)" + (maps.size() >= 15 ? " (showing top 15)" : "") + ":\n")
+			: ("Switched to the Community track category! Showing " + std::to_string(maps.size()) + " listed map(s)" + (maps.size() >= 10 ? " (preview)" : "") + ":\n");
+
+		for (size_t i = 0; i < maps.size(); ++i)
+		{
+			msg += std::to_string(i + 1) + ". " + maps[i].MapName;
+			if (!maps[i].CreatorName.empty())
+			{
+				msg += " (by " + maps[i].CreatorName + ")";
+			}
+			msg += "\n";
+		}
+
+		msg += "Use select_community_map with 'map_name' to pick one, randomize_race_map to pick randomly from the current list, or search_community_maps to search.";
+		return msg;
+	}
+
+	static bool FinishSwitchCategoryNow(NeuroMarbles& client, Mode_Menu::ERaceMapCategory category, bool bAlreadySelected, std::string& outResp)
+	{
+		SyncCommunityActionsForCategory(client, category);
+
+		const std::string catName = Mode_Menu::RaceMapCategoryToString(category);
+		Logger::Printf("[Action]: STAGE 3: Active race category is now '%s' (alreadySelected=%d).\n",
+			catName.c_str(), bAlreadySelected ? 1 : 0);
+
+		if (category == Mode_Menu::ERaceMapCategory::Community)
+		{
+			const std::vector<Mode_Menu::CommunityMapInfo> maps = Mode_Menu::GetVisibleCommunityMaps(10);
+			outResp = FormatCommunityMapListMessage(maps, false);
+		}
+		else
+		{
+			outResp = (bAlreadySelected ? "Already on the " : "Switched to the ") + catName +
+				" track category! Use randomize_race_map to pick a random track from this category, or switch_race_category to change tabs.";
+		}
+		return true;
+	}
+
+	static bool FinishCommunitySearchNow(std::string& outResp)
+	{
+		const std::vector<Mode_Menu::CommunityMapInfo> maps = Mode_Menu::GetVisibleCommunityMaps(15);
+		Logger::Printf("[Action]: STAGE 3: Community search completed with %zu visible map(s).\n", maps.size());
+		outResp = FormatCommunityMapListMessage(maps, true);
+		return true;
+	}
+
+	void CancelPendingRandomize(NeuroMarbles& client, const std::string& reason)
+	{
+		if (pendingMapOp == EPendingMapOp::None)
+			return;
+
+		PendingAction stale = std::move(pendingMapAction);
+		pendingMapOp = EPendingMapOp::None;
+		pendingMapAction = {};
+		pendingMapMinWaitTime = {};
+		pendingMapDeadline = {};
+		pendingSearchSawLoading = false;
+
+		if (stale.HasNeuroResponse)
+		{
+			client.sendActionResultById(stale.ResponseId, false, reason);
+		}
+	}
+
+	void CancelPendingExitToMenu(NeuroMarbles& client, const std::string& reason)
+	{
+		if (!pendingExitToMenu)
+			return;
+
+		PendingAction stale = std::move(pendingExitAction);
+		pendingExitToMenu = false;
+		pendingExitAction = {};
+		pendingExitMinWaitTime = {};
+		pendingExitNextPollTime = {};
+		pendingExitDeadline = {};
+
+		if (stale.HasNeuroResponse)
+		{
+			client.sendActionResultById(stale.ResponseId, false, reason);
+		}
+	}
 
 	static void ResetRaceSessionState(MarblesGameState& state, bool bResetMaxLobbySize)
 	{
@@ -67,10 +253,22 @@ namespace Mode_Race
 		lastAnnouncementTick = 0;
 		lastDeadCount = 0;
 		raceCommentaryReadyTime = {};
-		raceFocusActionsReadyTime = {};
-		raceFocusActionsRegistered = false;
+		raceStartActionsReadyTime = {};
+		raceStartedActionsRegistered = false;
+		communitySearchActionsRegistered = false;
 		raceFinishStep = 0;
 		raceFinishStepTime = {};
+		pendingMapOp = EPendingMapOp::None;
+		pendingMapAction = {};
+		pendingMapMinWaitTime = {};
+		pendingMapDeadline = {};
+		pendingSearchSawLoading = false;
+		pendingExitToMenu = false;
+		pendingExitAction = {};
+		pendingExitMinWaitTime = {};
+		pendingExitNextPollTime = {};
+		pendingExitDeadline = {};
+		pendingFocusCameraDistanceApplyUntil = {};
 		state.ActiveMassModifiers.clear();
 		state.ActiveSizeModifiers.clear();
 		state.IsGravityModified = false;
@@ -90,6 +288,7 @@ namespace Mode_Race
 
 		if (action.ActionName == "menu_go_back")
 		{
+			CancelPendingRandomize(client, "Cancelled map selection because we returned to the previous menu.");
 			if (Mode_Menu::ClickGenericButton("BackButton"))
 			{
 				Logger::Printf("[Action]: STAGE 1: Back button pressed.\n");
@@ -123,18 +322,214 @@ namespace Mode_Race
 		{
 			if (action.ActionName == "randomize_race_map")
 			{
-				std::string mapName = Mode_Menu::ClickRandomizeButton();
-				if (!mapName.empty())
+				if (pendingMapOp != EPendingMapOp::None)
 				{
-					Logger::Printf("[Action]: STAGE 3: Map selected: %s\n", mapName.c_str());
-					state.CurrentState.store(STAGE_Race_Lobby_Start, std::memory_order_release);
-					client.sendContext("Map selected: " + mapName, false);
-					bSuccess = true;
-					resp = "Spinning the wheel for a random map!";
+					resp = "A map operation is already in progress, please wait a moment.";
+					break;
+				}
+
+				Mode_Menu::ERaceMapCategory currentCategory = Mode_Menu::ERaceMapCategory::Standard;
+				if (!Mode_Menu::GetCurrentRaceMapCategory(currentCategory))
+				{
+					resp = "Could not find the active race map selection screen.";
+					break;
+				}
+
+				if (Mode_Menu::AreRaceMapsReady(currentCategory))
+				{
+					bSuccess = FinishRandomizeNow(client, state, currentCategory, action, resp);
+				}
+				else if (Mode_Menu::IsRaceCategoryLoading(currentCategory))
+				{
+					const auto now = std::chrono::steady_clock::now();
+					pendingMapOp = EPendingMapOp::Randomize;
+					pendingMapCategory = currentCategory;
+					pendingMapAction = action;
+					pendingMapMinWaitTime = now;
+					pendingMapDeadline = now + std::chrono::seconds(15);
+
+					Logger::Printf("[STAGE 3] Waiting for '%s' map list to finish loading before randomizing...\n",
+						Mode_Menu::RaceMapCategoryToString(currentCategory));
+					return; // Defer action result until async map load finishes in ProcessIdle
 				}
 				else
 				{
-					resp = "Could not find the randomize map button yet.";
+					resp = (currentCategory == Mode_Menu::ERaceMapCategory::Community)
+						? "No community maps are currently listed to randomize from. Try searching with search_community_maps or passing an empty query to clear the filter."
+						: "No maps are currently loaded in this category.";
+				}
+			}
+			else if (action.ActionName == "switch_race_category")
+			{
+				if (pendingMapOp != EPendingMapOp::None)
+				{
+					resp = "A map operation is already in progress, please wait a moment.";
+					break;
+				}
+
+				Mode_Menu::ERaceMapCategory targetCategory = Mode_Menu::ERaceMapCategory::Standard;
+				bool bValidCategory = false;
+
+				if (!action.RawData.empty())
+				{
+					try
+					{
+						nlohmann::json parsedData = nlohmann::json::parse(action.RawData);
+						if (parsedData.is_string())
+						{
+							parsedData = nlohmann::json::parse(parsedData.get<std::string>());
+						}
+
+						if (parsedData.is_object() && parsedData.contains("category") && parsedData["category"].is_string())
+						{
+							bValidCategory = Mode_Menu::TryParseRaceMapCategory(parsedData["category"].get<std::string>(), targetCategory);
+						}
+					}
+					catch (const std::exception& e)
+					{
+						Logger::Printf("[DEBUG] JSON Parse Error in switch_race_category: %s\n", e.what());
+					}
+				}
+
+				if (!bValidCategory)
+				{
+					resp = "Invalid 'category'. Must be 'standard', 'laps', or 'community'.";
+					break;
+				}
+
+				bool bDidSwitch = false;
+				if (!Mode_Menu::SwitchToRaceMapCategory(targetCategory, &bDidSwitch))
+				{
+					resp = std::string("Could not switch to the ") + Mode_Menu::RaceMapCategoryToString(targetCategory) + " map tab.";
+					break;
+				}
+
+				if (!bDidSwitch && !Mode_Menu::IsRaceCategoryLoading(targetCategory))
+				{
+					bSuccess = FinishSwitchCategoryNow(client, targetCategory, true, resp);
+				}
+				else
+				{
+					const auto now = std::chrono::steady_clock::now();
+					pendingMapOp = EPendingMapOp::SwitchCategory;
+					pendingMapCategory = targetCategory;
+					pendingMapAction = action;
+					pendingMapMinWaitTime = bDidSwitch ? (now + std::chrono::milliseconds(250)) : now;
+					pendingMapDeadline = now + std::chrono::seconds(12);
+					pendingSearchSawLoading = Mode_Menu::IsRaceCategoryLoading(targetCategory);
+
+					Logger::Printf("[STAGE 3] Switching tab to '%s' and waiting for map list...\n",
+						Mode_Menu::RaceMapCategoryToString(targetCategory));
+					return; // Defer action result until tab switch/load finishes in ProcessIdle
+				}
+			}
+			else if (action.ActionName == "search_community_maps")
+			{
+				if (pendingMapOp != EPendingMapOp::None)
+				{
+					resp = "A map operation is already in progress, please wait a moment.";
+					break;
+				}
+
+				std::string query;
+				bool bValidQuery = false;
+
+				if (!action.RawData.empty())
+				{
+					try
+					{
+						nlohmann::json parsedData = nlohmann::json::parse(action.RawData);
+						if (parsedData.is_string())
+						{
+							parsedData = nlohmann::json::parse(parsedData.get<std::string>());
+						}
+
+						if (parsedData.is_object() && parsedData.contains("query") && parsedData["query"].is_string())
+						{
+							query = parsedData["query"].get<std::string>();
+							bValidQuery = true;
+						}
+					}
+					catch (const std::exception& e)
+					{
+						Logger::Printf("[DEBUG] JSON Parse Error in search_community_maps: %s\n", e.what());
+					}
+				}
+
+				if (!bValidQuery)
+				{
+					resp = "The data format is incorrect. Please provide a string 'query'.";
+					break;
+				}
+
+				const Mode_Menu::CommunitySearchStartResult searchStart = Mode_Menu::StartCommunityMapSearch(query);
+				if (!searchStart.bStarted)
+				{
+					resp = searchStart.ErrorMessage.empty() ? "Could not start community map search." : searchStart.ErrorMessage;
+					break;
+				}
+
+				const auto now = std::chrono::steady_clock::now();
+				pendingMapOp = EPendingMapOp::CommunitySearch;
+				pendingMapCategory = Mode_Menu::ERaceMapCategory::Community;
+				pendingMapAction = action;
+				pendingSearchSawLoading = searchStart.bSawLoading;
+				pendingMapMinWaitTime = now + std::chrono::milliseconds(500);
+				pendingMapDeadline = now + std::chrono::seconds(15);
+
+				Logger::Printf("[STAGE 3] Waiting for Community map search results for '%s'...\n", query.c_str());
+				return; // Defer action result until search finishes in ProcessIdle
+			}
+			else if (action.ActionName == "select_community_map")
+			{
+				if (pendingMapOp != EPendingMapOp::None)
+				{
+					resp = "A map operation is already in progress, please wait a moment.";
+					break;
+				}
+
+				std::string mapName;
+				if (!action.RawData.empty())
+				{
+					try
+					{
+						nlohmann::json parsedData = nlohmann::json::parse(action.RawData);
+						if (parsedData.is_string())
+						{
+							parsedData = nlohmann::json::parse(parsedData.get<std::string>());
+						}
+
+						if (parsedData.is_object() && parsedData.contains("map_name") && parsedData["map_name"].is_string())
+						{
+							mapName = parsedData["map_name"].get<std::string>();
+						}
+					}
+					catch (const std::exception& e)
+					{
+						Logger::Printf("[DEBUG] JSON Parse Error in select_community_map: %s\n", e.what());
+					}
+				}
+
+				if (mapName.empty())
+				{
+					resp = "The data format is incorrect. Please provide a non-empty string 'map_name'.";
+					break;
+				}
+
+				const Mode_Menu::RandomizeMapResult selRes = Mode_Menu::SelectCommunityMap(mapName);
+				if (selRes.bSuccess)
+				{
+					const std::string summary = FormatSelectedMapSummary(Mode_Menu::ERaceMapCategory::Community, selRes);
+					Logger::Printf("[Action]: STAGE 3: %s\n", summary.c_str());
+					state.CurrentState.store(STAGE_Race_Lobby_Start, std::memory_order_release);
+					client.sendContext(summary, false);
+					bSuccess = true;
+					resp = "Selected community map: " + selRes.MapName +
+						(!selRes.CreatorName.empty() ? (" by " + selRes.CreatorName) : "") + "!";
+				}
+				else
+				{
+					resp = selRes.ErrorMessage.empty() ? "Could not select that community map." : selRes.ErrorMessage;
 				}
 			}
 			break;
@@ -200,8 +595,8 @@ namespace Mode_Race
 					const auto now = std::chrono::steady_clock::now();
 					state.CurrentState.store(STAGE_Race_Game_Started, std::memory_order_release);
 					raceCommentaryReadyTime = now + std::chrono::seconds(10);
-					raceFocusActionsReadyTime = now + std::chrono::seconds(11);
-					raceFocusActionsRegistered = false;
+					raceStartActionsReadyTime = now + std::chrono::seconds(11);
+					raceStartedActionsRegistered = false;
 					TurnCamera();
 					bSuccess = true;
 					resp = "I have started the race! Let's roll!";
@@ -308,46 +703,64 @@ namespace Mode_Race
 				break;
 			}
 
+			auto formatRaceStartWaitMsg = [](const char* actionDesc) -> std::string
+			{
+				const auto now = std::chrono::steady_clock::now();
+				if (now < raceStartActionsReadyTime)
+				{
+					long long remainingSec = std::chrono::duration_cast<std::chrono::seconds>(
+						raceStartActionsReadyTime - now + std::chrono::milliseconds(999)).count();
+					if (remainingSec < 1)
+						remainingSec = 1;
+					return "The race is still starting! Wait " + std::to_string(remainingSec) +
+						" more second(s) until the countdown finishes before " + actionDesc + ".";
+				}
+				return std::string("The race is still starting! Wait until the countdown finishes before ") + actionDesc + ".";
+			};
+
 			if (action.ActionName == "race_focus_first_place" ||
 				action.ActionName == "race_focus_second_place" ||
 				action.ActionName == "race_focus_third_place")
 			{
-				if (!raceFocusActionsRegistered)
+				if (!raceStartedActionsRegistered)
 				{
-					resp = "The race is still starting! Wait until the countdown finishes before focusing players.";
+					resp = formatRaceStartWaitMsg("focusing players");
 					break;
 				}
 
-				if (action.ActionName == "race_focus_first_place")
+				char focusKey = '1';
+				const char* placeLabel = "first";
+				if (action.ActionName == "race_focus_second_place")
 				{
-					PressKey('1');
-					std::string tmp = "Currently viewing ";
-					tmp.append(GetSpectatedPlayerName());
-					client.sendContext(tmp, false);
-					bSuccess = true;
-					resp = "I am currently watching first place. Let's cheer for them!";
+					focusKey = '2';
+					placeLabel = "second";
 				}
-				else if (action.ActionName == "race_focus_second_place")
+				else if (action.ActionName == "race_focus_third_place")
 				{
-					PressKey('2');
-					std::string tmp = "Currently viewing ";
-					tmp.append(GetSpectatedPlayerName());
-					client.sendContext(tmp, false);
-					bSuccess = true;
-					resp = "I am currently watching second place. Let's cheer for them!";
+					focusKey = '3';
+					placeLabel = "third";
 				}
-				else
-				{
-					PressKey('3');
-					std::string tmp = "Currently viewing ";
-					tmp.append(GetSpectatedPlayerName());
-					client.sendContext(tmp, false);
-					bSuccess = true;
-					resp = "I am currently watching third place. Let's cheer for them!";
-				}
+
+				PressKey(focusKey);
+				SetFocusCameraDistance(200.0f);
+				pendingFocusCameraDistanceApplyUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+
+				std::string tmp = "Currently viewing ";
+				tmp.append(GetSpectatedPlayerName());
+				client.sendContext(tmp, false);
+				bSuccess = true;
+				resp = std::string("I am currently watching ") + placeLabel + " place. Let's cheer for them!";
 			}
 			else if (action.ActionName == "set_global_gravity")
 			{
+				if (!raceStartedActionsRegistered)
+				{
+					if (action.HasNeuroResponse)
+						ClearCooldown("gravity_cooldown");
+					resp = formatRaceStartWaitMsg("changing global gravity");
+					break;
+				}
+
 				try
 				{
 					nlohmann::json parsedData = nlohmann::json::parse(action.RawData);
@@ -389,6 +802,14 @@ namespace Mode_Race
 			}
 			else if (action.ActionName == "set_marble_mass")
 			{
+				if (!raceStartedActionsRegistered)
+				{
+					if (action.HasNeuroResponse)
+						ClearCooldown("mass_cooldown");
+					resp = formatRaceStartWaitMsg("changing marble mass");
+					break;
+				}
+
 				try
 				{
 					nlohmann::json parsedData = nlohmann::json::parse(action.RawData);
@@ -448,6 +869,14 @@ namespace Mode_Race
 			}
 			else if (action.ActionName == "set_marble_size")
 			{
+				if (!raceStartedActionsRegistered)
+				{
+					if (action.HasNeuroResponse)
+						ClearCooldown("size_cooldown");
+					resp = formatRaceStartWaitMsg("changing marble size");
+					break;
+				}
+
 				try
 				{
 					nlohmann::json parsedData = nlohmann::json::parse(action.RawData);
@@ -514,18 +943,33 @@ namespace Mode_Race
 			break;
 
 		case STAGE_Race_Game_At_Results:
+			if (pendingExitToMenu)
+			{
+				resp = "Already returning to the race menu, please wait...";
+				break;
+			}
 			if (action.ActionName == "result_exit_race_menu")
 			{
 				if (ClickReturnToRaceMenu())
 				{
-					ResetRaceSessionState(state, true);
-					state.CurrentState.store(STAGE_Race_Map_Select, std::memory_order_release);
-					bSuccess = true;
-					resp = "I have exited to the main menu.";
+					ResetCachedRacePointers();
+					state.ActiveMassModifiers.clear();
+					state.ActiveSizeModifiers.clear();
+					state.IsGravityModified = false;
+
+					const auto now = std::chrono::steady_clock::now();
+					pendingExitToMenu = true;
+					pendingExitAction = action;
+					pendingExitMinWaitTime = now + std::chrono::milliseconds(500);
+					pendingExitNextPollTime = pendingExitMinWaitTime;
+					pendingExitDeadline = now + std::chrono::seconds(20);
+
+					Logger::Printf("[STAGE 8] Exit to race menu triggered; waiting for menu to load...\n");
+					return;
 				}
 				else
 				{
-					resp = "Could not find the main menu button.";
+					resp = "Could not find the main menu button or it is not ready yet.";
 				}
 			}
 			else if (action.ActionName == "result_next_random_map")
@@ -539,7 +983,7 @@ namespace Mode_Race
 				}
 				else
 				{
-					resp = "Could not find the next random track button.";
+					resp = "Next random track is not available for this mode or the button is not ready.";
 				}
 			}
 			break;
@@ -553,11 +997,205 @@ namespace Mode_Race
 
 	void ProcessIdle(NeuroMarbles& client, MarblesGameState& state, int searchTick)
 	{
-		const ENeuroState currentState = state.CurrentState.load(std::memory_order_acquire);
+		ENeuroState currentState = state.CurrentState.load(std::memory_order_acquire);
+
+		if (pendingMapOp != EPendingMapOp::None)
+		{
+			if (currentState != STAGE_Race_Map_Select)
+			{
+				CancelPendingRandomize(client, "Cancelled map operation because the game state changed.");
+			}
+			else
+			{
+				const auto now = std::chrono::steady_clock::now();
+
+				if (pendingMapOp == EPendingMapOp::Randomize)
+				{
+					const bool bReady = (now >= pendingMapMinWaitTime && Mode_Menu::AreRaceMapsReady(pendingMapCategory));
+					const bool bFinishedEmpty = (now >= (pendingMapMinWaitTime + std::chrono::seconds(1)) &&
+						!Mode_Menu::IsRaceCategoryLoading(pendingMapCategory));
+
+					if (bReady || bFinishedEmpty)
+					{
+						const PendingAction completedAction = std::move(pendingMapAction);
+						const Mode_Menu::ERaceMapCategory completedCategory = pendingMapCategory;
+						pendingMapOp = EPendingMapOp::None;
+						pendingMapAction = {};
+						pendingMapMinWaitTime = {};
+						pendingMapDeadline = {};
+						pendingSearchSawLoading = false;
+
+						std::string resp;
+						const bool bOk = FinishRandomizeNow(client, state, completedCategory, completedAction, resp);
+						if (completedAction.HasNeuroResponse)
+						{
+							client.sendActionResultById(completedAction.ResponseId, bOk, resp);
+						}
+
+						currentState = state.CurrentState.load(std::memory_order_acquire);
+					}
+					else if (now >= pendingMapDeadline)
+					{
+						const Mode_Menu::ERaceMapCategory timedOutCategory = pendingMapCategory;
+						Logger::Printf("[STAGE 3] Timed out waiting for '%s' map list to load.\n",
+							Mode_Menu::RaceMapCategoryToString(timedOutCategory));
+						CancelPendingRandomize(client, std::string("Timed out waiting for ") +
+							Mode_Menu::RaceMapCategoryToString(timedOutCategory) + " maps to load.");
+					}
+				}
+				else if (pendingMapOp == EPendingMapOp::SwitchCategory)
+				{
+					const bool bLoading = Mode_Menu::IsRaceCategoryLoading(pendingMapCategory);
+					if (bLoading)
+					{
+						pendingSearchSawLoading = true;
+					}
+
+					const bool bReady = !bLoading && (pendingSearchSawLoading || now >= pendingMapMinWaitTime);
+					if (bReady)
+					{
+						const PendingAction completedAction = std::move(pendingMapAction);
+						const Mode_Menu::ERaceMapCategory completedCategory = pendingMapCategory;
+						pendingMapOp = EPendingMapOp::None;
+						pendingMapAction = {};
+						pendingMapMinWaitTime = {};
+						pendingMapDeadline = {};
+						pendingSearchSawLoading = false;
+
+						std::string resp;
+						const bool bOk = FinishSwitchCategoryNow(client, completedCategory, false, resp);
+						if (completedAction.HasNeuroResponse)
+						{
+							client.sendActionResultById(completedAction.ResponseId, bOk, resp);
+						}
+					}
+					else if (now >= pendingMapDeadline)
+					{
+						const Mode_Menu::ERaceMapCategory timedOutCategory = pendingMapCategory;
+						Mode_Menu::ERaceMapCategory actualCategory = Mode_Menu::ERaceMapCategory::Standard;
+						if (Mode_Menu::GetCurrentRaceMapCategory(actualCategory))
+						{
+							SyncCommunityActionsForCategory(client, actualCategory);
+						}
+						Logger::Printf("[STAGE 3] Timed out waiting for '%s' tab to finish loading.\n",
+							Mode_Menu::RaceMapCategoryToString(timedOutCategory));
+						CancelPendingRandomize(client, std::string("Timed out waiting for ") +
+							Mode_Menu::RaceMapCategoryToString(timedOutCategory) + " tab to load.");
+					}
+				}
+				else if (pendingMapOp == EPendingMapOp::CommunitySearch)
+				{
+					const bool bFetching = Mode_Menu::IsCommunityMapsFetching();
+					if (bFetching)
+					{
+						pendingSearchSawLoading = true;
+					}
+
+					const bool bReady = !bFetching && (pendingSearchSawLoading || now >= pendingMapMinWaitTime);
+					if (bReady)
+					{
+						const PendingAction completedAction = std::move(pendingMapAction);
+						pendingMapOp = EPendingMapOp::None;
+						pendingMapAction = {};
+						pendingMapMinWaitTime = {};
+						pendingMapDeadline = {};
+						pendingSearchSawLoading = false;
+
+						std::string resp;
+						const bool bOk = FinishCommunitySearchNow(resp);
+						if (completedAction.HasNeuroResponse)
+						{
+							client.sendActionResultById(completedAction.ResponseId, bOk, resp);
+						}
+					}
+					else if (now >= pendingMapDeadline)
+					{
+						Logger::Printf("[STAGE 3] Timed out waiting for Community map search results.\n");
+						CancelPendingRandomize(client, "Timed out waiting for Community map search results.");
+					}
+				}
+			}
+		}
+		else if (currentState == STAGE_Race_Map_Select && lastState == STAGE_Race_Map_Select && (searchTick % 25 == 0))
+		{
+			Mode_Menu::ERaceMapCategory activeCategory = Mode_Menu::ERaceMapCategory::Standard;
+			if (Mode_Menu::GetCurrentRaceMapCategory(activeCategory))
+			{
+				SyncCommunityActionsForCategory(client, activeCategory);
+			}
+		}
+
+		bool bSendCompletedExitResult = false;
+		bool bCompletedExitSuccess = false;
+		PendingAction completedExitAction{};
+		std::string completedExitResp;
+
+		if (pendingExitToMenu)
+		{
+			if (currentState != STAGE_Race_Game_At_Results)
+			{
+				CancelPendingExitToMenu(client, "Cancelled returning to menu because the game state changed.");
+			}
+			else
+			{
+				const auto now = std::chrono::steady_clock::now();
+				if (now >= pendingExitMinWaitTime && now >= pendingExitNextPollTime)
+				{
+					pendingExitNextPollTime = now + std::chrono::milliseconds(150);
+
+					if (Mode_Menu::IsRaceMapSelectionActive())
+					{
+						completedExitAction = std::move(pendingExitAction);
+						ResetRaceSessionState(state, true);
+						state.CurrentState.store(STAGE_Race_Map_Select, std::memory_order_release);
+						currentState = STAGE_Race_Map_Select;
+						bSendCompletedExitResult = true;
+						bCompletedExitSuccess = true;
+						completedExitResp = "I have returned to the race track selection menu.";
+						Logger::Printf("[STAGE 8] Race map selection widget detected; transitioning to STAGE_Race_Map_Select.\n");
+					}
+					else if (Mode_Menu::IsExperienceSelectorActive())
+					{
+						completedExitAction = std::move(pendingExitAction);
+						ResetRaceSessionState(state, true);
+						state.CurrentState.store(STAGE_Gamemode_Select, std::memory_order_release);
+						RegisterAnAction(EActionRegistry::Unregister, lastState, STAGE_Gamemode_Select, client);
+						RegisterAnAction(EActionRegistry::Register, lastState, STAGE_Gamemode_Select, client);
+						client.sendContext("We are at the game mode selection screen. Please select the gamemode for chat to play!", true);
+						lastState = STAGE_Gamemode_Select;
+						if (completedExitAction.HasNeuroResponse)
+						{
+							client.sendActionResultById(completedExitAction.ResponseId, true, "I have returned to the gamemode selection menu.");
+						}
+						Logger::Printf("[STAGE 8] Experience selector detected; transitioning to STAGE_Gamemode_Select.\n");
+						return;
+					}
+					else if (now >= pendingExitDeadline)
+					{
+						if (Mode_Menu::IsMainMenuWorldActive())
+						{
+							completedExitAction = std::move(pendingExitAction);
+							ResetRaceSessionState(state, true);
+							state.CurrentState.store(STAGE_Race_Map_Select, std::memory_order_release);
+							currentState = STAGE_Race_Map_Select;
+							bSendCompletedExitResult = true;
+							bCompletedExitSuccess = true;
+							completedExitResp = "Returned to the main menu world.";
+							Logger::Printf("[STAGE 8] Main menu world active at exit deadline; transitioning to STAGE_Race_Map_Select.\n");
+						}
+						else
+						{
+							Logger::Printf("[STAGE 8] Timed out waiting for race menu to load after clicking Return to Race Menu.\n");
+							CancelPendingExitToMenu(client, "Timed out waiting to return to the race menu.");
+						}
+					}
+				}
+			}
+		}
 
 		if ((currentState == STAGE_Race_Game_Joining) && IsRaceJoinable() && !joinableSent)
 		{
-			client.sendContext("The race has loaded, the lobby is joinable!", false);
+			client.sendContext("The race has loaded, the lobby is joinable!" + GetRaceModeJoinInfo(), false);
 			joinableSent = true;
 		}
 
@@ -652,8 +1290,19 @@ namespace Mode_Race
 			switch (currentState)
 			{
 			case STAGE_Race_Map_Select:
-				client.sendContext("We need to pick a track to race on. Let's make it random! Or, if you changed your mind, you can go back to mode selection.", true);
+			{
+				Mode_Menu::ERaceMapCategory activeCategory = Mode_Menu::ERaceMapCategory::Standard;
+				Mode_Menu::GetCurrentRaceMapCategory(activeCategory);
+				std::string msg = std::string("We need to pick a track to race on! Currently selected category: ") +
+					Mode_Menu::RaceMapCategoryToString(activeCategory) +
+					". Use randomize_race_map to pick a random track in the current category, switch_race_category ('standard', 'laps', or 'community') to switch track tabs, or menu_go_back to return to mode selection.";
+				if (activeCategory == Mode_Menu::ERaceMapCategory::Community)
+				{
+					msg += " In Community mode, you can also use search_community_maps and select_community_map.";
+				}
+				client.sendContext(msg, true);
 				break;
+			}
 			case STAGE_Race_Lobby_Start:
 				client.sendContext("The track has been selected. Start the lobby so chat can join, or go back if you want a different map!", true);
 				break;
@@ -668,22 +1317,45 @@ namespace Mode_Race
 			lastState = currentState;
 		}
 
+		if (bSendCompletedExitResult && completedExitAction.HasNeuroResponse)
+		{
+			client.sendActionResultById(completedExitAction.ResponseId, bCompletedExitSuccess, completedExitResp);
+		}
+
 
 		switch (currentState)
 		{
 		case STAGE_Race_Game_Started:
 		{
 			const auto now = std::chrono::steady_clock::now();
+			if (pendingFocusCameraDistanceApplyUntil != std::chrono::steady_clock::time_point{})
+			{
+				SetFocusCameraDistance(200.0f);
+				if (now >= pendingFocusCameraDistanceApplyUntil)
+				{
+					pendingFocusCameraDistanceApplyUntil = {};
+				}
+			}
+
 			if (now < raceCommentaryReadyTime)
 			{
 				break;
 			}
 
-			if (!raceFocusActionsRegistered && now >= raceFocusActionsReadyTime)
+			if (!raceStartedActionsRegistered && now >= raceStartActionsReadyTime)
 			{
-				client.sendRegisterActions({ actRaceFocusFirst, actRaceFocusSecond, actRaceFocusThird });
-				client.sendContext("The race has started! You can now use the focus player actions (race_focus_first_place, race_focus_second_place, race_focus_third_place) to spectate 1st, 2nd, or 3rd place.", true);
-				raceFocusActionsRegistered = true;
+				std::vector<NeuroIXWebsocket::Action> actionsToRegister = {
+					actRaceFocusFirst,
+					actRaceFocusSecond,
+					actRaceFocusThird
+				};
+				if (actSetGlobalGravity) actionsToRegister.push_back(*actSetGlobalGravity);
+				if (actSetMarbleMass) actionsToRegister.push_back(*actSetMarbleMass);
+				if (actSetMarbleSize) actionsToRegister.push_back(*actSetMarbleSize);
+
+				client.sendRegisterActions(actionsToRegister);
+				client.sendContext("The race has started! You can now use the focus player actions (race_focus_first_place, race_focus_second_place, race_focus_third_place) and race modifier actions (set_global_gravity, set_marble_mass, set_marble_size).", true);
+				raceStartedActionsRegistered = true;
 			}
 
 			int totalPlayers = GetRaceTotalPlayerCount();
@@ -841,7 +1513,10 @@ namespace Mode_Race
 
 
 		case STAGE_Race_Game_At_Results:
-			AutoScrollRaceResults(searchTick);
+			if (!pendingExitToMenu)
+			{
+				AutoScrollRaceResults(searchTick);
+			}
 			break;
 		}
 	}

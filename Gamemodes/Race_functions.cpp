@@ -52,11 +52,10 @@ namespace Mode_Race
                     return nullptr;
                 }
 
-                int32_t d = 0;
-                float df = 0.0f;
-                if (!MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(liveObj), &d, &df) ||
-                    liveObj->IsDefaultObject() ||
-                    !liveObj->IsA(T::StaticClass()))
+                SDK::UClass* targetClass = T::StaticClass();
+                if (!targetClass ||
+                    !MemoryHelpers::IsValidLiveUObject(liveObj) ||
+                    !liveObj->IsA(targetClass))
                 {
                     Reset();
                     return nullptr;
@@ -73,24 +72,25 @@ namespace Mode_Race
 
         SDK::APlayerController* GetLocalPlayerController()
         {
+            SDK::UClass* pcClass = SDK::APlayerController::StaticClass();
+            if (!pcClass)
+                return nullptr;
+
             SDK::UWorld* World = SDK::UWorld::GetWorld();
             int32_t d = 0;
             float df = 0.0f;
             if (World && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(World), &d, &df))
             {
                 SDK::UGameInstance* GameInstance = World->OwningGameInstance;
-                if (GameInstance && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(GameInstance), &d, &df))
+                if (MemoryHelpers::IsValidLiveUObject(GameInstance))
                 {
                     if (GameInstance->LocalPlayers.Num() > 0)
                     {
                         SDK::ULocalPlayer* LocalPlayer = GameInstance->LocalPlayers[0];
-                        if (LocalPlayer && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(LocalPlayer), &d, &df))
+                        if (MemoryHelpers::IsValidLiveUObject(LocalPlayer))
                         {
                             SDK::APlayerController* PC = LocalPlayer->PlayerController;
-                            if (PC &&
-                                MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(PC), &d, &df) &&
-                                !PC->IsDefaultObject() &&
-                                PC->IsA(SDK::APlayerController::StaticClass()))
+                            if (MemoryHelpers::IsValidLiveUObject(PC) && PC->IsA(pcClass))
                             {
                                 return PC;
                             }
@@ -109,10 +109,10 @@ namespace Mode_Race
                     break;
 
                 SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+                if (!MemoryHelpers::IsValidLiveUObject(Obj))
                     continue;
 
-                if (Obj->IsA(SDK::APlayerController::StaticClass()))
+                if (Obj->IsA(pcClass))
                 {
                     return static_cast<SDK::APlayerController*>(Obj);
                 }
@@ -123,16 +123,14 @@ namespace Mode_Race
 
         SDK::AMarbleRaceHUDY2* GetActiveMarbleHUD()
         {
-            int32_t d = 0;
-            float df = 0.0f;
+            SDK::UClass* hudClass = SDK::AMarbleRaceHUDY2::StaticClass();
+            if (!hudClass)
+                return nullptr;
 
             if (SDK::APlayerController* PC = GetLocalPlayerController())
             {
                 SDK::AHUD* Hud = PC->MyHUD;
-                if (Hud &&
-                    MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Hud), &d, &df) &&
-                    !Hud->IsDefaultObject() &&
-                    Hud->IsA(SDK::AMarbleRaceHUDY2::StaticClass()))
+                if (MemoryHelpers::IsValidLiveUObject(Hud) && Hud->IsA(hudClass))
                 {
                     auto* MarbleHud = static_cast<SDK::AMarbleRaceHUDY2*>(Hud);
                     g_CachedHUD.Store(MarbleHud);
@@ -155,10 +153,10 @@ namespace Mode_Race
                     break;
 
                 SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+                if (!MemoryHelpers::IsValidLiveUObject(Obj))
                     continue;
 
-                if (!Obj->IsA(SDK::AMarbleRaceHUDY2::StaticClass()))
+                if (!Obj->IsA(hudClass))
                     continue;
 
                 std::string objName = Obj->GetName();
@@ -179,13 +177,9 @@ namespace Mode_Race
 
         SDK::URaceResultsWidgetY2* GetActiveRaceResultsWidget()
         {
-            int32_t d = 0;
-            float df = 0.0f;
-
             if (SDK::URaceResultsWidgetY2* Cached = g_CachedResultsWidget.GetIfValid())
             {
-                if (Cached->RaceResultsListView &&
-                    MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Cached->RaceResultsListView), &d, &df))
+                if (MemoryHelpers::IsValidLiveUObject(Cached->RaceResultsListView))
                 {
                     return Cached;
                 }
@@ -195,6 +189,10 @@ namespace Mode_Race
             if (!SDK::UObject::GObjects)
                 return nullptr;
 
+            SDK::UClass* resultsClass = SDK::URaceResultsWidgetY2::StaticClass();
+            if (!resultsClass)
+                return nullptr;
+
             const int initialCount = SDK::UObject::GObjects->Num();
             for (int i = initialCount - 1; i >= 0; --i)
             {
@@ -202,17 +200,16 @@ namespace Mode_Race
                     break;
 
                 SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+                if (!MemoryHelpers::IsValidLiveUObject(Obj))
                     continue;
 
-                if (!Obj->IsA(SDK::URaceResultsWidgetY2::StaticClass()))
+                if (!Obj->IsA(resultsClass))
                     continue;
 
                 if (Obj->GetFullName().find("Transient") != std::string::npos)
                 {
                     auto* resultsWidget = static_cast<SDK::URaceResultsWidgetY2*>(Obj);
-                    if (resultsWidget->RaceResultsListView &&
-                        MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(resultsWidget->RaceResultsListView), &d, &df))
+                    if (MemoryHelpers::IsValidLiveUObject(resultsWidget->RaceResultsListView))
                     {
                         g_CachedResultsWidget.Store(resultsWidget);
                         return resultsWidget;
@@ -225,13 +222,9 @@ namespace Mode_Race
 
         SDK::UTopRacePositionsWidgetY2* GetActiveTopPositionsHUD()
         {
-            int32_t d = 0;
-            float df = 0.0f;
-
             if (SDK::UTopRacePositionsWidgetY2* Cached = g_CachedTopPositionsHUD.GetIfValid())
             {
-                if (Cached->PositionsPanel &&
-                    MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Cached->PositionsPanel), &d, &df))
+                if (MemoryHelpers::IsValidLiveUObject(Cached->PositionsPanel))
                 {
                     return Cached;
                 }
@@ -241,6 +234,10 @@ namespace Mode_Race
             if (!SDK::UObject::GObjects)
                 return nullptr;
 
+            SDK::UClass* topPosClass = SDK::UTopRacePositionsWidgetY2::StaticClass();
+            if (!topPosClass)
+                return nullptr;
+
             const int initialCount = SDK::UObject::GObjects->Num();
             for (int i = initialCount - 1; i >= 0; --i)
             {
@@ -248,17 +245,16 @@ namespace Mode_Race
                     break;
 
                 SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+                if (!MemoryHelpers::IsValidLiveUObject(Obj))
                     continue;
 
-                if (!Obj->IsA(SDK::UTopRacePositionsWidgetY2::StaticClass()))
+                if (!Obj->IsA(topPosClass))
                     continue;
 
                 if (Obj->GetFullName().find("Transient") != std::string::npos)
                 {
                     auto* TopPositionsHUD = static_cast<SDK::UTopRacePositionsWidgetY2*>(Obj);
-                    if (TopPositionsHUD->PositionsPanel &&
-                        MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(TopPositionsHUD->PositionsPanel), &d, &df))
+                    if (MemoryHelpers::IsValidLiveUObject(TopPositionsHUD->PositionsPanel))
                     {
                         g_CachedTopPositionsHUD.Store(TopPositionsHUD);
                         return TopPositionsHUD;
@@ -311,6 +307,10 @@ namespace Mode_Race
         if (!SDK::UObject::GObjects)
             return false;
 
+        SDK::UClass* raceMenuClass = SDK::UW_RaceUserFacingExperience_C::StaticClass();
+        if (!raceMenuClass)
+            return false;
+
         SDK::UW_RaceUserFacingExperience_C* RaceMenu = nullptr;
 
         const int initialCount = SDK::UObject::GObjects->Num();
@@ -320,11 +320,10 @@ namespace Mode_Race
                 break;
 
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t dummy = 0; float dummyF = 0.0f;
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &dummy, &dummyF))
+            if (!MemoryHelpers::IsValidLiveUObject(Obj))
                 continue;
 
-            if (Obj->IsA(SDK::UW_RaceUserFacingExperience_C::StaticClass()) && !Obj->IsDefaultObject())
+            if (Obj->IsA(raceMenuClass))
             {
                 if (Obj->GetFullName().find("Transient") != std::string::npos)
                 {
@@ -334,9 +333,7 @@ namespace Mode_Race
             }
         }
 
-        int32_t btnD = 0; float btnF = 0.0f;
-        if (!RaceMenu || !RaceMenu->StartButton ||
-            !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(RaceMenu->StartButton), &btnD, &btnF))
+        if (!RaceMenu || !MemoryHelpers::IsValidLiveUObject(RaceMenu->StartButton))
         {
             Logger::Printf("[Action Function]: Could not find RaceMenu or StartButton.\n");
             return false;
@@ -364,6 +361,10 @@ namespace Mode_Race
         if (!SDK::UObject::GObjects)
             return false;
 
+        SDK::UClass* smallBtnClass = SDK::UW_MOSButton_Small_C::StaticClass();
+        if (!smallBtnClass)
+            return false;
+
         bool bClickedAtLeastOne = false;
         const int initialObjectCount = SDK::UObject::GObjects->Num();
 
@@ -373,12 +374,10 @@ namespace Mode_Race
                 break;
 
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t d = 0; float df = 0.0f;
-
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
+            if (!MemoryHelpers::IsValidLiveUObject(Obj))
                 continue;
 
-            if (Obj->IsDefaultObject() || !Obj->IsA(SDK::UW_MOSButton_Small_C::StaticClass()))
+            if (!Obj->IsA(smallBtnClass))
                 continue;
 
             // Skip garbage collected items
@@ -435,6 +434,10 @@ namespace Mode_Race
         if (!SDK::UObject::GObjects)
             return;
 
+        SDK::UClass* winnerClass = SDK::URaceWinnerWidgetY2::StaticClass();
+        if (!winnerClass)
+            return;
+
         SDK::URaceWinnerWidgetY2* winnerWidget = nullptr;
         const int initialCount = SDK::UObject::GObjects->Num();
         for (int i = initialCount - 1; i >= 0; --i)
@@ -443,11 +446,10 @@ namespace Mode_Race
                 break;
 
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t d = 0; float df = 0.0f;
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+            if (!MemoryHelpers::IsValidLiveUObject(Obj))
                 continue;
 
-            if (Obj->IsA(SDK::URaceWinnerWidgetY2::StaticClass()))
+            if (Obj->IsA(winnerClass))
             {
                 winnerWidget = static_cast<SDK::URaceWinnerWidgetY2*>(Obj);
                 break;
@@ -605,37 +607,38 @@ namespace Mode_Race
     {
         SDK::APlayerController* playerController = GetLocalPlayerController();
         SDK::APlayerCameraManager* cameraManager = nullptr;
-        int32_t d = 0; float df = 0.0f;
 
         if (playerController &&
-            playerController->PlayerCameraManager &&
-            MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(playerController->PlayerCameraManager), &d, &df))
+            MemoryHelpers::IsValidLiveUObject(playerController->PlayerCameraManager))
         {
             cameraManager = playerController->PlayerCameraManager;
         }
         else if (SDK::UObject::GObjects)
         {
-            const int initialCount = SDK::UObject::GObjects->Num();
-            for (int i = initialCount - 1; i >= 0; --i)
+            SDK::UClass* camMgrClass = SDK::APlayerCameraManager::StaticClass();
+            if (camMgrClass)
             {
-                if (i >= SDK::UObject::GObjects->Num())
-                    break;
-
-                SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
-                    continue;
-
-                if (Obj->IsA(SDK::APlayerCameraManager::StaticClass()))
+                const int initialCount = SDK::UObject::GObjects->Num();
+                for (int i = initialCount - 1; i >= 0; --i)
                 {
-                    cameraManager = static_cast<SDK::APlayerCameraManager*>(Obj);
-                    break;
+                    if (i >= SDK::UObject::GObjects->Num())
+                        break;
+
+                    SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+                    if (!MemoryHelpers::IsValidLiveUObject(Obj))
+                        continue;
+
+                    if (Obj->IsA(camMgrClass))
+                    {
+                        cameraManager = static_cast<SDK::APlayerCameraManager*>(Obj);
+                        break;
+                    }
                 }
             }
         }
 
         if (cameraManager &&
-            cameraManager->PCOwner &&
-            MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(cameraManager->PCOwner), &d, &df))
+            MemoryHelpers::IsValidLiveUObject(cameraManager->PCOwner))
         {
             playerController = cameraManager->PCOwner;
             SDK::FRotator currentRot = playerController->K2_GetActorRotation();
@@ -654,14 +657,86 @@ namespace Mode_Race
         }
     }
 
+    bool SetFocusCameraDistance(float distance)
+    {
+        bool bUpdated = false;
+        SDK::APlayerController* playerController = GetLocalPlayerController();
+        SDK::APlayerCameraManager* cameraManager = nullptr;
+
+        if (playerController &&
+            MemoryHelpers::IsValidLiveUObject(playerController->PlayerCameraManager))
+        {
+            cameraManager = playerController->PlayerCameraManager;
+        }
+        else if (SDK::UObject::GObjects)
+        {
+            SDK::UClass* camMgrClass = SDK::APlayerCameraManager::StaticClass();
+            if (camMgrClass)
+            {
+                const int initialCount = SDK::UObject::GObjects->Num();
+                for (int i = initialCount - 1; i >= 0; --i)
+                {
+                    if (i >= SDK::UObject::GObjects->Num())
+                        break;
+
+                    SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+                    if (!MemoryHelpers::IsValidLiveUObject(Obj))
+                        continue;
+
+                    if (Obj->IsA(camMgrClass))
+                    {
+                        cameraManager = static_cast<SDK::APlayerCameraManager*>(Obj);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (MemoryHelpers::IsValidLiveUObject(cameraManager))
+        {
+            cameraManager->FreeCamDistance = distance;
+            bUpdated = true;
+
+            if (!playerController && MemoryHelpers::IsValidLiveUObject(cameraManager->PCOwner))
+            {
+                playerController = cameraManager->PCOwner;
+            }
+        }
+
+        if (MemoryHelpers::IsValidLiveUObject(playerController))
+        {
+            SDK::AActor* viewTarget = playerController->GetViewTarget();
+            SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
+            if (marbleClass &&
+                MemoryHelpers::IsValidLiveUObject(viewTarget) &&
+                viewTarget->IsA(marbleClass))
+            {
+                auto* marble = static_cast<SDK::AMarble*>(viewTarget);
+                if (MemoryHelpers::IsValidLiveUObject(marble->_CameraBoom))
+                {
+                    marble->_CameraBoom->TargetArmLength = distance;
+                    bUpdated = true;
+                }
+            }
+        }
+
+        return bUpdated;
+    }
+
     bool ClickNextRandomTrack()
     {
         SDK::AMarbleRaceHUDY2* HUD = GetActiveMarbleHUD();
-        int32_t d = 0; float df = 0.0f;
-        if (HUD &&
-            HUD->MarbleRaceWidget &&
-            MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(HUD->MarbleRaceWidget), &d, &df))
+        if (HUD && MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget))
         {
+            SDK::UButton* RandomBtn = HUD->MarbleRaceWidget->RandomTrackButton;
+            if (!MemoryHelpers::IsValidLiveUObject(RandomBtn) ||
+                !RandomBtn->IsVisible() ||
+                !RandomBtn->GetIsEnabled())
+            {
+                Logger::Printf("[Action Function]: RandomTrackButton is not visible or enabled for this race mode.\n");
+                return false;
+            }
+
             Logger::Printf("[Action Function]: Safely firing Random Track via the HUD! <<\n");
             HUD->MarbleRaceWidget->OnRandomTrackButtonClicked();
             return true;
@@ -674,11 +749,17 @@ namespace Mode_Race
     bool ClickReturnToRaceMenu()
     {
         SDK::AMarbleRaceHUDY2* HUD = GetActiveMarbleHUD();
-        int32_t d = 0; float df = 0.0f;
-        if (HUD &&
-            HUD->MarbleRaceWidget &&
-            MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(HUD->MarbleRaceWidget), &d, &df))
+        if (HUD && MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget))
         {
+            SDK::UButton* MainMenuBtn = HUD->MarbleRaceWidget->MainMenuButton;
+            if (!MemoryHelpers::IsValidLiveUObject(MainMenuBtn) ||
+                !MainMenuBtn->IsVisible() ||
+                !MainMenuBtn->GetIsEnabled())
+            {
+                Logger::Printf("[Action Function]: MainMenuButton is not visible or enabled.\n");
+                return false;
+            }
+
             Logger::Printf("[Action Function]: Safely firing Main Menu via the HUD! <<\n");
             HUD->MarbleRaceWidget->OnMainMenuButtonClicked();
             return true;
@@ -791,6 +872,10 @@ namespace Mode_Race
 
     SDK::AMarbleRaceGameMode* GetMarbleGameMode()
     {
+        SDK::UClass* raceModeClass = SDK::AMarbleRaceGameMode::StaticClass();
+        if (!raceModeClass)
+            return nullptr;
+
         int32_t d = 0;
         float df = 0.0f;
 
@@ -799,12 +884,14 @@ namespace Mode_Race
         if (World && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(World), &d, &df))
         {
             SDK::AGameModeBase* CurrentGameMode = World->AuthorityGameMode;
-            if (CurrentGameMode &&
-                MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(CurrentGameMode), &d, &df) &&
-                !CurrentGameMode->IsDefaultObject() &&
-                CurrentGameMode->IsA(SDK::AMarbleRaceGameMode::StaticClass()))
+            if (MemoryHelpers::IsValidLiveUObject(CurrentGameMode))
             {
-                return static_cast<SDK::AMarbleRaceGameMode*>(CurrentGameMode);
+                if (CurrentGameMode->IsA(raceModeClass))
+                {
+                    return static_cast<SDK::AMarbleRaceGameMode*>(CurrentGameMode);
+                }
+                // World already has a non-race AuthorityGameMode (e.g., main menu); skip scanning GObjects
+                return nullptr;
             }
         }
 
@@ -819,10 +906,10 @@ namespace Mode_Race
                 break;
 
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
+            if (!MemoryHelpers::IsValidLiveUObject(Obj))
                 continue;
 
-            if (!Obj->IsDefaultObject() && Obj->IsA(SDK::AMarbleRaceGameMode::StaticClass()))
+            if (Obj->IsA(raceModeClass))
             {
                 return static_cast<SDK::AMarbleRaceGameMode*>(Obj);
             }
@@ -837,6 +924,30 @@ namespace Mode_Race
         return GameMode ? GameMode->bCanJoinRace : false;
     }
 
+    std::string GetRaceModeJoinInfo()
+    {
+        SDK::AMarbleRaceGameMode* GameMode = GetMarbleGameMode();
+        if (!GameMode)
+            return "";
+
+        if (GameMode->IsA(SDK::AMarbleLapsRaceGameMode::StaticClass()))
+        {
+            auto* LapsMode = static_cast<SDK::AMarbleLapsRaceGameMode*>(GameMode);
+            if (LapsMode->RequiredLaps > 0)
+            {
+                return " (Laps mode: " + std::to_string(LapsMode->RequiredLaps) + " laps)";
+            }
+            return " (Laps mode)";
+        }
+
+        if (GameMode->IsA(SDK::ACustomMapRaceGameMode::StaticClass()))
+        {
+            return " (Community map)";
+        }
+
+        return "";
+    }
+
     std::string GetSpectatedPlayerName()
     {
         SDK::APlayerController* PC = GetLocalPlayerController();
@@ -845,9 +956,7 @@ namespace Mode_Race
 
         // Ask the Engine which Actor the camera is currently attached to!
         SDK::AActor* ViewTarget = PC->GetViewTarget();
-        int32_t d = 0; float df = 0.0f;
-        if (ViewTarget &&
-            MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(ViewTarget), &d, &df) &&
+        if (MemoryHelpers::IsValidLiveUObject(ViewTarget) &&
             ViewTarget->IsA(SDK::AMarble::StaticClass()))
         {
             return ExtractMarbleNameUtf8(static_cast<SDK::AMarble*>(ViewTarget));
@@ -865,6 +974,10 @@ namespace Mode_Race
 
         if (amount > 1000) amount = 1000;
 
+        SDK::UClass* gameStateClass = SDK::AMOSGameState::StaticClass();
+        if (!gameStateClass)
+            return "Could not find active game state.";
+
         SDK::AMOSGameState* ActiveGameState = nullptr;
         int32_t d = 0; float df = 0.0f;
 
@@ -873,10 +986,7 @@ namespace Mode_Race
         if (World && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(World), &d, &df))
         {
             SDK::AGameStateBase* GS = World->GameState;
-            if (GS &&
-                MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(GS), &d, &df) &&
-                !GS->IsDefaultObject() &&
-                GS->IsA(SDK::AMOSGameState::StaticClass()))
+            if (MemoryHelpers::IsValidLiveUObject(GS) && GS->IsA(gameStateClass))
             {
                 ActiveGameState = static_cast<SDK::AMOSGameState*>(GS);
             }
@@ -892,10 +1002,10 @@ namespace Mode_Race
                     break;
 
                 SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-                if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
+                if (!MemoryHelpers::IsValidLiveUObject(Obj))
                     continue;
 
-                if (!Obj->IsDefaultObject() && Obj->IsA(SDK::AMOSGameState::StaticClass()))
+                if (Obj->IsA(gameStateClass))
                 {
                     ActiveGameState = static_cast<SDK::AMOSGameState*>(Obj);
                     break;
@@ -921,7 +1031,7 @@ namespace Mode_Race
         for (int i = 0; i < limit; ++i)
         {
             SDK::AMOSPlayerState* PlayerState = ViewersArray[i];
-            if (!PlayerState || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(PlayerState), &d, &df))
+            if (!MemoryHelpers::IsValidLiveUObject(PlayerState))
                 continue;
 
             // Extract and sanitize the name (UTF-8 safe)
@@ -949,6 +1059,13 @@ namespace Mode_Race
             return oldGravity;
         }
 
+        SDK::UClass* worldSettingsClass = SDK::AWorldSettings::StaticClass();
+        if (!worldSettingsClass)
+        {
+            if (outApplied) *outApplied = false;
+            return oldGravity;
+        }
+
         const int numObjects = SDK::UObject::GObjects->Num();
         for (int i = 0; i < numObjects; ++i)
         {
@@ -956,13 +1073,11 @@ namespace Mode_Race
                 break;
 
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-
-            int32_t d = 0; float df = 0.0f;
-            if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
+            if (!MemoryHelpers::IsValidLiveUObject(Obj))
                 continue;
 
             // Target the WorldSettings class where GlobalGravityZ lives
-            if (!Obj->IsDefaultObject() && Obj->IsA(SDK::AWorldSettings::StaticClass()))
+            if (Obj->IsA(worldSettingsClass))
             {
                 SDK::AWorldSettings* WorldSettings = static_cast<SDK::AWorldSettings*>(Obj);
 

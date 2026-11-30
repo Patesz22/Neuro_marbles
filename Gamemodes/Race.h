@@ -33,9 +33,11 @@ namespace Mode_Race
 	std::string GetFirstPlaceFinishedPlayer();
 
 	void TurnCamera();
+	bool SetFocusCameraDistance(float distance);
 
 	SDK::AMarbleRaceGameMode* GetMarbleGameMode();
 	bool IsRaceJoinable();
+	std::string GetRaceModeJoinInfo();
 	std::string GetSpectatedPlayerName();
 
 	bool ClickNextRandomTrack();
@@ -47,5 +49,6 @@ namespace Mode_Race
 
 	float ApplyGravity(float newGravity, bool* outApplied = nullptr);
 	void ResetCachedRacePointers();
-	bool AreRaceFocusActionsReady();
+	bool AreRaceStartedActionsReady();
+	void SetRaceStartedActionsRegistered(bool bRegistered);
 }

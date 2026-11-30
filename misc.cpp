@@ -36,6 +36,28 @@ namespace MemoryHelpers
             return false;
         }
     }
+    bool IsValidLiveUObject(const SDK::UObject* Obj)
+    {
+        int32_t d = 0;
+        float df = 0.0f;
+        if (!Obj || !SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
+            return false;
+
+        const uint32_t flags = static_cast<uint32_t>(Obj->Flags);
+        constexpr uint32_t kInvalidFlags =
+            static_cast<uint32_t>(SDK::EObjectFlags::ClassDefaultObject) |
+            static_cast<uint32_t>(SDK::EObjectFlags::BeginDestroyed) |
+            static_cast<uint32_t>(SDK::EObjectFlags::FinishDestroyed) |
+            static_cast<uint32_t>(SDK::EObjectFlags::MirroredGarbage);
+
+        if ((flags & kInvalidFlags) != 0)
+            return false;
+
+        if (!Obj->Class || !SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj->Class), &d, &df))
+            return false;
+
+        return true;
+    }
 };
 
 std::string WideToUtf8(const std::wstring& wide)
@@ -117,6 +139,10 @@ void InspectUIWidgets()
     if (!SDK::UObject::GObjects)
         return;
 
+    SDK::UClass* userWidgetClass = SDK::UUserWidget::StaticClass();
+    if (!userWidgetClass)
+        return;
+
     const int numObjects = SDK::UObject::GObjects->Num();
     for (int i = 0; i < numObjects; ++i)
     {
@@ -124,12 +150,10 @@ void InspectUIWidgets()
             break;
 
         SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-        int32_t d = 0;
-        float df = 0.0f;
-        if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+        if (!MemoryHelpers::IsValidLiveUObject(Obj))
             continue;
 
-        if (Obj->IsA(SDK::UUserWidget::StaticClass()))
+        if (Obj->IsA(userWidgetClass))
         {
             SDK::UUserWidget* Widget = static_cast<SDK::UUserWidget*>(Obj);
 

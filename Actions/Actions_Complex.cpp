@@ -2,6 +2,9 @@
 
 namespace Mode_Race
 {
+	NeuroIXWebsocket::Action* actSwitchRaceCategory = nullptr;
+	NeuroIXWebsocket::Action* actSearchCommunityMaps = nullptr;
+	NeuroIXWebsocket::Action* actSelectCommunityMap = nullptr;
 	NeuroIXWebsocket::Action* actRaceGetJoinedPlayers = nullptr;
 	NeuroIXWebsocket::Action* actSetGlobalGravity = nullptr;
 	NeuroIXWebsocket::Action* actSetMarbleMass = nullptr;
@@ -10,6 +13,67 @@ namespace Mode_Race
 
 	void InitComplexActions()
 	{
+		if (!actSwitchRaceCategory)
+		{
+			actSwitchRaceCategory = new NeuroIXWebsocket::Action(
+				"switch_race_category",
+				"Switch the race track category tab between 'standard', 'laps', and 'community'.",
+				nlohmann::json::parse(R"(
+                    {
+                        "type": "object",
+                        "properties": {
+                            "category": {
+                                "type": "string",
+                                "description": "The race track category to switch to: 'standard', 'laps', or 'community'.",
+                                "enum": ["standard", "laps", "community"]
+                            }
+                        },
+                        "required": ["category"]
+                    }
+                )")
+			);
+		}
+
+		if (!actSearchCommunityMaps)
+		{
+			actSearchCommunityMaps = new NeuroIXWebsocket::Action(
+				"search_community_maps",
+				"Search for player-made community maps in the Community tab! Pass an empty string to reset the search filter.",
+				nlohmann::json::parse(R"(
+                    {
+                        "type": "object",
+                        "properties": {
+                            "query": {
+                                "type": "string",
+                                "description": "Search text for community map name or keyword (empty string clears the search)."
+                            }
+                        },
+                        "required": ["query"]
+                    }
+                )")
+			);
+		}
+
+		if (!actSelectCommunityMap)
+		{
+			actSelectCommunityMap = new NeuroIXWebsocket::Action(
+				"select_community_map",
+				"Select a specific community map from the currently loaded Community map list by name.",
+				nlohmann::json::parse(R"(
+                    {
+                        "type": "object",
+                        "properties": {
+                            "map_name": {
+                                "type": "string",
+                                "description": "The name (or partial name) of the community map to select from the current list."
+                            }
+                        },
+                        "required": ["map_name"]
+                    }
+                )")
+			);
+		}
+
 		if (!actRaceGetJoinedPlayers)
 		{
 			actRaceGetJoinedPlayers = new NeuroIXWebsocket::Action(
@@ -140,6 +204,24 @@ namespace Mode_Race
 
 	void FreeComplexActions()
 	{
+		if (actSwitchRaceCategory)
+		{
+			delete actSwitchRaceCategory;
+			actSwitchRaceCategory = nullptr;
+		}
+
+		if (actSearchCommunityMaps)
+		{
+			delete actSearchCommunityMaps;
+			actSearchCommunityMaps = nullptr;
+		}
+
+		if (actSelectCommunityMap)
+		{
+			delete actSelectCommunityMap;
+			actSelectCommunityMap = nullptr;
+		}
+
 		if (actRaceGetJoinedPlayers)
 		{
 			delete actRaceGetJoinedPlayers;

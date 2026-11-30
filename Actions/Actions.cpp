@@ -21,9 +21,23 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 
 	case STAGE_Race_Map_Select:
 		if (operation == EActionRegistry::Register)
-			client.sendRegisterActions({ Mode_Race::actRaceRandomMap, Mode_Race::actMenuGoBack });
+		{
+			if (Mode_Race::AreCommunitySearchActionsReady())
+			{
+				client.sendRegisterActions({ Mode_Race::actRaceRandomMap, *Mode_Race::actSwitchRaceCategory, *Mode_Race::actSearchCommunityMaps, *Mode_Race::actSelectCommunityMap, Mode_Race::actMenuGoBack });
+				Mode_Race::SetCommunitySearchActionsRegistered(true);
+			}
+			else
+			{
+				client.sendRegisterActions({ Mode_Race::actRaceRandomMap, *Mode_Race::actSwitchRaceCategory, Mode_Race::actMenuGoBack });
+				Mode_Race::SetCommunitySearchActionsRegistered(false);
+			}
+		}
 		else
-			client.sendUnregisterActions({ "randomize_race_map", "menu_go_back" });
+		{
+			client.sendUnregisterActions({ "randomize_race_map", "switch_race_category", "search_community_maps", "select_community_map", "menu_go_back" });
+			Mode_Race::SetCommunitySearchActionsRegistered(false);
+		}
 		break;
 
 	case STAGE_Race_Lobby_Start:
@@ -52,14 +66,23 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 	case STAGE_Race_Game_Started:
 		if (operation == EActionRegistry::Register)
 		{
-			if (Mode_Race::AreRaceFocusActionsReady())
-				client.sendRegisterActions({ Mode_Race::actRaceFocusFirst, Mode_Race::actRaceFocusSecond, Mode_Race::actRaceFocusThird, /*Mode_Race::actRotateCamera,*/ *Mode_Race::actSetGlobalGravity, *Mode_Race::actSetMarbleMass, *Mode_Race::actSetMarbleSize });
-			else
-				client.sendRegisterActions({ *Mode_Race::actSetGlobalGravity, *Mode_Race::actSetMarbleMass, *Mode_Race::actSetMarbleSize });
+			if (Mode_Race::AreRaceStartedActionsReady())
+			{
+				std::vector<NeuroIXWebsocket::Action> actionsToRegister = {
+					Mode_Race::actRaceFocusFirst,
+					Mode_Race::actRaceFocusSecond,
+					Mode_Race::actRaceFocusThird
+				};
+				if (Mode_Race::actSetGlobalGravity) actionsToRegister.push_back(*Mode_Race::actSetGlobalGravity);
+				if (Mode_Race::actSetMarbleMass) actionsToRegister.push_back(*Mode_Race::actSetMarbleMass);
+				if (Mode_Race::actSetMarbleSize) actionsToRegister.push_back(*Mode_Race::actSetMarbleSize);
+				client.sendRegisterActions(actionsToRegister);
+			}
 		}
 		else
 		{
 			client.sendUnregisterActions({ "race_focus_first_place", "race_focus_second_place", "race_focus_third_place", /*"rotate_cam",*/ "set_global_gravity", "set_marble_mass", "set_marble_size" });
+			Mode_Race::SetRaceStartedActionsRegistered(false);
 		}
 		break;
 

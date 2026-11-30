@@ -1,5 +1,8 @@
 #include "../main.h"
+#include "../misc.h"
 #include "Menu.h"
+#include <cctype>
+#include <random>
 
 /* Indexes for gamemode selection
 0: Race
@@ -14,10 +17,261 @@
 
 namespace Mode_Menu
 {
+	namespace
+	{
+		std::string ToLowerAscii(std::string s)
+		{
+			for (char& ch : s)
+			{
+				ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+			}
+			return s;
+		}
+
+		bool IsValidLiveObject(const SDK::UObject* Obj)
+		{
+			return MemoryHelpers::IsValidLiveUObject(Obj);
+		}
+
+		SDK::UFunction* FindCachedUFunction(SDK::UFunction*& cachedFunc, const char* fullFuncName)
+		{
+			if (!IsValidLiveObject(cachedFunc) ||
+				!cachedFunc->IsA(SDK::UFunction::StaticClass()))
+			{
+				cachedFunc = SDK::UObject::FindObject<SDK::UFunction>(fullFuncName);
+			}
+			return cachedFunc;
+		}
+
+		SDK::ERaceExperienceMapListRaceType ToUeRaceType(ERaceMapCategory category)
+		{
+			switch (category)
+			{
+			case ERaceMapCategory::Laps:
+				return SDK::ERaceExperienceMapListRaceType::Laps;
+			case ERaceMapCategory::Community:
+				return SDK::ERaceExperienceMapListRaceType::Community;
+			case ERaceMapCategory::Standard:
+			default:
+				return SDK::ERaceExperienceMapListRaceType::Standard;
+			}
+		}
+
+		SDK::UW_RaceExperienceMapList_C* FindActiveRaceMapListWidget()
+		{
+			if (!SDK::UObject::GObjects)
+				return nullptr;
+
+			SDK::UClass* mapListClass = SDK::UW_RaceExperienceMapList_C::StaticClass();
+			if (!mapListClass)
+				return nullptr;
+
+			const int initialObjectCount = SDK::UObject::GObjects->Num();
+			for (int i = initialObjectCount - 1; i >= 0; --i)
+			{
+				if (i >= SDK::UObject::GObjects->Num())
+					break;
+
+				SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+				if (!IsValidLiveObject(Obj) || !Obj->IsA(mapListClass))
+					continue;
+
+				auto* MapListWidget = static_cast<SDK::UW_RaceExperienceMapList_C*>(Obj);
+				if (MapListWidget->IsVisible() && Obj->GetFullName().find("Transient") != std::string::npos)
+				{
+					return MapListWidget;
+				}
+			}
+
+			return nullptr;
+		}
+
+		SDK::UW_MOSButton_Default_C* FindVisibleRandomButton(SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget)
+		{
+			if (ActiveMapListWidget &&
+				IsValidLiveObject(ActiveMapListWidget->RandomButton) &&
+				ActiveMapListWidget->RandomButton->IsVisible())
+			{
+				return ActiveMapListWidget->RandomButton;
+			}
+
+			if (!SDK::UObject::GObjects)
+				return nullptr;
+
+			SDK::UClass* defaultBtnClass = SDK::UW_MOSButton_Default_C::StaticClass();
+			if (!defaultBtnClass)
+				return nullptr;
+
+			const int initialObjectCount = SDK::UObject::GObjects->Num();
+			for (int i = initialObjectCount - 1; i >= 0; --i)
+			{
+				if (i >= SDK::UObject::GObjects->Num())
+					break;
+
+				SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+				if (!IsValidLiveObject(Obj) || !Obj->IsA(defaultBtnClass))
+					continue;
+
+				auto* Btn = static_cast<SDK::UW_MOSButton_Default_C*>(Obj);
+				if (Btn->IsVisible())
+				{
+					const std::string fullName = Obj->GetFullName();
+					if (fullName.find("Transient") != std::string::npos &&
+						fullName.find("RandomButton") != std::string::npos)
+					{
+						return Btn;
+					}
+				}
+			}
+
+			return nullptr;
+		}
+
+		bool TryGetSelectedRaceType(SDK::UW_RaceExperienceMapList_C* MapListWidget, SDK::ERaceExperienceMapListRaceType& outType)
+		{
+			if (!IsValidLiveObject(MapListWidget))
+				return false;
+
+			static SDK::UFunction* GetRaceTypeFunc = nullptr;
+			if (!FindCachedUFunction(GetRaceTypeFunc, "Function W_RaceExperienceMapList.W_RaceExperienceMapList_C.GetSelectedRaceType"))
+				return false;
+
+			struct
+			{
+				SDK::ERaceExperienceMapListRaceType RaceType;
+			} Params{ SDK::ERaceExperienceMapListRaceType::Standard };
+
+			MapListWidget->ProcessEvent(GetRaceTypeFunc, &Params);
+			outType = Params.RaceType;
+			return true;
+		}
+
+		bool TryResolveRaceTypeTabId(SDK::UCommonTabListWidgetBase* RaceTypeTabs, ERaceMapCategory targetCategory, SDK::FName& outTabId)
+		{
+			if (!IsValidLiveObject(RaceTypeTabs))
+				return false;
+
+			const std::string targetLower = RaceMapCategoryToString(targetCategory);
+
+			// Primary: inspect UMOSTabListWidgetBase::PreregisteredTabInfoArray for matching label or TabId
+			if (RaceTypeTabs->IsA(SDK::UMOSTabListWidgetBase::StaticClass()))
+			{
+				auto* MosTabs = static_cast<SDK::UMOSTabListWidgetBase*>(RaceTypeTabs);
+				const int32_t infoCount = MosTabs->PreregisteredTabInfoArray.Num();
+				for (int32_t i = 0; i < infoCount; ++i)
+				{
+					const SDK::FMOSTabDescriptor& desc = MosTabs->PreregisteredTabInfoArray[i];
+					const std::string tabIdLower = ToLowerAscii(desc.TabId.ToString());
+					const std::string tabTextLower = ToLowerAscii(WideToUtf8(SDK::UKismetTextLibrary::Conv_TextToString(desc.TabText).ToWString()));
+
+					const bool bMatches =
+						(tabTextLower == targetLower) ||
+						(tabIdLower == targetLower) ||
+						(targetCategory == ERaceMapCategory::Laps && (tabTextLower == "lap" || tabIdLower.find("lap") != std::string::npos)) ||
+						(targetCategory == ERaceMapCategory::Community && (tabTextLower.find("community") != std::string::npos || tabIdLower.find("community") != std::string::npos)) ||
+						(targetCategory == ERaceMapCategory::Standard && (tabTextLower.find("standard") != std::string::npos || tabIdLower.find("standard") != std::string::npos));
+
+					if (bMatches && !desc.bHidden)
+					{
+						outTabId = desc.TabId;
+						return true;
+					}
+				}
+			}
+
+			// Secondary: scan registered tab IDs by name
+			const int32_t tabCount = RaceTypeTabs->GetTabCount();
+			for (int32_t i = 0; i < tabCount; ++i)
+			{
+				const SDK::FName tabId = RaceTypeTabs->GetTabIdAtIndex(i);
+				const std::string tabIdLower = ToLowerAscii(tabId.ToString());
+				if (tabIdLower == targetLower || tabIdLower.find(targetLower) != std::string::npos)
+				{
+					outTabId = tabId;
+					return true;
+				}
+			}
+
+			// Fallback: positional index matching ERaceExperienceMapListRaceType (0=Standard, 1=Laps, 2=Community)
+			const int32_t targetIndex = static_cast<int32_t>(ToUeRaceType(targetCategory));
+			if (targetIndex >= 0 && targetIndex < tabCount)
+			{
+				outTabId = RaceTypeTabs->GetTabIdAtIndex(targetIndex);
+				return true;
+			}
+
+			return false;
+		}
+
+		void ChurnUnrealRng()
+		{
+			static std::mt19937 rng(static_cast<unsigned int>(
+				std::chrono::steady_clock::now().time_since_epoch().count()));
+			std::uniform_int_distribution<int> dist(15, 64);
+			const int randomChurn = dist(rng);
+
+			if (SDK::UKismetMathLibrary* MathLib = SDK::UKismetMathLibrary::GetDefaultObj())
+			{
+				for (int i = 0; i < randomChurn; ++i)
+				{
+					MathLib->RandomFloat();
+				}
+			}
+		}
+
+		int PickRandomIndex(int count)
+		{
+			static std::mt19937 rng(static_cast<unsigned int>(
+				std::chrono::steady_clock::now().time_since_epoch().count()));
+			std::uniform_int_distribution<int> dist(0, count - 1);
+			return dist(rng);
+		}
+	}
+
+	bool TryParseRaceMapCategory(const std::string& rawType, ERaceMapCategory& outCategory)
+	{
+		const std::string lower = ToLowerAscii(rawType);
+		if (lower == "standard")
+		{
+			outCategory = ERaceMapCategory::Standard;
+			return true;
+		}
+		if (lower == "laps" || lower == "lap")
+		{
+			outCategory = ERaceMapCategory::Laps;
+			return true;
+		}
+		if (lower == "community")
+		{
+			outCategory = ERaceMapCategory::Community;
+			return true;
+		}
+		return false;
+	}
+
+	const char* RaceMapCategoryToString(ERaceMapCategory category)
+	{
+		switch (category)
+		{
+		case ERaceMapCategory::Laps:
+			return "laps";
+		case ERaceMapCategory::Community:
+			return "community";
+		case ERaceMapCategory::Standard:
+		default:
+			return "standard";
+		}
+	}
 
 	bool ClickGenericButton(const std::string& buttonName, bool bBailOutInstantly)
 	{
 		if (!SDK::UObject::GObjects)
+			return false;
+
+		SDK::UClass* defaultBtnClass = SDK::UW_MOSButton_Default_C::StaticClass();
+		SDK::UClass* smallBtnClass = SDK::UW_MOSButton_Small_C::StaticClass();
+		SDK::UClass* backBtnClass = SDK::UW_MOSButton_Back_C::StaticClass();
+		if (!defaultBtnClass && !smallBtnClass && !backBtnClass)
 			return false;
 
 		const int initialObjectCount = SDK::UObject::GObjects->Num();
@@ -31,12 +285,11 @@ namespace Mode_Menu
 			}
 
 			SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-			int32_t d = 0; float df = 0.0f;
-			if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+			if (!IsValidLiveObject(Obj))
 				continue;
 
 			// Handle Default Menu Buttons
-			if (Obj->IsA(SDK::UW_MOSButton_Default_C::StaticClass()))
+			if (defaultBtnClass && Obj->IsA(defaultBtnClass))
 			{
 				std::string fullName = Obj->GetFullName();
 
@@ -72,7 +325,7 @@ namespace Mode_Menu
 				}
 			}
 			// Handle Small Menu Buttons
-			else if (Obj->IsA(SDK::UW_MOSButton_Small_C::StaticClass()))
+			else if (smallBtnClass && Obj->IsA(smallBtnClass))
 			{
 				std::string fullName = Obj->GetFullName();
 
@@ -106,7 +359,7 @@ namespace Mode_Menu
 				}
 			}
 			// Handle Back Menu Buttons
-			else if (Obj->IsA(SDK::UW_MOSButton_Back_C::StaticClass()))
+			else if (backBtnClass && Obj->IsA(backBtnClass))
 			{
 				std::string fullName = Obj->GetFullName();
 
@@ -148,6 +401,11 @@ namespace Mode_Menu
 		if (!SDK::UObject::GObjects)
 			return false;
 
+		SDK::UClass* selectorClass = SDK::UW_UserFacingExperienceSelector_C::StaticClass();
+		SDK::UClass* expDescClass = SDK::UMOSUserFacingExperienceDescription::StaticClass();
+		if (!selectorClass || !expDescClass)
+			return false;
+
 		SDK::UMOSUserFacingExperienceDescription* TargetData = nullptr;
 		SDK::UW_UserFacingExperienceSelector_C* SelectorMenu = nullptr;
 
@@ -158,11 +416,10 @@ namespace Mode_Menu
 				break;
 
 			SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-			int32_t d = 0; float df = 0.0f;
-			if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+			if (!IsValidLiveObject(Obj))
 				continue;
 
-			if (Obj->IsA(SDK::UW_UserFacingExperienceSelector_C::StaticClass()))
+			if (Obj->IsA(selectorClass))
 			{
 				SDK::UUserWidget* WidgetObj = static_cast<SDK::UUserWidget*>(Obj);
 				if (WidgetObj->IsVisible() && Obj->GetFullName().find("Transient") != std::string::npos)
@@ -173,6 +430,9 @@ namespace Mode_Menu
 			}
 		}
 
+		if (!SelectorMenu)
+			return false;
+
 		// Find the Data Asset (Scan FORWARDS because Data Assets are persistent, not Transient)
 		const int forwardCount = SDK::UObject::GObjects->Num();
 		for (int i = 0; i < forwardCount; ++i)
@@ -181,11 +441,10 @@ namespace Mode_Menu
 				break;
 
 			SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-			int32_t d = 0; float df = 0.0f;
-			if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+			if (!IsValidLiveObject(Obj))
 				continue;
 
-			if (Obj->IsA(SDK::UMOSUserFacingExperienceDescription::StaticClass()))
+			if (Obj->IsA(expDescClass))
 			{
 				std::string objName = Obj->GetName();
 
@@ -214,103 +473,589 @@ namespace Mode_Menu
 	}
 
 
-	std::string ClickRandomizeButton()
+	namespace
 	{
-		if (!SDK::UObject::GObjects)
-			return "";
-
-		SDK::UW_MOSButton_Default_C* ActiveRandomButton = nullptr;
-		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = nullptr;
-		std::string mapName = "Unknown Map";
-
-		const int initialObjectCount = SDK::UObject::GObjects->Num();
-		for (int i = initialObjectCount - 1; i >= 0; --i)
+		ERaceMapCategory FromUeRaceType(SDK::ERaceExperienceMapListRaceType ueType)
 		{
-			if (i >= SDK::UObject::GObjects->Num())
-				break;
+			switch (ueType)
+			{
+			case SDK::ERaceExperienceMapListRaceType::Laps:
+				return ERaceMapCategory::Laps;
+			case SDK::ERaceExperienceMapListRaceType::Community:
+				return ERaceMapCategory::Community;
+			case SDK::ERaceExperienceMapListRaceType::Standard:
+			default:
+				return ERaceMapCategory::Standard;
+			}
+		}
 
-			SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-			int32_t d = 0; float df = 0.0f;
-			if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df) || Obj->IsDefaultObject())
+		std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> CollectCommunityEntries(SDK::UMapBuilderSearchWidget* SearchWidget)
+		{
+			std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> entries;
+			if (!IsValidLiveObject(SearchWidget) || !IsValidLiveObject(SearchWidget->MapListWidget))
+				return entries;
+
+			SDK::UCMBGlobalMapListWidget* GlobalListWidget = SearchWidget->MapListWidget;
+			const int32_t dataCount = GlobalListWidget->MapListData.Num();
+			entries.reserve(static_cast<size_t>(dataCount > 0 ? dataCount : 0));
+			for (int32_t i = 0; i < dataCount; ++i)
+			{
+				SDK::UCMBGlobalMapListEntryWidgetObject* entry = GlobalListWidget->MapListData[i];
+				if (IsValidLiveObject(entry) &&
+					entry->IsA(SDK::UCMBGlobalMapListEntryWidgetObject::StaticClass()) &&
+					entry->MapData.mapid != 0)
+				{
+					entries.push_back(entry);
+				}
+			}
+
+			if (entries.empty() && IsValidLiveObject(GlobalListWidget->MapListView))
+			{
+				const SDK::TArray<SDK::UObject*>& items = GlobalListWidget->MapListView->GetListItems();
+				for (int32_t i = 0; i < items.Num(); ++i)
+				{
+					SDK::UObject* item = items[i];
+					if (IsValidLiveObject(item) && item->IsA(SDK::UCMBGlobalMapListEntryWidgetObject::StaticClass()))
+					{
+						auto* entry = static_cast<SDK::UCMBGlobalMapListEntryWidgetObject*>(item);
+						if (entry->MapData.mapid != 0)
+							entries.push_back(entry);
+					}
+				}
+			}
+
+			return entries;
+		}
+	}
+
+	bool GetCurrentRaceMapCategory(ERaceMapCategory& outCategory)
+	{
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+			return false;
+
+		SDK::ERaceExperienceMapListRaceType currentUeType = SDK::ERaceExperienceMapListRaceType::Standard;
+		if (TryGetSelectedRaceType(ActiveMapListWidget, currentUeType))
+		{
+			outCategory = FromUeRaceType(currentUeType);
+			return true;
+		}
+
+		static SDK::UFunction* IsCommunityFunc = nullptr;
+		if (FindCachedUFunction(IsCommunityFunc, "Function W_RaceExperienceMapList.W_RaceExperienceMapList_C.IsCommunityTabSelected"))
+		{
+			struct
+			{
+				bool IsSelected;
+			} Params{ false };
+			ActiveMapListWidget->ProcessEvent(IsCommunityFunc, &Params);
+			if (Params.IsSelected)
+			{
+				outCategory = ERaceMapCategory::Community;
+				return true;
+			}
+		}
+
+		if (IsValidLiveObject(ActiveMapListWidget->RaceTypeTabs) &&
+			ActiveMapListWidget->RaceTypeTabs->IsA(SDK::UCommonTabListWidgetBase::StaticClass()))
+		{
+			const SDK::FName activeTabId = ActiveMapListWidget->RaceTypeTabs->GetSelectedTabId();
+			const std::string tabLower = ToLowerAscii(activeTabId.ToString());
+			if (tabLower.find("community") != std::string::npos)
+			{
+				outCategory = ERaceMapCategory::Community;
+				return true;
+			}
+			if (tabLower.find("lap") != std::string::npos)
+			{
+				outCategory = ERaceMapCategory::Laps;
+				return true;
+			}
+			if (tabLower.find("standard") != std::string::npos)
+			{
+				outCategory = ERaceMapCategory::Standard;
+				return true;
+			}
+		}
+
+		outCategory = ERaceMapCategory::Standard;
+		return true;
+	}
+
+	bool SwitchToRaceMapCategory(ERaceMapCategory targetCategory, bool* outDidSwitch)
+	{
+		if (outDidSwitch)
+			*outDidSwitch = false;
+
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+		{
+			Logger::Printf("[STAGE 3] Could not find active W_RaceExperienceMapList_C widget.\n");
+			return false;
+		}
+
+		SDK::ERaceExperienceMapListRaceType currentUeType = SDK::ERaceExperienceMapListRaceType::Standard;
+		const SDK::ERaceExperienceMapListRaceType targetUeType = ToUeRaceType(targetCategory);
+		if (TryGetSelectedRaceType(ActiveMapListWidget, currentUeType) && currentUeType == targetUeType)
+		{
+			return true;
+		}
+
+		if (!IsValidLiveObject(ActiveMapListWidget->RaceTypeTabs) ||
+			!ActiveMapListWidget->RaceTypeTabs->IsA(SDK::UCommonTabListWidgetBase::StaticClass()))
+		{
+			Logger::Printf("[STAGE 3] RaceTypeTabs widget is missing or invalid.\n");
+			return false;
+		}
+
+		SDK::FName targetTabId{};
+		if (!TryResolveRaceTypeTabId(ActiveMapListWidget->RaceTypeTabs, targetCategory, targetTabId))
+		{
+			Logger::Printf("[STAGE 3] Failed to resolve tab ID for category '%s'.\n", RaceMapCategoryToString(targetCategory));
+			return false;
+		}
+
+		bool bSelected = ActiveMapListWidget->RaceTypeTabs->SelectTabByID(targetTabId, false);
+		Logger::Printf("[STAGE 3] Switched RaceTypeTabs to '%s' (TabId=%s, SelectTabByID=%d)\n",
+			RaceMapCategoryToString(targetCategory),
+			targetTabId.ToString().c_str(),
+			bSelected ? 1 : 0);
+
+		if (!bSelected || (TryGetSelectedRaceType(ActiveMapListWidget, currentUeType) && currentUeType != targetUeType))
+		{
+			if (SDK::UCommonButtonBase* TabBtn = ActiveMapListWidget->RaceTypeTabs->GetTabButtonBaseByID(targetTabId))
+			{
+				if (IsValidLiveObject(TabBtn) && TabBtn->IsA(SDK::UW_MOSButton_Default_C::StaticClass()))
+				{
+					auto* MosBtn = static_cast<SDK::UW_MOSButton_Default_C*>(TabBtn);
+					MosBtn->BP_OnPressed();
+					MosBtn->HandleButtonPressed();
+					MosBtn->HandleButtonClicked();
+					MosBtn->BP_OnReleased();
+					MosBtn->HandleButtonReleased();
+					bSelected = true;
+				}
+			}
+		}
+
+		if (!bSelected)
+		{
+			if (!TryGetSelectedRaceType(ActiveMapListWidget, currentUeType) || currentUeType != targetUeType)
+			{
+				return false;
+			}
+		}
+
+		if (outDidSwitch)
+			*outDidSwitch = true;
+
+		return true;
+	}
+
+	bool IsCommunityMapsFetching()
+	{
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+			return false;
+
+		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
+		if (!IsValidLiveObject(SearchWidget) || !SearchWidget->IsVisible())
+			return false;
+
+		if (SearchWidget->IsA(SDK::UMapBuilderSearchWidget_BP_C::StaticClass()))
+		{
+			auto* SearchBP = static_cast<SDK::UMapBuilderSearchWidget_BP_C*>(SearchWidget);
+			if (IsValidLiveObject(SearchBP->LoadingOverlay) && SearchBP->LoadingOverlay->IsVisible())
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	bool IsRaceCategoryLoading(ERaceMapCategory targetCategory)
+	{
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+			return false;
+
+		if (targetCategory == ERaceMapCategory::Standard || targetCategory == ERaceMapCategory::Laps)
+		{
+			SDK::UW_UserFacingExperienceMapList_C* MapListWidget = ActiveMapListWidget->MapList;
+			if (!IsValidLiveObject(MapListWidget) || !MapListWidget->IsVisible())
+				return true;
+
+			bool bLoaded = MapListWidget->bMapsLoaded;
+			static SDK::UFunction* AreMapsLoadedFunc = nullptr;
+			if (FindCachedUFunction(AreMapsLoadedFunc, "Function W_UserFacingExperienceMapList.W_UserFacingExperienceMapList_C.AreMapsLoaded"))
+			{
+				struct
+				{
+					bool bMapsLoaded;
+				} Params{ false };
+				MapListWidget->ProcessEvent(AreMapsLoadedFunc, &Params);
+				bLoaded = Params.bMapsLoaded;
+			}
+
+			return !bLoaded;
+		}
+
+		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
+		if (!IsValidLiveObject(SearchWidget) || !SearchWidget->IsVisible())
+			return true;
+
+		return IsCommunityMapsFetching();
+	}
+
+	bool AreRaceMapsReady(ERaceMapCategory targetCategory)
+	{
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+			return false;
+
+		SDK::ERaceExperienceMapListRaceType currentUeType = SDK::ERaceExperienceMapListRaceType::Standard;
+		if (TryGetSelectedRaceType(ActiveMapListWidget, currentUeType) &&
+			currentUeType != ToUeRaceType(targetCategory))
+		{
+			return false;
+		}
+
+		if (targetCategory == ERaceMapCategory::Standard || targetCategory == ERaceMapCategory::Laps)
+		{
+			SDK::UW_UserFacingExperienceMapList_C* MapListWidget = ActiveMapListWidget->MapList;
+			if (!IsValidLiveObject(MapListWidget) || !MapListWidget->IsVisible())
+				return false;
+
+			bool bLoaded = MapListWidget->bMapsLoaded;
+			static SDK::UFunction* AreMapsLoadedFunc = nullptr;
+			if (FindCachedUFunction(AreMapsLoadedFunc, "Function W_UserFacingExperienceMapList.W_UserFacingExperienceMapList_C.AreMapsLoaded"))
+			{
+				struct
+				{
+					bool bMapsLoaded;
+				} Params{ false };
+				MapListWidget->ProcessEvent(AreMapsLoadedFunc, &Params);
+				bLoaded = Params.bMapsLoaded;
+			}
+
+			if (!bLoaded)
+				return false;
+
+			if (!IsValidLiveObject(MapListWidget->MapList))
+				return false;
+
+			return MapListWidget->MapList->GetListItems().Num() > 0;
+		}
+
+		// Community category
+		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
+		if (!IsValidLiveObject(SearchWidget) || !SearchWidget->IsVisible())
+			return false;
+
+		if (IsCommunityMapsFetching())
+			return false;
+
+		return !CollectCommunityEntries(SearchWidget).empty();
+	}
+
+	CommunitySearchStartResult StartCommunityMapSearch(const std::string& query)
+	{
+		CommunitySearchStartResult result{};
+
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+		{
+			result.ErrorMessage = "Could not find the active race map list widget.";
+			return result;
+		}
+
+		ERaceMapCategory currentCategory = ERaceMapCategory::Standard;
+		if (!GetCurrentRaceMapCategory(currentCategory) || currentCategory != ERaceMapCategory::Community)
+		{
+			result.ErrorMessage = "Community tab is not currently active. Use switch_race_category with 'community' first.";
+			return result;
+		}
+
+		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
+		if (!IsValidLiveObject(SearchWidget) || !SearchWidget->IsVisible())
+		{
+			result.ErrorMessage = "Could not find the visible MapBuilderSearchWidget.";
+			return result;
+		}
+
+		SDK::UMOSEditableTextBox* SearchField = SearchWidget->SearchField;
+		if (!IsValidLiveObject(SearchField))
+		{
+			result.ErrorMessage = "Could not find the Community SearchField widget.";
+			return result;
+		}
+
+		std::wstring wQuery;
+		if (!query.empty())
+		{
+			wQuery = Utf8ToWide(query);
+			if (wQuery.empty())
+			{
+				result.ErrorMessage = "Invalid UTF-8 encoding in search query.";
+				return result;
+			}
+		}
+
+		SDK::FString ueQuery(wQuery.c_str());
+		SDK::FText ueText = SDK::UKismetTextLibrary::Conv_StringToText(ueQuery);
+
+		SearchField->SetText(ueText);
+		if (IsValidLiveObject(SearchField->TextBox))
+		{
+			SearchField->TextBox->SetText(ueText);
+		}
+		SearchField->OnTextChangedInternal(ueText);
+
+		// Ensure MapBuilderSearchWidget updates its query state even if delegate invocation list differs
+		bool bNotifiedSearchWidget = false;
+		const auto& textChangedInvList = SearchField->OnTextChanged.InvocationList;
+		for (int32_t i = 0; i < textChangedInvList.Num(); ++i)
+		{
+			if (textChangedInvList[i].Object.Get() == SearchWidget)
+			{
+				bNotifiedSearchWidget = true;
+				break;
+			}
+		}
+		if (!bNotifiedSearchWidget)
+		{
+			SearchWidget->OnSearchFieldTextChanged(ueText);
+		}
+
+		bool bTriggeredSearchButton = false;
+		if (IsValidLiveObject(SearchWidget->SearchButton))
+		{
+			const auto& clickedInvList = SearchWidget->SearchButton->OnClicked.InvocationList;
+			for (int32_t i = 0; i < clickedInvList.Num(); ++i)
+			{
+				const SDK::FScriptDelegate& del = clickedInvList[i];
+				SDK::UObject* targetObj = del.Object.Get();
+				if (IsValidLiveObject(targetObj) && targetObj->Class)
+				{
+					if (SDK::UFunction* fn = targetObj->Class->GetFunction(del.FunctionName))
+					{
+						targetObj->ProcessEvent(fn, nullptr);
+						bTriggeredSearchButton = true;
+					}
+				}
+			}
+		}
+
+		if (!bTriggeredSearchButton)
+		{
+			SearchWidget->OnSearchButtonClicked();
+		}
+
+		if (query.empty() && !IsCommunityMapsFetching())
+		{
+			SearchWidget->GetMaps();
+		}
+
+		result.bStarted = true;
+		result.bSawLoading = IsCommunityMapsFetching();
+		Logger::Printf("[STAGE 3] Started Community map search for '%s' (sawLoading=%d)\n",
+			query.c_str(),
+			result.bSawLoading ? 1 : 0);
+		return result;
+	}
+
+	std::vector<CommunityMapInfo> GetVisibleCommunityMaps(size_t maxResults)
+	{
+		std::vector<CommunityMapInfo> outMaps;
+
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+			return outMaps;
+
+		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
+		if (!IsValidLiveObject(SearchWidget))
+			return outMaps;
+
+		const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> entries = CollectCommunityEntries(SearchWidget);
+		const size_t limit = (maxResults > 0 && entries.size() > maxResults) ? maxResults : entries.size();
+		outMaps.reserve(limit);
+
+		for (size_t i = 0; i < limit; ++i)
+		{
+			SDK::UCMBGlobalMapListEntryWidgetObject* entry = entries[i];
+			CommunityMapInfo info;
+			info.MapId = entry->MapData.mapid;
+			info.MapName = CleanPlayerNameUtf8(entry->MapData.MapName.ToWString());
+			info.CreatorName = CleanPlayerNameUtf8(entry->MapData.CreatorName.ToWString());
+			info.Rating = entry->MapData.Rating;
+			info.TotalRaces = entry->MapData.TotalRaces;
+			if (info.MapName.empty())
+			{
+				info.MapName = "Community Map #" + std::to_string(info.MapId);
+			}
+			outMaps.push_back(std::move(info));
+		}
+
+		return outMaps;
+	}
+
+	RandomizeMapResult SelectCommunityMap(const std::string& mapName)
+	{
+		RandomizeMapResult result{};
+
+		if (!SDK::UObject::GObjects)
+		{
+			result.ErrorMessage = "Unreal GObjects is not initialized.";
+			return result;
+		}
+
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+		{
+			result.ErrorMessage = "Could not find the active race map list widget.";
+			return result;
+		}
+
+		ERaceMapCategory currentCategory = ERaceMapCategory::Standard;
+		if (!GetCurrentRaceMapCategory(currentCategory) || currentCategory != ERaceMapCategory::Community)
+		{
+			result.ErrorMessage = "Community tab is not currently active. Use switch_race_category with 'community' first.";
+			return result;
+		}
+
+		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
+		if (!IsValidLiveObject(SearchWidget) || !SearchWidget->IsVisible())
+		{
+			result.ErrorMessage = "Could not find the visible MapBuilderSearchWidget.";
+			return result;
+		}
+
+		const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> entries = CollectCommunityEntries(SearchWidget);
+		if (entries.empty())
+		{
+			result.ErrorMessage = "No community maps are currently listed. Try searching with search_community_maps first.";
+			return result;
+		}
+
+		const std::string queryLower = ToLowerAscii(mapName);
+		int bestIdx = -1;
+		int bestScore = 0; // 3 = exact, 2 = prefix, 1 = substring
+
+		for (size_t i = 0; i < entries.size(); ++i)
+		{
+			const std::string candidateName = CleanPlayerNameUtf8(entries[i]->MapData.MapName.ToWString());
+			const std::string candidateLower = ToLowerAscii(candidateName);
+			if (candidateLower.empty())
 				continue;
 
-			// Check cheap IsA() before calling GetFullName()
-			if (!ActiveMapListWidget && Obj->IsA(SDK::UW_RaceExperienceMapList_C::StaticClass()))
-			{
-				SDK::UW_RaceExperienceMapList_C* MapListWidget = static_cast<SDK::UW_RaceExperienceMapList_C*>(Obj);
-				if (MapListWidget->IsVisible() && Obj->GetFullName().find("Transient") != std::string::npos)
-				{
-					ActiveMapListWidget = MapListWidget;
+			int score = 0;
+			if (candidateLower == queryLower)
+				score = 3;
+			else if (candidateLower.rfind(queryLower, 0) == 0)
+				score = 2;
+			else if (candidateLower.find(queryLower) != std::string::npos)
+				score = 1;
 
-					int32_t bd = 0; float bdf = 0.0f;
-					if (!ActiveRandomButton &&
-						MapListWidget->RandomButton &&
-						MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(MapListWidget->RandomButton), &bd, &bdf) &&
-						MapListWidget->RandomButton->IsVisible())
-					{
-						ActiveRandomButton = MapListWidget->RandomButton;
-					}
+			if (score > bestScore)
+			{
+				bestScore = score;
+				bestIdx = static_cast<int>(i);
+				if (score == 3)
+					break;
+			}
+		}
+
+		if (bestIdx < 0)
+		{
+			result.ErrorMessage = "No community map matching '" + mapName + "' was found in the current list.";
+			return result;
+		}
+
+		SDK::UCMBGlobalMapListEntryWidgetObject* chosenEntry = entries[static_cast<size_t>(bestIdx)];
+		SDK::UCMBGlobalMapListWidget* GlobalListWidget = SearchWidget->MapListWidget;
+		if (IsValidLiveObject(GlobalListWidget) && IsValidLiveObject(GlobalListWidget->MapListView))
+		{
+			GlobalListWidget->MapListView->SetSelectedIndex(bestIdx);
+			GlobalListWidget->MapListView->ScrollIndexIntoView(bestIdx);
+		}
+
+		SearchWidget->OnMapClicked(chosenEntry);
+		SDK::FGlobalCustomMap customMap = ActiveMapListWidget->GetSelectedCustomMap();
+		if (customMap.mapid == 0 || customMap.mapid != chosenEntry->MapData.mapid)
+		{
+			ActiveMapListWidget->OnCustomMapClicked(chosenEntry);
+			customMap = ActiveMapListWidget->GetSelectedCustomMap();
+		}
+
+		if (customMap.mapid != 0)
+		{
+			result.MapName = CleanPlayerNameUtf8(customMap.MapName.ToWString());
+			result.CreatorName = CleanPlayerNameUtf8(customMap.CreatorName.ToWString());
+			if (result.MapName.empty())
+				result.MapName = CleanPlayerNameUtf8(chosenEntry->MapData.MapName.ToWString());
+			if (result.MapName.empty())
+				result.MapName = "Community Map #" + std::to_string(customMap.mapid);
+
+			result.bSuccess = true;
+			Logger::Printf("[STAGE 3] Selected Community Map by search/name: %s (ID=%d, Creator=%s) <<\n",
+				result.MapName.c_str(),
+				customMap.mapid,
+				result.CreatorName.c_str());
+			return result;
+		}
+
+		result.ErrorMessage = "Clicked the community map, but it did not become selected.";
+		return result;
+	}
+
+	RandomizeMapResult RandomizeRaceMap(ERaceMapCategory targetCategory)
+	{
+		RandomizeMapResult result{};
+
+		if (!SDK::UObject::GObjects)
+		{
+			result.ErrorMessage = "Unreal GObjects is not initialized.";
+			return result;
+		}
+
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+		{
+			result.ErrorMessage = "Could not find the active race map list widget.";
+			return result;
+		}
+
+		ChurnUnrealRng();
+
+		SDK::UW_MOSButton_Default_C* ActiveRandomButton = FindVisibleRandomButton(ActiveMapListWidget);
+
+		if (targetCategory == ERaceMapCategory::Standard || targetCategory == ERaceMapCategory::Laps)
+		{
+			if (ActiveRandomButton)
+			{
+				ActiveRandomButton->BP_OnPressed();
+				ActiveRandomButton->HandleButtonPressed();
+				ActiveRandomButton->HandleButtonClicked();
+				ActiveRandomButton->BP_OnReleased();
+				ActiveRandomButton->HandleButtonReleased();
+			}
+			else if (IsValidLiveObject(ActiveMapListWidget->MapList))
+			{
+				static SDK::UFunction* SelectRandomMapFunc = nullptr;
+				if (FindCachedUFunction(SelectRandomMapFunc, "Function W_UserFacingExperienceMapList.W_UserFacingExperienceMapList_C.SelectRandomMap"))
+				{
+					ActiveMapListWidget->MapList->ProcessEvent(SelectRandomMapFunc, nullptr);
 				}
 			}
-
-			// Fallback: grab the Random Button by class + name
-			if (!ActiveRandomButton && Obj->IsA(SDK::UW_MOSButton_Default_C::StaticClass()))
+			else
 			{
-				SDK::UW_MOSButton_Default_C* Btn = static_cast<SDK::UW_MOSButton_Default_C*>(Obj);
-				if (Btn->IsVisible())
-				{
-					std::string fullName = Obj->GetFullName();
-					if (fullName.find("Transient") != std::string::npos &&
-						fullName.find("RandomButton") != std::string::npos)
-					{
-						ActiveRandomButton = Btn;
-					}
-				}
+				result.ErrorMessage = "Could not find the randomize map button or map list.";
+				return result;
 			}
 
-			// Stop looping if we found both!
-			if (ActiveRandomButton && ActiveMapListWidget)
-				break;
-		}
-
-		if (!ActiveRandomButton)
-		{
-			Logger::Printf("[ERROR] Could not find VISIBLE Random Button! <<\n");
-			return "";
-		}
-
-		// Scramble the Blueprint seed
-		srand((unsigned int)time(NULL));
-		int randomChurn = (rand() % 50) + 15;
-		SDK::UKismetMathLibrary* MathLib = SDK::UKismetMathLibrary::GetDefaultObj();
-
-		if (MathLib)
-		{
-			for (int i = 0; i < randomChurn; i++)
-			{
-				MathLib->RandomFloat();
-			}
-		}
-
-		// Fire the click events
-		ActiveRandomButton->BP_OnPressed();
-		ActiveRandomButton->HandleButtonPressed();
-		ActiveRandomButton->HandleButtonClicked();
-		ActiveRandomButton->BP_OnReleased();
-		ActiveRandomButton->HandleButtonReleased();
-
-		if (ActiveMapListWidget)
-		{
 			static SDK::UFunction* GetMapFunc = nullptr;
-			int32_t fnD = 0; float fnDf = 0.0f;
-			if (!GetMapFunc ||
-				!MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(GetMapFunc), &fnD, &fnDf) ||
-				!GetMapFunc->IsA(SDK::UFunction::StaticClass()))
-			{
-				GetMapFunc = SDK::UObject::FindObject<SDK::UFunction>("Function W_RaceExperienceMapList.W_RaceExperienceMapList_C.GetSelectedStudioMap");
-			}
-
-			if (GetMapFunc)
+			if (FindCachedUFunction(GetMapFunc, "Function W_RaceExperienceMapList.W_RaceExperienceMapList_C.GetSelectedStudioMap"))
 			{
 				struct
 				{
@@ -319,18 +1064,125 @@ namespace Mode_Menu
 
 				ActiveMapListWidget->ProcessEvent(GetMapFunc, &Params);
 
-				if (Params.SelectedMap && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Params.SelectedMap), &fnD, &fnDf))
+				if (!IsValidLiveObject(Params.SelectedMap) && IsValidLiveObject(ActiveMapListWidget->MapList))
 				{
-					SDK::UMOSUserFacingExperienceDefinition* MapDef = static_cast<SDK::UMOSUserFacingExperienceDefinition*>(Params.SelectedMap);
-					mapName = MapDef->TileTitle.ToString();
-					Logger::Printf("[DEBUG] Successfully extracted map name!\n");
+					static SDK::UFunction* SelectRandomMapFunc = nullptr;
+					if (FindCachedUFunction(SelectRandomMapFunc, "Function W_UserFacingExperienceMapList.W_UserFacingExperienceMapList_C.SelectRandomMap"))
+					{
+						ActiveMapListWidget->MapList->ProcessEvent(SelectRandomMapFunc, nullptr);
+						ActiveMapListWidget->ProcessEvent(GetMapFunc, &Params);
+					}
 				}
+
+				if (IsValidLiveObject(Params.SelectedMap) &&
+					Params.SelectedMap->IsA(SDK::UMOSUserFacingExperienceDefinition::StaticClass()))
+				{
+					auto* MapDef = static_cast<SDK::UMOSUserFacingExperienceDefinition*>(Params.SelectedMap);
+					std::string mapName = CleanPlayerNameUtf8(
+						SDK::UKismetTextLibrary::Conv_TextToString(MapDef->TileTitle).ToWString());
+					if (mapName.empty())
+					{
+						mapName = CleanPlayerNameUtf8(
+							SDK::UKismetTextLibrary::Conv_TextToString(MapDef->GetMapTitle()).ToWString());
+					}
+					if (mapName.empty())
+					{
+						mapName = MapDef->GetMapName().ToString();
+					}
+
+					result.bSuccess = !mapName.empty();
+					result.MapName = mapName.empty() ? "Unknown Map" : mapName;
+					if (result.bSuccess)
+					{
+						Logger::Printf("[STAGE 3] Selected %s Map: %s <<\n",
+							RaceMapCategoryToString(targetCategory),
+							result.MapName.c_str());
+					}
+					else
+					{
+						result.ErrorMessage = "Selected map had no readable name.";
+					}
+					return result;
+				}
+			}
+
+			result.ErrorMessage = "Could not read the selected map after randomizing.";
+			return result;
+		}
+
+		// Community category
+		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
+		const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> candidates = CollectCommunityEntries(SearchWidget);
+		if (candidates.empty())
+		{
+			result.ErrorMessage = "No community maps are currently listed to randomize from. Try clearing or changing the search query.";
+			return result;
+		}
+
+		if (ActiveRandomButton)
+		{
+			ActiveRandomButton->BP_OnPressed();
+			ActiveRandomButton->HandleButtonPressed();
+			ActiveRandomButton->HandleButtonClicked();
+			ActiveRandomButton->BP_OnReleased();
+			ActiveRandomButton->HandleButtonReleased();
+		}
+
+		SDK::FGlobalCustomMap customMap = ActiveMapListWidget->GetSelectedCustomMap();
+
+		if ((customMap.mapid == 0 || customMap.MapName.ToWString().empty()) && IsValidLiveObject(SearchWidget))
+		{
+			SearchWidget->SelectRandomMap();
+			customMap = ActiveMapListWidget->GetSelectedCustomMap();
+		}
+
+		if (customMap.mapid == 0 || customMap.MapName.ToWString().empty())
+		{
+			const int chosenIdx = PickRandomIndex(static_cast<int>(candidates.size()));
+			SDK::UCMBGlobalMapListEntryWidgetObject* chosenEntry = candidates[static_cast<size_t>(chosenIdx)];
+			SDK::UCMBGlobalMapListWidget* GlobalListWidget = SearchWidget->MapListWidget;
+
+			if (IsValidLiveObject(GlobalListWidget) && IsValidLiveObject(GlobalListWidget->MapListView))
+			{
+				GlobalListWidget->MapListView->SetSelectedIndex(chosenIdx);
+				GlobalListWidget->MapListView->ScrollIndexIntoView(chosenIdx);
+			}
+
+			SearchWidget->OnMapClicked(chosenEntry);
+			customMap = ActiveMapListWidget->GetSelectedCustomMap();
+
+			if (customMap.mapid == 0 || customMap.MapName.ToWString().empty())
+			{
+				ActiveMapListWidget->OnCustomMapClicked(chosenEntry);
+				customMap = ActiveMapListWidget->GetSelectedCustomMap();
 			}
 		}
 
-		Logger::Printf("[STAGE 3] Selected Map: %s <<\n", mapName.c_str());
+		if (customMap.mapid != 0 && !customMap.MapName.ToWString().empty())
+		{
+			result.MapName = CleanPlayerNameUtf8(customMap.MapName.ToWString());
+			result.CreatorName = CleanPlayerNameUtf8(customMap.CreatorName.ToWString());
+			if (result.MapName.empty())
+				result.MapName = "Community Map #" + std::to_string(customMap.mapid);
 
-		return mapName;
+			result.bSuccess = true;
+			Logger::Printf("[STAGE 3] Selected Community Map: %s (ID=%d, Creator=%s) <<\n",
+				result.MapName.c_str(),
+				customMap.mapid,
+				result.CreatorName.c_str());
+			return result;
+		}
+
+		result.ErrorMessage = "No community maps were available or could be selected.";
+		return result;
+	}
+
+	std::string ClickRandomizeButton()
+	{
+		ERaceMapCategory currentCategory = ERaceMapCategory::Standard;
+		GetCurrentRaceMapCategory(currentCategory);
+		const RandomizeMapResult res = RandomizeRaceMap(currentCategory);
+		return res.bSuccess ? res.MapName : "";
 	}
 
 
@@ -338,6 +1190,10 @@ namespace Mode_Menu
 	int GetMaxLobbySize()
 	{
 		if (!SDK::UObject::GObjects)
+			return -1;
+
+		SDK::UClass* raceMenuClass = SDK::UW_RaceUserFacingExperience_C::StaticClass();
+		if (!raceMenuClass)
 			return -1;
 
 		SDK::UW_RaceUserFacingExperience_C* ActiveRaceMenu = nullptr;
@@ -350,11 +1206,10 @@ namespace Mode_Menu
 				break;
 
 			SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+			if (!IsValidLiveObject(Obj))
+				continue;
 
-			int32_t d = 0; float df = 0.0f;
-			if (!Obj || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df)) continue;
-
-			if (!Obj->IsDefaultObject() && Obj->IsA(SDK::UW_RaceUserFacingExperience_C::StaticClass()))
+			if (Obj->IsA(raceMenuClass))
 			{
 				SDK::UUserWidget* WidgetObj = static_cast<SDK::UUserWidget*>(Obj);
 				// Ensure it's in the Transient package (meaning it is actively on screen)
@@ -381,5 +1236,60 @@ namespace Mode_Menu
 		return -1;
 	}
 
+	bool IsMainMenuWorldActive()
+	{
+		SDK::UWorld* World = SDK::UWorld::GetWorld();
+		int32_t d = 0;
+		float df = 0.0f;
+		if (!World || !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(World), &d, &df))
+			return false;
+
+		SDK::AGameModeBase* GM = World->AuthorityGameMode;
+		if (!IsValidLiveObject(GM))
+			return false;
+
+		SDK::UClass* raceModeClass = SDK::AMarbleRaceGameMode::StaticClass();
+		if (raceModeClass && GM->IsA(raceModeClass))
+			return false;
+
+		return true;
+	}
+
+	bool IsRaceMapSelectionActive()
+	{
+		if (!IsMainMenuWorldActive())
+			return false;
+
+		return FindActiveRaceMapListWidget() != nullptr;
+	}
+
+	bool IsExperienceSelectorActive()
+	{
+		if (!IsMainMenuWorldActive() || !SDK::UObject::GObjects)
+			return false;
+
+		SDK::UClass* selectorClass = SDK::UW_UserFacingExperienceSelector_C::StaticClass();
+		if (!selectorClass)
+			return false;
+
+		const int initialCount = SDK::UObject::GObjects->Num();
+		for (int i = initialCount - 1; i >= 0; --i)
+		{
+			if (i >= SDK::UObject::GObjects->Num())
+				break;
+
+			SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+			if (!IsValidLiveObject(Obj) || !Obj->IsA(selectorClass))
+				continue;
+
+			auto* WidgetObj = static_cast<SDK::UUserWidget*>(Obj);
+			if (WidgetObj->IsVisible() && Obj->GetFullName().find("Transient") != std::string::npos)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
 
 }

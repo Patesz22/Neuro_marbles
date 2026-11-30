@@ -120,6 +120,69 @@ void NeuroMarbles::handleMessage(const NeuroIXWebsocket::NeuroResponse& response
 	{
 		bQueueAction = true;
 	}
+	else if (actionName == "switch_race_category" && currentState == STAGE_Race_Map_Select)
+	{
+		nlohmann::json parsedData;
+		if (parseObjectData(parsedData) && parsedData.contains("category") && parsedData["category"].is_string())
+		{
+			const std::string requestedCategory = parsedData["category"].get<std::string>();
+			if (equalsIgnoreCase(requestedCategory, "standard") ||
+				equalsIgnoreCase(requestedCategory, "laps") ||
+				equalsIgnoreCase(requestedCategory, "lap") ||
+				equalsIgnoreCase(requestedCategory, "community"))
+			{
+				bQueueAction = true;
+			}
+			else
+			{
+				resp = "Invalid 'category'. Must be 'standard', 'laps', or 'community'.";
+			}
+		}
+		else
+		{
+			resp = "The data format is incorrect. Please provide string 'category' ('standard', 'laps', or 'community').";
+		}
+	}
+	else if (actionName == "search_community_maps" && currentState == STAGE_Race_Map_Select)
+	{
+		nlohmann::json parsedData;
+		if (parseObjectData(parsedData) && parsedData.contains("query") && parsedData["query"].is_string())
+		{
+			const std::string query = parsedData["query"].get<std::string>();
+			if (query.size() <= 128)
+			{
+				bQueueAction = true;
+			}
+			else
+			{
+				resp = "Search query is too long (maximum 128 characters).";
+			}
+		}
+		else
+		{
+			resp = "The data format is incorrect. Please provide a string 'query'.";
+		}
+	}
+	else if (actionName == "select_community_map" && currentState == STAGE_Race_Map_Select)
+	{
+		nlohmann::json parsedData;
+		if (parseObjectData(parsedData) && parsedData.contains("map_name") && parsedData["map_name"].is_string())
+		{
+			const std::string mapName = parsedData["map_name"].get<std::string>();
+			if (!mapName.empty())
+			{
+				bQueueAction = true;
+			}
+			else
+			{
+				resp = "Map name cannot be empty.";
+			}
+		}
+		else
+		{
+			resp = "The data format is incorrect. Please provide a non-empty string 'map_name'.";
+		}
+	}
 	else if (actionName == "race_start_lobby" && currentState == STAGE_Race_Lobby_Start)
 	{
 		bQueueAction = true;

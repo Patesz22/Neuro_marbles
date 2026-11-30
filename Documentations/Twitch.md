@@ -85,7 +85,7 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 > **Important notes:**
 > - With the exception of `menu_go_back`, the action must match the mod's current `ENeuroState` (use `!#override_state` first if needed).
 > - Because `!#override_action` queues directly for execution, it bypasses Neuro's WebSocket-layer cooldowns and `ProtectedUsers` checks.
-> - Focus actions (`race_focus_*`) still enforce the 11-second race-start countdown guard.
+> - Focus actions (`race_focus_*`) and race modifier actions (`set_global_gravity`, `set_marble_mass`, `set_marble_size`) still enforce the 11-second race-start countdown guard.
 
 **Use-case:**
 - Manually triggering menu progression, camera focus, marble modifiers, or player kicks on Neuro's behalf, or testing actions with custom JSON payloads from chat.
@@ -97,7 +97,10 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 |---|---|---|---|
 | `click_welcome_continue` | `0` | *(none)* | Clicks Continue on the promo/welcome screen and advances to stage `1`. |
 | `select_race_mode` | `1` | *(none)* | Selects Race mode and advances to stage `2`. |
-| `randomize_race_map` | `2` | *(none)* | Picks a random track and advances to stage `3`. |
+| `randomize_race_map` | `2` | *(none)* | Picks a random track from the currently selected category (`standard`, `laps`, or `community`) and advances to stage `3`. |
+| `switch_race_category` | `2` | `{"category": "standard"\|"laps"\|"community"}` | Switches the race track category tab on the map selection screen (stays on stage `2`). |
+| `search_community_maps` | `2` | `{"query": "<string>"}` | Searches community maps while on the `community` tab (pass `""` to reset the search filter). |
+| `select_community_map` | `2` | `{"map_name": "<string>"}` | Selects a community map matching `map_name` from the current `community` list and advances to stage `3`. |
 | `race_start_lobby` | `3` | *(none)* | Opens the race lobby and advances to stage `4`. |
 | `menu_go_back` | `2`, `3` | *(none)* | Clicks the Back button and returns to stage `1`. |
 
@@ -105,7 +108,7 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 | Action | Stage | Parameters | Description |
 |---|---|---|---|
 | `race_join_game` | `4` | *(none)* | Clicks Join once the map finishes loading and advances to stage `5`. |
-| `race_start_game` | `5` | *(none)* | Clicks Start, begins the 10s commentary / 11s focus cooldowns, and advances to stage `6`. |
+| `race_start_game` | `5` | *(none)* | Clicks Start, begins the 10s commentary / 11s race-start action cooldowns, and advances to stage `6`. |
 | `get_joined_players` | `5` | `{"amount": <int>}` *(optional, defaults to `10`)* | Fetches joined player names and sends them to Neuro as context. |
 | `kick_player` | `5` | `{"username": "<string>"}` | Kicks the specified player from the current race lobby. |
 
@@ -115,9 +118,9 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 | `race_focus_first_place` | `6` | *(none)* | Focuses camera on 1st place (available after the 11s start countdown). |
 | `race_focus_second_place` | `6` | *(none)* | Focuses camera on 2nd place (available after the 11s start countdown). |
 | `race_focus_third_place` | `6` | *(none)* | Focuses camera on 3rd place (available after the 11s start countdown). |
-| `set_global_gravity` | `6` | `{"amount": <number>, "duration": <int>}` | Changes global gravity (`-3920` default) for `duration` seconds. |
-| `set_marble_mass` | `6` | `{"username": "<string>", "amount": <number>}` | Sets a marble's mass in kg (`37.88` default) for 15 seconds. |
-| `set_marble_size` | `6` | `{"username": "<string>", "amount": <number>}` | Sets a marble's scale multiplier (`1.0` default) for 20 seconds. |
+| `set_global_gravity` | `6` | `{"amount": <number>, "duration": <int>}` | Changes global gravity (`-3920` default) for `duration` seconds (available after the 11s start countdown). |
+| `set_marble_mass` | `6` | `{"username": "<string>", "amount": <number>}` | Sets a marble's mass in kg (`37.88` default) for 15 seconds (available after the 11s start countdown). |
+| `set_marble_size` | `6` | `{"username": "<string>", "amount": <number>}` | Sets a marble's scale multiplier (`1.0` default) for 20 seconds (available after the 11s start countdown). |
 
 **Results Screen**
 | Action | Stage | Parameters | Description |
@@ -129,6 +132,11 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 ```text
 !#override_action click_welcome_continue
 !#override_action randomize_race_map
+!#override_action switch_race_category {"category":"laps"}
+!#override_action switch_race_category {"category":"community"}
+!#override_action search_community_maps {"query":"space"}
+!#override_action search_community_maps {"query":""}
+!#override_action select_community_map {"map_name":"Space Track"}
 !#override_action get_joined_players {"amount":15}
 !#override_action kick_player {"username":"SomeViewer"}
 !#override_action race_focus_first_place

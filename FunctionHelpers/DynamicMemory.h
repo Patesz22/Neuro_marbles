@@ -22,11 +22,7 @@ namespace MemoryHelpers
                 break;
 
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t d; float df;
-            if (!Obj || !SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
-                continue;
-
-            if (Obj->IsDefaultObject()) 
+            if (!IsValidLiveUObject(Obj))
                 continue;
 
             std::string fullName = Obj->GetFullName();
@@ -49,6 +45,10 @@ namespace MemoryHelpers
         if (!SDK::UObject::GObjects)
             return nullptr;
 
+        SDK::UClass* functionClass = SDK::UFunction::StaticClass();
+        if (!functionClass)
+            return nullptr;
+
         // Functions are loaded early, so we sweep forward!
         const int numObjects = SDK::UObject::GObjects->Num();
         for (int i = 0; i < numObjects; ++i)
@@ -57,11 +57,10 @@ namespace MemoryHelpers
                 break;
 
             SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            int32_t d; float df;
-            if (!Obj || !SafeRead4Bytes(reinterpret_cast<uintptr_t>(Obj), &d, &df))
+            if (!IsValidLiveUObject(Obj))
                 continue;
 
-            if (!Obj->IsA(SDK::UFunction::StaticClass()))
+            if (!Obj->IsA(functionClass))
                 continue;
 
             std::string fullName = Obj->GetFullName();

@@ -20,6 +20,9 @@ namespace Mode_Race
     extern NeuroIXWebsocket::Action actMenuGoBack;
 
     extern NeuroIXWebsocket::Action actRaceRandomMap;
+    extern NeuroIXWebsocket::Action* actSwitchRaceCategory;
+    extern NeuroIXWebsocket::Action* actSearchCommunityMaps;
+    extern NeuroIXWebsocket::Action* actSelectCommunityMap;
     extern NeuroIXWebsocket::Action actRaceStartLobby;
     extern NeuroIXWebsocket::Action actRaceJoinGame;
     extern NeuroIXWebsocket::Action actRaceStartGame;
@@ -34,10 +37,16 @@ namespace Mode_Race
     extern NeuroIXWebsocket::Action* actSetGlobalGravity;
     extern NeuroIXWebsocket::Action* actSetMarbleMass;
     extern NeuroIXWebsocket::Action* actKickPlayer;
+    extern NeuroIXWebsocket::Action* actSetMarbleSize;
 
     void ProcessAction(NeuroMarbles& client, MarblesGameState& state, const PendingAction& action);
     void ProcessIdle(NeuroMarbles& client, MarblesGameState& state, int searchTick);
-    bool AreRaceFocusActionsReady();
+    void CancelPendingRandomize(NeuroMarbles& client, const std::string& reason);
+    void CancelPendingExitToMenu(NeuroMarbles& client, const std::string& reason);
+    bool AreRaceStartedActionsReady();
+    void SetRaceStartedActionsRegistered(bool bRegistered);
+    bool AreCommunitySearchActionsReady();
+    void SetCommunitySearchActionsRegistered(bool bRegistered);
 }
 
 // Royale Routing
