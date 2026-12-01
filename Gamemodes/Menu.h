@@ -50,11 +50,13 @@ namespace Mode_Menu
 	bool IsRaceCategoryLoading(ERaceMapCategory targetCategory);
 	bool IsCommunityMapsFetching();
 	void ClearCommunityMapFilter();
-	void SyncCommunityManualUiReset();
+	bool SyncCommunityManualUiReset();
 	std::string GetActiveCommunityMapFilter();
 	CommunitySearchStartResult StartCommunityMapSearch(const std::string& query);
+	size_t GetFilteredCommunityMapCount();
 	std::vector<CommunityMapInfo> GetVisibleCommunityMaps(size_t maxResults = 25);
 	RandomizeMapResult SelectCommunityMap(const std::string& mapName);
+	RandomizeMapResult SelectCommunityMapByIndex(size_t zeroBasedIndex);
 	RandomizeMapResult RandomizeRaceMap(ERaceMapCategory targetCategory);
 
 	int GetMaxLobbySize();

@@ -1076,24 +1076,26 @@ namespace Mode_Menu
 		}
 	}
 
-	void SyncCommunityManualUiReset()
+	bool SyncCommunityManualUiReset()
 	{
 		if (g_activeCommunityFilterQuery.empty() || !g_expectedSearchFieldNonEmpty)
-			return;
+			return false;
 
 		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
 		if (!ActiveMapListWidget)
-			return;
+			return false;
 
 		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
 		if (!IsValidLiveObject(SearchWidget) || !IsValidLiveObject(SearchWidget->SearchField))
-			return;
+			return false;
 
 		if (!IsCommunityMapsFetching() && ReadSearchFieldTextUtf8(SearchWidget->SearchField).empty())
 		{
 			ClearCommunityMapFilter();
 			Logger::Printf("[STAGE 3] SearchField was cleared manually in UI; restored full Community map list.\n");
+			return true;
 		}
+		return false;
 	}
 
 	std::string GetActiveCommunityMapFilter()
@@ -1501,6 +1503,19 @@ namespace Mode_Menu
 		return result;
 	}
 
+	size_t GetFilteredCommunityMapCount()
+	{
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+			return 0;
+
+		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
+		if (!IsValidLiveObject(SearchWidget))
+			return 0;
+
+		return CollectFilteredCommunityEntries(SearchWidget, g_activeCommunityFilterQuery).size();
+	}
+
 	std::vector<CommunityMapInfo> GetVisibleCommunityMaps(size_t maxResults)
 	{
 		std::vector<CommunityMapInfo> outMaps;
@@ -1535,6 +1550,116 @@ namespace Mode_Menu
 		}
 
 		return outMaps;
+	}
+
+	namespace
+	{
+		RandomizeMapResult ClickCommunityMapEntry(
+			SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget,
+			SDK::UMapBuilderSearchWidget* SearchWidget,
+			SDK::UCMBGlobalMapListEntryWidgetObject* chosenEntry)
+		{
+			RandomizeMapResult result{};
+			if (!IsValidLiveObject(ActiveMapListWidget) ||
+				!IsValidLiveObject(SearchWidget) ||
+				!IsValidLiveObject(chosenEntry))
+			{
+				result.ErrorMessage = "Invalid community map entry.";
+				return result;
+			}
+
+			SDK::UCMBGlobalMapListWidget* GlobalListWidget = SearchWidget->MapListWidget;
+			const int32_t realListIndex = FindCommunityEntryListIndex(GlobalListWidget, chosenEntry);
+			if (realListIndex >= 0 && IsValidLiveObject(GlobalListWidget) && IsValidLiveObject(GlobalListWidget->MapListView))
+			{
+				GlobalListWidget->MapListView->SetSelectedIndex(realListIndex);
+				GlobalListWidget->MapListView->ScrollIndexIntoView(realListIndex);
+			}
+
+			SearchWidget->OnMapClicked(chosenEntry);
+			SDK::FGlobalCustomMap customMap = ActiveMapListWidget->GetSelectedCustomMap();
+			if (customMap.mapid == 0 || customMap.mapid != chosenEntry->MapData.mapid)
+			{
+				ActiveMapListWidget->OnCustomMapClicked(chosenEntry);
+				customMap = ActiveMapListWidget->GetSelectedCustomMap();
+			}
+
+			if (customMap.mapid != 0)
+			{
+				result.MapName = CleanPlayerNameUtf8(customMap.MapName.ToWString());
+				result.CreatorName = CleanPlayerNameUtf8(customMap.CreatorName.ToWString());
+				if (result.MapName.empty())
+					result.MapName = CleanPlayerNameUtf8(chosenEntry->MapData.MapName.ToWString());
+				if (result.MapName.empty())
+					result.MapName = "Community Map #" + std::to_string(customMap.mapid);
+
+				result.bSuccess = true;
+				Logger::Printf("[STAGE 3] Selected Community Map: %s (ID=%d, Creator=%s, listIdx=%d) <<\n",
+					result.MapName.c_str(),
+					customMap.mapid,
+					result.CreatorName.c_str(),
+					realListIndex);
+				return result;
+			}
+
+			result.ErrorMessage = "Clicked the community map, but it did not become selected.";
+			return result;
+		}
+	}
+
+	RandomizeMapResult SelectCommunityMapByIndex(size_t zeroBasedIndex)
+	{
+		RandomizeMapResult result{};
+
+		if (!SDK::UObject::GObjects)
+		{
+			result.ErrorMessage = "Unreal GObjects is not initialized.";
+			return result;
+		}
+
+		SDK::UW_RaceExperienceMapList_C* ActiveMapListWidget = FindActiveRaceMapListWidget();
+		if (!ActiveMapListWidget)
+		{
+			result.ErrorMessage = "Could not find the active race map list widget.";
+			return result;
+		}
+
+		ERaceMapCategory currentCategory = ERaceMapCategory::Standard;
+		if (!GetCurrentRaceMapCategory(currentCategory) || currentCategory != ERaceMapCategory::Community)
+		{
+			result.ErrorMessage = "Community tab is not currently active. Use switch_race_category with 'community' first.";
+			return result;
+		}
+
+		SDK::UMapBuilderSearchWidget* SearchWidget = ActiveMapListWidget->CustomMapBuilderSearchWidget;
+		if (!IsValidLiveObject(SearchWidget) || !SearchWidget->IsVisible())
+		{
+			result.ErrorMessage = "Could not find the visible MapBuilderSearchWidget.";
+			return result;
+		}
+
+		const std::vector<SDK::UCMBGlobalMapListEntryWidgetObject*> entries =
+			CollectFilteredCommunityEntries(SearchWidget, g_activeCommunityFilterQuery);
+		if (entries.empty())
+		{
+			result.ErrorMessage = "No community maps are currently listed. Use search_community_maps first.";
+			return result;
+		}
+
+		if (entries.size() >= 20)
+		{
+			result.ErrorMessage = "There are " + std::to_string(entries.size()) + " results; you should use random, or search!";
+			return result;
+		}
+
+		if (zeroBasedIndex >= entries.size())
+		{
+			result.ErrorMessage = "Invalid map index " + std::to_string(zeroBasedIndex + 1) +
+				". Please choose a number between 1 and " + std::to_string(entries.size()) + ".";
+			return result;
+		}
+
+		return ClickCommunityMapEntry(ActiveMapListWidget, SearchWidget, entries[zeroBasedIndex]);
 	}
 
 	RandomizeMapResult SelectCommunityMap(const std::string& mapName)
@@ -1648,43 +1773,7 @@ namespace Mode_Menu
 			return result;
 		}
 
-		SDK::UCMBGlobalMapListEntryWidgetObject* chosenEntry = entries[static_cast<size_t>(bestIdx)];
-		SDK::UCMBGlobalMapListWidget* GlobalListWidget = SearchWidget->MapListWidget;
-		const int32_t realListIndex = FindCommunityEntryListIndex(GlobalListWidget, chosenEntry);
-		if (realListIndex >= 0 && IsValidLiveObject(GlobalListWidget) && IsValidLiveObject(GlobalListWidget->MapListView))
-		{
-			GlobalListWidget->MapListView->SetSelectedIndex(realListIndex);
-			GlobalListWidget->MapListView->ScrollIndexIntoView(realListIndex);
-		}
-
-		SearchWidget->OnMapClicked(chosenEntry);
-		SDK::FGlobalCustomMap customMap = ActiveMapListWidget->GetSelectedCustomMap();
-		if (customMap.mapid == 0 || customMap.mapid != chosenEntry->MapData.mapid)
-		{
-			ActiveMapListWidget->OnCustomMapClicked(chosenEntry);
-			customMap = ActiveMapListWidget->GetSelectedCustomMap();
-		}
-
-		if (customMap.mapid != 0)
-		{
-			result.MapName = CleanPlayerNameUtf8(customMap.MapName.ToWString());
-			result.CreatorName = CleanPlayerNameUtf8(customMap.CreatorName.ToWString());
-			if (result.MapName.empty())
-				result.MapName = CleanPlayerNameUtf8(chosenEntry->MapData.MapName.ToWString());
-			if (result.MapName.empty())
-				result.MapName = "Community Map #" + std::to_string(customMap.mapid);
-
-			result.bSuccess = true;
-			Logger::Printf("[STAGE 3] Selected Community Map by search/name: %s (ID=%d, Creator=%s, listIdx=%d) <<\n",
-				result.MapName.c_str(),
-				customMap.mapid,
-				result.CreatorName.c_str(),
-				realListIndex);
-			return result;
-		}
-
-		result.ErrorMessage = "Clicked the community map, but it did not become selected.";
-		return result;
+		return ClickCommunityMapEntry(ActiveMapListWidget, SearchWidget, entries[static_cast<size_t>(bestIdx)]);
 	}
 
 	RandomizeMapResult RandomizeRaceMap(ERaceMapCategory targetCategory)

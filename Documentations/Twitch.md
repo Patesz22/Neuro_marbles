@@ -100,7 +100,8 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 | `randomize_race_map` | `2` | *(none)* | Picks a random track from the currently selected category (`standard`, `laps`, or `community`) and advances to stage `3`. |
 | `switch_race_category` | `2` | `{"category": "standard"\|"laps"\|"community"}` | Switches the race track category tab on the map selection screen (stays on stage `2`). |
 | `search_community_maps` | `2` | `{"query": "<string>"}` | Filters loaded community maps by name/creator or searches creators online while on the `community` tab (pass `""` to reset to Latest maps). |
-| `select_community_map` | `2` | `{"map_name": "<string>"}` | Selects a community map matching `map_name` from the current `community` list and advances to stage `3`. |
+| `select_community_map_index` | `2` | `{"index": <int>}` | Selects and clicks a community map by 1-based index (`1`–`19`), registered only after searching with fewer than 20 results; advances to stage `3`. |
+| `select_community_map` | `2` | `{"map_name": "<string>"}` | *(Override/legacy)* Selects a community map matching `map_name` from the current `community` list and advances to stage `3`. |
 | `race_start_lobby` | `3` | *(none)* | Opens the race lobby and advances to stage `4`. |
 | `menu_go_back` | `2`, `3` | *(none)* | Clicks the Back button and returns to stage `1`. |
 
@@ -136,6 +137,7 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 !#override_action switch_race_category {"category":"community"}
 !#override_action search_community_maps {"query":"space"}
 !#override_action search_community_maps {"query":""}
+!#override_action select_community_map_index {"index":1}
 !#override_action select_community_map {"map_name":"Space Track"}
 !#override_action get_joined_players {"amount":15}
 !#override_action kick_player {"username":"SomeViewer"}

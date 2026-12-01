@@ -5,6 +5,7 @@ namespace Mode_Race
 	NeuroIXWebsocket::Action* actSwitchRaceCategory = nullptr;
 	NeuroIXWebsocket::Action* actSearchCommunityMaps = nullptr;
 	NeuroIXWebsocket::Action* actSelectCommunityMap = nullptr;
+	NeuroIXWebsocket::Action* actSelectCommunityMapIndex = nullptr;
 	NeuroIXWebsocket::Action* actRaceGetJoinedPlayers = nullptr;
 	NeuroIXWebsocket::Action* actSetGlobalGravity = nullptr;
 	NeuroIXWebsocket::Action* actSetMarbleMass = nullptr;
@@ -38,7 +39,7 @@ namespace Mode_Race
 		{
 			actSearchCommunityMaps = new NeuroIXWebsocket::Action(
 				"search_community_maps",
-				"Search or filter player-made community maps in the Community tab! Matches loaded map names/creators locally or searches creators online. Pass an empty string to reset to Latest maps.",
+				"Search or filter player-made community maps in the Community tab! Matches loaded map names/creators locally or searches creators online. Pass an empty string to reset to Latest maps. Use the random race action to select between results.",
 				nlohmann::json::parse(R"(
                     {
                         "type": "object",
@@ -69,6 +70,28 @@ namespace Mode_Race
                             }
                         },
                         "required": ["map_name"]
+                    }
+                )")
+			);
+		}
+
+		if (!actSelectCommunityMapIndex)
+		{
+			actSelectCommunityMapIndex = new NeuroIXWebsocket::Action(
+				"select_community_map_index",
+				"Select and click a community map from the search results by its 1-based index (only available when there are fewer than 20 results).",
+				nlohmann::json::parse(R"(
+                    {
+                        "type": "object",
+                        "properties": {
+                            "index": {
+                                "type": "integer",
+                                "description": "The 1-based index of the community map from the search results list to click (1 to 19).",
+                                "minimum": 1,
+                                "maximum": 19
+                            }
+                        },
+                        "required": ["index"]
                     }
                 )")
 			);
@@ -220,6 +243,12 @@ namespace Mode_Race
 		{
 			delete actSelectCommunityMap;
 			actSelectCommunityMap = nullptr;
+		}
+
+		if (actSelectCommunityMapIndex)
+		{
+			delete actSelectCommunityMapIndex;
+			actSelectCommunityMapIndex = nullptr;
 		}
 
 		if (actRaceGetJoinedPlayers)

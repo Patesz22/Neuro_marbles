@@ -28,6 +28,8 @@ namespace Mode_Race
 	static std::chrono::steady_clock::time_point raceStartActionsReadyTime{};
 	static bool raceStartedActionsRegistered = false;
 	static bool communitySearchActionsRegistered = false;
+	static bool communitySelectIndexActionRegistered = false;
+	static bool hasPerformedCommunitySearch = false;
 	static int raceFinishStep = 0;
 	static std::chrono::steady_clock::time_point raceFinishStepTime{};
 
@@ -77,6 +79,20 @@ namespace Mode_Race
 		communitySearchActionsRegistered = bRegistered;
 	}
 
+	bool AreCommunitySelectIndexActionReady()
+	{
+		if (!AreCommunitySearchActionsReady() || !hasPerformedCommunitySearch)
+			return false;
+
+		const size_t count = Mode_Menu::GetFilteredCommunityMapCount();
+		return count > 0 && count < 20;
+	}
+
+	void SetCommunitySelectIndexActionRegistered(bool bRegistered)
+	{
+		communitySelectIndexActionRegistered = bRegistered;
+	}
+
 	// Race-Specific Neuro Actions
 	nlohmann::json empty_schema;
 	NeuroIXWebsocket::Action actMenuGoBack("menu_go_back", "Go back to the gamemode selection menu screen.", empty_schema);
@@ -93,25 +109,63 @@ namespace Mode_Race
 	NeuroIXWebsocket::Action actResultMainMenu("result_exit_race_menu", "Exit to main menu after seeing the results.", empty_schema);
 	NeuroIXWebsocket::Action actResultNextRandomMap("result_next_random_map", "Start the next map, randomly", empty_schema);
 
+	static void SyncCommunitySelectIndexAction(NeuroMarbles& client, size_t totalCount)
+	{
+		const bool bShouldRegister = AreCommunitySearchActionsReady() &&
+			hasPerformedCommunitySearch &&
+			totalCount > 0 &&
+			totalCount < 20 &&
+			actSelectCommunityMapIndex != nullptr;
+
+		if (bShouldRegister)
+		{
+			if (!communitySelectIndexActionRegistered)
+			{
+				client.sendRegisterActions({ *actSelectCommunityMapIndex });
+				communitySelectIndexActionRegistered = true;
+				Logger::Printf("[STAGE 3] Registered select_community_map_index action (%zu result(s) < 20).\n", totalCount);
+			}
+		}
+		else if (communitySelectIndexActionRegistered)
+		{
+			client.sendUnregisterActions({ "select_community_map_index" });
+			communitySelectIndexActionRegistered = false;
+			Logger::Printf("[STAGE 3] Unregistered select_community_map_index action (totalCount=%zu, searched=%d).\n",
+				totalCount,
+				hasPerformedCommunitySearch ? 1 : 0);
+		}
+	}
+
 	static void SyncCommunityActionsForCategory(NeuroMarbles& client, Mode_Menu::ERaceMapCategory category)
 	{
 		if (category == Mode_Menu::ERaceMapCategory::Community)
 		{
-			if (!communitySearchActionsRegistered && actSearchCommunityMaps && actSelectCommunityMap)
+			if (!communitySearchActionsRegistered && actSearchCommunityMaps)
 			{
-				client.sendRegisterActions({ *actSearchCommunityMaps, *actSelectCommunityMap });
+				client.sendRegisterActions({ *actSearchCommunityMaps });
 				communitySearchActionsRegistered = true;
-				Logger::Printf("[STAGE 3] Registered community map search/select actions.\n");
+				Logger::Printf("[STAGE 3] Registered search_community_maps action.\n");
 			}
 		}
 		else
 		{
 			Mode_Menu::ClearCommunityMapFilter();
+			hasPerformedCommunitySearch = false;
+			std::vector<std::string> toUnregister;
 			if (communitySearchActionsRegistered)
 			{
-				client.sendUnregisterActions({ "search_community_maps", "select_community_map" });
+				toUnregister.emplace_back("search_community_maps");
 				communitySearchActionsRegistered = false;
-				Logger::Printf("[STAGE 3] Unregistered community map search/select actions.\n");
+			}
+			if (communitySelectIndexActionRegistered)
+			{
+				toUnregister.emplace_back("select_community_map_index");
+				communitySelectIndexActionRegistered = false;
+			}
+			if (!toUnregister.empty())
+			{
+				client.sendUnregisterActions(toUnregister);
+				Logger::Printf("[STAGE 3] Unregistered community map actions.\n");
 			}
 		}
 	}
@@ -150,11 +204,12 @@ namespace Mode_Race
 
 	static std::string FormatCommunityMapListMessage(
 		const std::vector<Mode_Menu::CommunityMapInfo>& maps,
+		size_t totalCount,
 		bool bIsSearchResult,
 		bool bWasReset = false,
 		const std::string& filterQuery = "")
 	{
-		if (maps.empty())
+		if (maps.empty() || totalCount == 0)
 		{
 			if (bWasReset)
 			{
@@ -168,19 +223,21 @@ namespace Mode_Race
 		std::string msg;
 		if (!bIsSearchResult)
 		{
-			msg = "Switched to the Community track category! Showing " + std::to_string(maps.size()) + " listed map(s)" + (maps.size() >= 10 ? " (preview)" : "") + ":\n";
+			msg = "Switched to the Community track category! Showing " + std::to_string(maps.size()) + " of " + std::to_string(totalCount) + " listed map(s):\n";
 		}
 		else if (bWasReset)
 		{
-			msg = "Reset the Community map list to Latest! Showing " + std::to_string(maps.size()) + " map(s)" + (maps.size() >= 15 ? " (top 15)" : "") + ":\n";
+			msg = "Reset the Community map list to Latest! Showing " + std::to_string(maps.size()) + " of " + std::to_string(totalCount) + " map(s):\n";
 		}
 		else if (!filterQuery.empty())
 		{
-			msg = "Found " + std::to_string(maps.size()) + " community map(s) matching '" + filterQuery + "'" + (maps.size() >= 15 ? " (showing top 15)" : "") + ":\n";
+			msg = "Found " + std::to_string(totalCount) + " community map(s) matching '" + filterQuery + "'" +
+				(totalCount > maps.size() ? (" (showing top " + std::to_string(maps.size()) + ")") : "") + ":\n";
 		}
 		else
 		{
-			msg = "Found " + std::to_string(maps.size()) + " community map(s)" + (maps.size() >= 15 ? " (showing top 15)" : "") + ":\n";
+			msg = "Found " + std::to_string(totalCount) + " community map(s)" +
+				(totalCount > maps.size() ? (" (showing top " + std::to_string(maps.size()) + ")") : "") + ":\n";
 		}
 
 		for (size_t i = 0; i < maps.size(); ++i)
@@ -193,12 +250,21 @@ namespace Mode_Race
 			msg += "\n";
 		}
 
-		msg += "Use select_community_map with 'map_name' to pick one, randomize_race_map to pick randomly from the current list, or search_community_maps to search.";
+		if (bIsSearchResult && totalCount > 0 && totalCount < 20)
+		{
+			msg += "Use select_community_map_index with 'index' (1-" + std::to_string(totalCount) +
+				") to pick one, randomize_race_map to pick randomly from these results, or search_community_maps to search again.";
+		}
+		else
+		{
+			msg += "There are " + std::to_string(totalCount) + " maps listed; you should use randomize_race_map or search_community_maps to narrow below 20 results.";
+		}
 		return msg;
 	}
 
 	static bool FinishSwitchCategoryNow(NeuroMarbles& client, Mode_Menu::ERaceMapCategory category, bool bAlreadySelected, std::string& outResp)
 	{
+		hasPerformedCommunitySearch = false;
 		SyncCommunityActionsForCategory(client, category);
 
 		const std::string catName = Mode_Menu::RaceMapCategoryToString(category);
@@ -207,8 +273,10 @@ namespace Mode_Race
 
 		if (category == Mode_Menu::ERaceMapCategory::Community)
 		{
+			const size_t totalCount = Mode_Menu::GetFilteredCommunityMapCount();
+			SyncCommunitySelectIndexAction(client, totalCount);
 			const std::vector<Mode_Menu::CommunityMapInfo> maps = Mode_Menu::GetVisibleCommunityMaps(10);
-			outResp = FormatCommunityMapListMessage(maps, false);
+			outResp = FormatCommunityMapListMessage(maps, totalCount, false);
 		}
 		else
 		{
@@ -218,14 +286,50 @@ namespace Mode_Race
 		return true;
 	}
 
-	static bool FinishCommunitySearchNow(std::string& outResp, bool bWasReset, const std::string& query)
+	static bool FinishCommunitySearchNow(NeuroMarbles& client, std::string& outResp, bool bWasReset, const std::string& query)
 	{
-		const std::vector<Mode_Menu::CommunityMapInfo> maps = Mode_Menu::GetVisibleCommunityMaps(15);
-		Logger::Printf("[Action]: STAGE 3: Community search completed (reset=%d, query='%s') with %zu visible map(s).\n",
+		hasPerformedCommunitySearch = true;
+		const size_t totalCount = Mode_Menu::GetFilteredCommunityMapCount();
+		const std::vector<Mode_Menu::CommunityMapInfo> maps =
+			Mode_Menu::GetVisibleCommunityMaps(totalCount < 20 ? 19 : 15);
+
+		SyncCommunitySelectIndexAction(client, totalCount);
+
+		Logger::Printf("[Action]: STAGE 3: Community search completed (reset=%d, query='%s') with %zu total matching map(s).\n",
 			bWasReset ? 1 : 0,
 			query.c_str(),
-			maps.size());
-		outResp = FormatCommunityMapListMessage(maps, true, bWasReset, query);
+			totalCount);
+
+		outResp = FormatCommunityMapListMessage(maps, totalCount, true, bWasReset, query);
+
+		if (!maps.empty() && totalCount > 0)
+		{
+			std::string ctxMsg = "Community map names";
+			if (!query.empty())
+			{
+				ctxMsg += " for '" + query + "'";
+			}
+			ctxMsg += " (" + std::to_string(totalCount) + " total):\n";
+			for (size_t i = 0; i < maps.size(); ++i)
+			{
+				ctxMsg += std::to_string(i + 1) + ". " + maps[i].MapName;
+				if (!maps[i].CreatorName.empty())
+				{
+					ctxMsg += " (by " + maps[i].CreatorName + ")";
+				}
+				ctxMsg += "\n";
+			}
+			if (totalCount < 20)
+			{
+				ctxMsg += "You can use select_community_map_index (1-" + std::to_string(totalCount) + ") to select a map.";
+			}
+			else
+			{
+				ctxMsg += "There are " + std::to_string(totalCount) + " results; you should use random, or search to narrow under 20.";
+			}
+			client.sendContext(ctxMsg, true);
+		}
+
 		return true;
 	}
 
@@ -286,6 +390,8 @@ namespace Mode_Race
 		raceStartActionsReadyTime = {};
 		raceStartedActionsRegistered = false;
 		communitySearchActionsRegistered = false;
+		communitySelectIndexActionRegistered = false;
+		hasPerformedCommunitySearch = false;
 		raceFinishStep = 0;
 		raceFinishStepTime = {};
 		pendingMapOp = EPendingMapOp::None;
@@ -504,7 +610,7 @@ namespace Mode_Race
 
 				if (searchStart.bCompletedSynchronously)
 				{
-					bSuccess = FinishCommunitySearchNow(resp, searchStart.bWasReset, searchStart.AppliedQuery);
+					bSuccess = FinishCommunitySearchNow(client, resp, searchStart.bWasReset, searchStart.AppliedQuery);
 					break;
 				}
 
@@ -568,6 +674,91 @@ namespace Mode_Race
 					client.sendContext(summary, false);
 					bSuccess = true;
 					resp = "Selected community map: " + selRes.MapName +
+						(!selRes.CreatorName.empty() ? (" by " + selRes.CreatorName) : "") + "!";
+				}
+				else
+				{
+					resp = selRes.ErrorMessage.empty() ? "Could not select that community map." : selRes.ErrorMessage;
+				}
+			}
+			else if (action.ActionName == "select_community_map_index")
+			{
+				if (pendingMapOp != EPendingMapOp::None)
+				{
+					resp = "A map operation is already in progress, please wait a moment.";
+					break;
+				}
+
+				int requestedIndex = -1;
+				bool bValidIndex = false;
+				if (!action.RawData.empty())
+				{
+					try
+					{
+						nlohmann::json parsedData = nlohmann::json::parse(action.RawData);
+						if (parsedData.is_string())
+						{
+							parsedData = nlohmann::json::parse(parsedData.get<std::string>());
+						}
+
+						if (parsedData.is_object() && parsedData.contains("index") && parsedData["index"].is_number_integer())
+						{
+							requestedIndex = parsedData["index"].get<int>();
+							bValidIndex = true;
+						}
+					}
+					catch (const std::exception& e)
+					{
+						Logger::Printf("[DEBUG] JSON Parse Error in select_community_map_index: %s\n", e.what());
+					}
+				}
+
+				if (!bValidIndex || requestedIndex < 1)
+				{
+					resp = "The data format is incorrect. Please provide a positive integer 'index' (1-19).";
+					break;
+				}
+
+				Mode_Menu::ERaceMapCategory currentCategory = Mode_Menu::ERaceMapCategory::Standard;
+				if (!Mode_Menu::GetCurrentRaceMapCategory(currentCategory) || currentCategory != Mode_Menu::ERaceMapCategory::Community)
+				{
+					SyncCommunitySelectIndexAction(client, 0);
+					resp = "Community tab is not currently active. Use switch_race_category with 'community' first.";
+					break;
+				}
+
+				const size_t totalCount = Mode_Menu::GetFilteredCommunityMapCount();
+				if (totalCount == 0)
+				{
+					SyncCommunitySelectIndexAction(client, totalCount);
+					resp = "No community maps are currently listed. Use search_community_maps first.";
+					break;
+				}
+
+				if (totalCount >= 20)
+				{
+					SyncCommunitySelectIndexAction(client, totalCount);
+					resp = "There are " + std::to_string(totalCount) + " results; you should use random, or search!";
+					break;
+				}
+
+				if (static_cast<size_t>(requestedIndex) > totalCount)
+				{
+					resp = "Invalid map index " + std::to_string(requestedIndex) +
+						". Please choose a number between 1 and " + std::to_string(totalCount) + ".";
+					break;
+				}
+
+				const Mode_Menu::RandomizeMapResult selRes =
+					Mode_Menu::SelectCommunityMapByIndex(static_cast<size_t>(requestedIndex - 1));
+				if (selRes.bSuccess)
+				{
+					const std::string summary = FormatSelectedMapSummary(Mode_Menu::ERaceMapCategory::Community, selRes);
+					Logger::Printf("[Action]: STAGE 3: %s (index=%d)\n", summary.c_str(), requestedIndex);
+					state.CurrentState.store(STAGE_Race_Lobby_Start, std::memory_order_release);
+					client.sendContext(summary, false);
+					bSuccess = true;
+					resp = "Selected community map #" + std::to_string(requestedIndex) + ": " + selRes.MapName +
 						(!selRes.CreatorName.empty() ? (" by " + selRes.CreatorName) : "") + "!";
 				}
 				else
@@ -1149,7 +1340,7 @@ namespace Mode_Race
 						pendingSearchQuery.clear();
 
 						std::string resp;
-						const bool bOk = FinishCommunitySearchNow(resp, bWasReset, completedQuery);
+						const bool bOk = FinishCommunitySearchNow(client, resp, bWasReset, completedQuery);
 						if (completedAction.HasNeuroResponse)
 						{
 							client.sendActionResultById(completedAction.ResponseId, bOk, resp);
@@ -1171,7 +1362,11 @@ namespace Mode_Race
 				SyncCommunityActionsForCategory(client, activeCategory);
 				if (activeCategory == Mode_Menu::ERaceMapCategory::Community)
 				{
-					Mode_Menu::SyncCommunityManualUiReset();
+					if (Mode_Menu::SyncCommunityManualUiReset())
+					{
+						hasPerformedCommunitySearch = false;
+						SyncCommunitySelectIndexAction(client, Mode_Menu::GetFilteredCommunityMapCount());
+					}
 				}
 			}
 		}
@@ -1349,7 +1544,7 @@ namespace Mode_Race
 					". Use randomize_race_map to pick a random track in the current category, switch_race_category ('standard', 'laps', or 'community') to switch track tabs, or menu_go_back to return to mode selection.";
 				if (activeCategory == Mode_Menu::ERaceMapCategory::Community)
 				{
-					msg += " In Community mode, you can also use search_community_maps and select_community_map.";
+					msg += " In Community mode, you can also use search_community_maps (and select_community_map_index once search results are narrowed below 20).";
 				}
 				client.sendContext(msg, true);
 				break;

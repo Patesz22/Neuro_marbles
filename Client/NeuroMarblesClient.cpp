@@ -183,6 +183,26 @@ void NeuroMarbles::handleMessage(const NeuroIXWebsocket::NeuroResponse& response
 			resp = "The data format is incorrect. Please provide a non-empty string 'map_name'.";
 		}
 	}
+	else if (actionName == "select_community_map_index" && currentState == STAGE_Race_Map_Select)
+	{
+		nlohmann::json parsedData;
+		if (parseObjectData(parsedData) && parsedData.contains("index") && parsedData["index"].is_number_integer())
+		{
+			const int requestedIndex = parsedData["index"].get<int>();
+			if (requestedIndex >= 1)
+			{
+				bQueueAction = true;
+			}
+			else
+			{
+				resp = "The map index must be 1 or greater.";
+			}
+		}
+		else
+		{
+			resp = "The data format is incorrect. Please provide an integer 'index'.";
+		}
+	}
 	else if (actionName == "race_start_lobby" && currentState == STAGE_Race_Lobby_Start)
 	{
 		bQueueAction = true;

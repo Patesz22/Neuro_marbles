@@ -23,6 +23,7 @@ namespace Mode_Race
     extern NeuroIXWebsocket::Action* actSwitchRaceCategory;
     extern NeuroIXWebsocket::Action* actSearchCommunityMaps;
     extern NeuroIXWebsocket::Action* actSelectCommunityMap;
+    extern NeuroIXWebsocket::Action* actSelectCommunityMapIndex;
     extern NeuroIXWebsocket::Action actRaceStartLobby;
     extern NeuroIXWebsocket::Action actRaceJoinGame;
     extern NeuroIXWebsocket::Action actRaceStartGame;
@@ -47,6 +48,8 @@ namespace Mode_Race
     void SetRaceStartedActionsRegistered(bool bRegistered);
     bool AreCommunitySearchActionsReady();
     void SetCommunitySearchActionsRegistered(bool bRegistered);
+    bool AreCommunitySelectIndexActionReady();
+    void SetCommunitySelectIndexActionRegistered(bool bRegistered);
 }
 
 // Royale Routing

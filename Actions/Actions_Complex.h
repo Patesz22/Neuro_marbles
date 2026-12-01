@@ -7,6 +7,7 @@ namespace Mode_Race
 	extern NeuroIXWebsocket::Action* actSwitchRaceCategory;
 	extern NeuroIXWebsocket::Action* actSearchCommunityMaps;
 	extern NeuroIXWebsocket::Action* actSelectCommunityMap;
+	extern NeuroIXWebsocket::Action* actSelectCommunityMapIndex;
 	extern NeuroIXWebsocket::Action* actRaceGetJoinedPlayers;
 	extern NeuroIXWebsocket::Action* actSetGlobalGravity;
 	extern NeuroIXWebsocket::Action* actSetMarbleMass;

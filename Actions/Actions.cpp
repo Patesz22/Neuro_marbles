@@ -24,19 +24,33 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 		{
 			if (Mode_Race::AreCommunitySearchActionsReady())
 			{
-				client.sendRegisterActions({ Mode_Race::actRaceRandomMap, *Mode_Race::actSwitchRaceCategory, *Mode_Race::actSearchCommunityMaps, *Mode_Race::actSelectCommunityMap, Mode_Race::actMenuGoBack });
+				std::vector<NeuroIXWebsocket::Action> actionsToRegister = {
+					Mode_Race::actRaceRandomMap,
+					*Mode_Race::actSwitchRaceCategory,
+					*Mode_Race::actSearchCommunityMaps,
+					Mode_Race::actMenuGoBack
+				};
+				const bool bSelectIndexReady = Mode_Race::AreCommunitySelectIndexActionReady() && Mode_Race::actSelectCommunityMapIndex;
+				if (bSelectIndexReady)
+				{
+					actionsToRegister.push_back(*Mode_Race::actSelectCommunityMapIndex);
+				}
+				client.sendRegisterActions(actionsToRegister);
 				Mode_Race::SetCommunitySearchActionsRegistered(true);
+				Mode_Race::SetCommunitySelectIndexActionRegistered(bSelectIndexReady);
 			}
 			else
 			{
 				client.sendRegisterActions({ Mode_Race::actRaceRandomMap, *Mode_Race::actSwitchRaceCategory, Mode_Race::actMenuGoBack });
 				Mode_Race::SetCommunitySearchActionsRegistered(false);
+				Mode_Race::SetCommunitySelectIndexActionRegistered(false);
 			}
 		}
 		else
 		{
-			client.sendUnregisterActions({ "randomize_race_map", "switch_race_category", "search_community_maps", "select_community_map", "menu_go_back" });
+			client.sendUnregisterActions({ "randomize_race_map", "switch_race_category", "search_community_maps", "select_community_map_index", "select_community_map", "menu_go_back" });
 			Mode_Race::SetCommunitySearchActionsRegistered(false);
+			Mode_Race::SetCommunitySelectIndexActionRegistered(false);
 		}
 		break;
 
