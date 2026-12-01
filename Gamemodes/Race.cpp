@@ -976,7 +976,7 @@ namespace Mode_Race
 				}
 
 				PressKey(focusKey);
-				SetFocusCameraDistance(200.0f);
+				SetFocusCameraDistance(1500.0f);
 				pendingFocusCameraDistanceApplyUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
 
 				std::string tmp = "Currently viewing ";
@@ -1576,7 +1576,7 @@ namespace Mode_Race
 			const auto now = std::chrono::steady_clock::now();
 			if (pendingFocusCameraDistanceApplyUntil != std::chrono::steady_clock::time_point{})
 			{
-				SetFocusCameraDistance(200.0f);
+				SetFocusCameraDistance(1500.0f);
 				if (now >= pendingFocusCameraDistanceApplyUntil)
 				{
 					pendingFocusCameraDistanceApplyUntil = {};
