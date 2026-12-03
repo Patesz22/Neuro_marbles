@@ -1948,7 +1948,7 @@ namespace Mode_Race
 				client.sendRegisterActions(actionsToRegister);
 
 			    TurnCamera();
-			    
+
 				LiveRaceSnapshot openingSnap;
 				CollectLiveRaceSnapshot(state.ActiveCharacterName, openingSnap);
 				client.sendContext(BuildRaceOpeningBriefing(openingSnap), true);
