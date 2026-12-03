@@ -47,11 +47,11 @@ AdminUsers = patesz_3,vedal987
 # Comma-separated usernames protected from kick_player in addition to the active character & channel owner
 ProtectedUsers = vedal987
 
-### Online Radio Settings (Windows Media Foundation)
+### Online Radio Settings
 # 1 = enabled (default), 0 = disabled
 RadioEnabled = 1
 # Playback volume for online radio streams (0.05 to 1.0)
-RadioVolume = 0.35
+RadioVolume = 0.10
 # Cooldown in seconds between radio station switches (0 disables cooldown)
 RadioCooldown = 15
 # Comma-separated station presets in name|url format (direct HTTP/HTTPS audio streams such as MP3/AAC Icecast/Shoutcast; do not include '#' comments on URLs)
