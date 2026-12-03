@@ -265,17 +265,37 @@ namespace Mode_Race
             return nullptr;
         }
 
+        std::string TrimAsciiWhitespace(std::string text)
+        {
+            const auto first = text.find_first_not_of(" \t\r\n");
+            if (first == std::string::npos)
+                return "";
+            const auto last = text.find_last_not_of(" \t\r\n");
+            return text.substr(first, last - first + 1);
+        }
+
+        bool EqualsIgnoreCase(const std::string& a, const std::string& b)
+        {
+            if (a.size() != b.size())
+                return false;
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+                    return false;
+            }
+            return true;
+        }
+
         std::string ExtractMarbleNameUtf8(SDK::AMarble* Marble)
         {
-            if (!Marble)
+            if (!MemoryHelpers::IsValidLiveUObject(Marble))
                 return "";
 
-            int32_t d = 0;
-            float df = 0.0f;
-            if (!MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Marble), &d, &df))
+            SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
+            if (marbleClass && !Marble->IsA(marbleClass))
                 return "";
 
-            if (Marble->PlayerState && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Marble->PlayerState), &d, &df))
+            if (MemoryHelpers::IsValidLiveUObject(Marble->PlayerState))
             {
                 SDK::FString fName = Marble->PlayerState->GetPlayerName();
                 std::string cleanName = CleanPlayerNameUtf8(fName.ToWString());
@@ -290,7 +310,269 @@ namespace Mode_Race
                     return cleanName;
             }
 
+            if (Marble->_Displayname.IsValid())
+            {
+                std::string cleanName = CleanPlayerNameUtf8(Marble->_Displayname.ToWString());
+                if (!cleanName.empty())
+                    return cleanName;
+            }
+
             return "";
+        }
+
+        std::string GetWidgetTextUtf8(SDK::UTextBlock* textBlock)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(textBlock))
+                return "";
+
+            SDK::UClass* textBlockClass = SDK::UTextBlock::StaticClass();
+            if (textBlockClass && !textBlock->IsA(textBlockClass))
+                return "";
+
+            SDK::FText rawFText = textBlock->GetText();
+            SDK::FString str = SDK::UKismetTextLibrary::Conv_TextToString(rawFText);
+            return TrimAsciiWhitespace(WideToUtf8(str.ToWString()));
+        }
+
+        int ParseRankNumber(const std::string& rankText, int fallbackRank)
+        {
+            int value = 0;
+            bool bFoundDigit = false;
+            for (unsigned char c : rankText)
+            {
+                if (std::isdigit(c))
+                {
+                    bFoundDigit = true;
+                    value = value * 10 + (c - '0');
+                    if (value > 10000)
+                        return fallbackRank;
+                }
+                else if (bFoundDigit)
+                {
+                    break;
+                }
+            }
+            return (bFoundDigit && value > 0) ? value : fallbackRank;
+        }
+
+        std::string FormatSecondsClean(float seconds)
+        {
+            if (seconds <= 0.0f || !std::isfinite(seconds))
+                return "";
+
+            char buf[64];
+            if (seconds >= 60.0f)
+            {
+                const int mins = static_cast<int>(seconds / 60.0f);
+                const float rem = seconds - static_cast<float>(mins * 60);
+                snprintf(buf, sizeof(buf), "%dm %.2fs", mins, rem);
+            }
+            else
+            {
+                snprintf(buf, sizeof(buf), "%.2fs", seconds);
+            }
+            return std::string(buf);
+        }
+
+        SDK::AMarbleRaceGameState* GetActiveRaceGameState(SDK::AMarbleRaceGameMode* GameMode)
+        {
+            SDK::UClass* raceStateClass = SDK::AMarbleRaceGameState::StaticClass();
+            if (!raceStateClass)
+                return nullptr;
+
+            if (MemoryHelpers::IsValidLiveUObject(GameMode) &&
+                MemoryHelpers::IsValidLiveUObject(GameMode->MarbleRaceGameState) &&
+                GameMode->MarbleRaceGameState->IsA(raceStateClass))
+            {
+                return GameMode->MarbleRaceGameState;
+            }
+
+            SDK::UWorld* World = SDK::UWorld::GetWorld();
+            int32_t d = 0;
+            float df = 0.0f;
+            if (World && MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(World), &d, &df))
+            {
+                SDK::AGameStateBase* GS = World->GameState;
+                if (MemoryHelpers::IsValidLiveUObject(GS) && GS->IsA(raceStateClass))
+                {
+                    return static_cast<SDK::AMarbleRaceGameState*>(GS);
+                }
+            }
+
+            return nullptr;
+        }
+
+        SDK::AFinishLine* GetFinishLineActor(SDK::AMarbleRaceGameMode* GameMode, SDK::AMarbleRaceGameState* GameState)
+        {
+            SDK::UClass* finishClass = SDK::AFinishLine::StaticClass();
+
+            if (MemoryHelpers::IsValidLiveUObject(GameMode) &&
+                MemoryHelpers::IsValidLiveUObject(GameMode->FinishLine) &&
+                (!finishClass || GameMode->FinishLine->IsA(finishClass)))
+            {
+                return GameMode->FinishLine;
+            }
+
+            if (MemoryHelpers::IsValidLiveUObject(GameState) &&
+                MemoryHelpers::IsValidLiveUObject(GameState->FinishLine) &&
+                (!finishClass || GameState->FinishLine->IsA(finishClass)))
+            {
+                return GameState->FinishLine;
+            }
+
+            return nullptr;
+        }
+
+        std::string ResolveRaceMapName(SDK::AMarbleRaceGameMode* GameMode, SDK::AMarbleRaceGameState* GameState, SDK::AMarbleRaceHUDY2* HUD)
+        {
+            if (MemoryHelpers::IsValidLiveUObject(GameMode) && GameMode->MyMapDisplayName.IsValid())
+            {
+                std::string name = TrimAsciiWhitespace(WideToUtf8(GameMode->MyMapDisplayName.ToWString()));
+                if (!name.empty())
+                    return name;
+            }
+
+            if (MemoryHelpers::IsValidLiveUObject(GameState) && GameState->LocalTrackData._MapName.IsValid())
+            {
+                std::string name = TrimAsciiWhitespace(WideToUtf8(GameState->LocalTrackData._MapName.ToWString()));
+                if (!name.empty())
+                    return name;
+            }
+
+            if (MemoryHelpers::IsValidLiveUObject(HUD) &&
+                MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget) &&
+                MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget->HeaderWidget))
+            {
+                std::string name = GetWidgetTextUtf8(HUD->MarbleRaceWidget->HeaderWidget->MapNameTextBlock);
+                if (!name.empty())
+                    return name;
+            }
+
+            return "";
+        }
+
+        std::string ResolveTrackRecordSummary(SDK::AMarbleRaceGameState* GameState, SDK::AMarbleRaceHUDY2* HUD)
+        {
+            if (MemoryHelpers::IsValidLiveUObject(GameState))
+            {
+                if (GameState->MapRecord.record.best_time > 0.0f)
+                {
+                    std::string formatted = FormatSecondsClean(GameState->MapRecord.record.best_time);
+                    if (!formatted.empty())
+                    {
+                        std::string holder = GameState->MapRecord.record.best_user_displayname.IsValid()
+                            ? CleanPlayerNameUtf8(GameState->MapRecord.record.best_user_displayname.ToWString())
+                            : "";
+                        return holder.empty()
+                            ? ("World record: " + formatted)
+                            : ("World record: " + formatted + " by " + holder);
+                    }
+                }
+
+                if (GameState->LocalTrackData._TrackRecord._RecordTimeSeconds > 0.0f)
+                {
+                    std::string formatted = FormatSecondsClean(GameState->LocalTrackData._TrackRecord._RecordTimeSeconds);
+                    if (!formatted.empty())
+                    {
+                        std::string holder = GameState->LocalTrackData._TrackRecord._Displayname.IsValid()
+                            ? CleanPlayerNameUtf8(GameState->LocalTrackData._TrackRecord._Displayname.ToWString())
+                            : "";
+                        return holder.empty()
+                            ? ("Local record: " + formatted)
+                            : ("Local record: " + formatted + " by " + holder);
+                    }
+                }
+            }
+
+            if (MemoryHelpers::IsValidLiveUObject(HUD) &&
+                MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget) &&
+                MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget->HeaderWidget))
+            {
+                SDK::URaceHeaderWidgetY2* header = HUD->MarbleRaceWidget->HeaderWidget;
+                if (MemoryHelpers::IsValidLiveUObject(header->WorldRecordTextBlock) && header->WorldRecordTextBlock->IsVisible())
+                {
+                    std::string wr = GetWidgetTextUtf8(header->WorldRecordTextBlock);
+                    if (!wr.empty())
+                        return "World record: " + wr;
+                }
+                if (MemoryHelpers::IsValidLiveUObject(header->LocalRecordTextBlock) && header->LocalRecordTextBlock->IsVisible())
+                {
+                    std::string lr = GetWidgetTextUtf8(header->LocalRecordTextBlock);
+                    if (!lr.empty())
+                        return "Local record: " + lr;
+                }
+            }
+
+            return "";
+        }
+
+        SDK::AMarble* FindMarbleByNameSafe(SDK::AMarbleRaceGameMode* GameMode, const std::string& utf8Name)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(GameMode) || utf8Name.empty())
+                return nullptr;
+
+            std::wstring wName = Utf8ToWide(utf8Name);
+            if (wName.empty())
+                return nullptr;
+
+            SDK::AMarble* marble = GameMode->FindMarble(SDK::FString(wName.c_str()));
+            if (!MemoryHelpers::IsValidLiveUObject(marble))
+                return nullptr;
+
+            SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
+            if (marbleClass && !marble->IsA(marbleClass))
+                return nullptr;
+
+            return marble;
+        }
+
+        void PopulateRacerActorData(
+            SDK::AMarble* Marble,
+            const SDK::FVector& finishPos,
+            bool bHasFinishPos,
+            LiveRacerInfo& outInfo,
+            SDK::FVector& outActorPos)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(Marble))
+                return;
+
+            SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
+            if (marbleClass && !Marble->IsA(marbleClass))
+                return;
+
+            outInfo.bHasActor = true;
+            outInfo.Health = Marble->CurrentHealth;
+            outInfo.MaxHealth = Marble->MaxHealth;
+
+            const SDK::FVector vel = Marble->GetVelocity();
+            const double speedCmSq = vel.X * vel.X + vel.Y * vel.Y + vel.Z * vel.Z;
+            if (speedCmSq >= 0.0 && std::isfinite(speedCmSq))
+            {
+                outInfo.SpeedMetersPerSec = static_cast<float>(std::sqrt(speedCmSq) / 100.0);
+            }
+
+            outActorPos = Marble->K2_GetActorLocation();
+
+            if (bHasFinishPos)
+            {
+                const double dx = outActorPos.X - finishPos.X;
+                const double dy = outActorPos.Y - finishPos.Y;
+                const double dz = outActorPos.Z - finishPos.Z;
+                const double distSq = dx * dx + dy * dy + dz * dz;
+                if (distSq >= 0.0 && std::isfinite(distSq))
+                {
+                    outInfo.DistanceToFinishMeters = static_cast<float>(std::sqrt(distSq) / 100.0);
+                }
+            }
+
+            SDK::UClass* lapsMarbleClass = SDK::AMarbleLapsMarble::StaticClass();
+            if (lapsMarbleClass && Marble->IsA(lapsMarbleClass))
+            {
+                auto* lapsMarble = static_cast<SDK::AMarbleLapsMarble*>(Marble);
+                outInfo.bIsLapsMarble = true;
+                outInfo.Lap = lapsMarble->Lap;
+                outInfo.Checkpoint = lapsMarble->Checkpoint;
+            }
         }
     }
 
@@ -568,6 +850,10 @@ namespace Mode_Race
         {
             if (topPlayers[i].bIsValid)
             {
+                if (validCount > 0)
+                {
+                    finalResults.append(" | ");
+                }
                 validCount++;
                 std::string playerNameStr = CleanPlayerNameUtf8(topPlayers[i].PlayerName);
                 if (playerNameStr.empty())
@@ -590,8 +876,6 @@ namespace Mode_Race
                 {
                     finalResults.append(" - DNF"); // Did Not Finish
                 }
-
-                finalResults.append(" | ");
             }
         }
 
@@ -776,46 +1060,43 @@ namespace Mode_Race
             return liveResults;
 
         SDK::UTopRacePositionsWidgetY2* TopPositionsHUD = GetActiveTopPositionsHUD();
-        if (!TopPositionsHUD || !TopPositionsHUD->PositionsPanel)
+        if (!MemoryHelpers::IsValidLiveUObject(TopPositionsHUD) ||
+            !MemoryHelpers::IsValidLiveUObject(TopPositionsHUD->PositionsPanel))
         {
             return liveResults;
         }
 
-        // Extract from the Vertical Box
-        // UVerticalBox inherits from UPanelWidget, which contains the children array.
+        SDK::UClass* entryClass = SDK::UTopRacePositionEntryWidgetY2::StaticClass();
+        if (!entryClass)
+            return liveResults;
+
         const int childCount = TopPositionsHUD->PositionsPanel->GetChildrenCount();
-        const int fetchCount = (maxPlayersToFetch < childCount) ? maxPlayersToFetch : childCount;
 
-        for (int i = 0; i < fetchCount; ++i)
+        for (int i = 0; i < childCount && static_cast<int>(liveResults.size()) < maxPlayersToFetch; ++i)
         {
-            // Get the raw child widget from the UI slot
             SDK::UWidget* rawChild = TopPositionsHUD->PositionsPanel->GetChildAt(i);
-            int32_t d = 0; float df = 0.0f;
-            if (!rawChild ||
-                !MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(rawChild), &d, &df) ||
-                !rawChild->IsA(SDK::UTopRacePositionEntryWidgetY2::StaticClass()))
-            {
+            if (!MemoryHelpers::IsValidLiveUObject(rawChild) || !rawChild->IsA(entryClass))
                 continue;
-            }
 
-            // Cast it to the Entry Widget
-            SDK::UTopRacePositionEntryWidgetY2* Entry = static_cast<SDK::UTopRacePositionEntryWidgetY2*>(rawChild);
+            if (!rawChild->IsVisible())
+                continue;
+
+            auto* Entry = static_cast<SDK::UTopRacePositionEntryWidgetY2*>(rawChild);
+            const std::string posText = GetWidgetTextUtf8(Entry->PositionTextBlock);
+            const std::string rawNameUtf8 = GetWidgetTextUtf8(Entry->PlayerNameTextBlock);
+
+            if (posText.empty() && rawNameUtf8.empty())
+                continue;
 
             RaceResult result;
-            result.Rank = i + 1; // 0th index is 1st place, 1st index is 2nd place, etc.
+            result.Rank = ParseRankNumber(posText, static_cast<int>(liveResults.size()) + 1);
             result.bIsValid = true;
 
-            if (Entry->PlayerNameTextBlock &&
-                MemoryHelpers::SafeRead4Bytes(reinterpret_cast<uintptr_t>(Entry->PlayerNameTextBlock), &d, &df))
+            if (!rawNameUtf8.empty())
             {
-                // Get the raw FText from the UI element
-                // (UCommonTextBlock inherits GetText() from UTextBlock)
-                SDK::FText rawFText = Entry->PlayerNameTextBlock->GetText();
-
-                // Convert FText to FString safely via the Engine's Kismet Library
-                SDK::FString stringName = SDK::UKismetTextLibrary::Conv_TextToString(rawFText);
-
-                result.PlayerName = stringName.ToWString();
+                std::wstring rawWide = Utf8ToWide(rawNameUtf8);
+                std::string cleaned = CleanPlayerNameUtf8(rawWide);
+                result.PlayerName = cleaned.empty() ? rawWide : Utf8ToWide(cleaned);
             }
 
             if (result.PlayerName.empty())
@@ -861,13 +1142,45 @@ namespace Mode_Race
 
     std::string GetFirstPlaceFinishedPlayer()
     {
-        // Get the GameMode
         SDK::AMarbleRaceGameMode* GameMode = GetMarbleGameMode();
-        if (!GameMode) return "";
+        if (!GameMode || GameMode->PlayersFinished <= 0)
+            return "";
 
-        // Ask the Engine for the finished marble at position 1
+        SDK::AMarbleRaceHUDY2* HUD = GetActiveMarbleHUD();
+        if (MemoryHelpers::IsValidLiveUObject(HUD) &&
+            MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget) &&
+            MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget->RaceWinnerWidget))
+        {
+            SDK::URaceWinnerWidgetY2* WinnerWidget = HUD->MarbleRaceWidget->RaceWinnerWidget;
+            if (WinnerWidget->Winner.IsValid())
+            {
+                std::string cleanWinner = CleanPlayerNameUtf8(WinnerWidget->Winner.ToWString());
+                if (!cleanWinner.empty())
+                    return cleanWinner;
+            }
+
+            std::string uiWinner = GetWidgetTextUtf8(WinnerWidget->WinnerNameTextBlock);
+            if (!uiWinner.empty())
+            {
+                std::string cleanWinner = CleanPlayerNameUtf8(Utf8ToWide(uiWinner));
+                return cleanWinner.empty() ? uiWinner : cleanWinner;
+            }
+        }
+
         SDK::AMarble* FirstPlaceMarble = GameMode->FindMarbleAtPosition(1);
-        return ExtractMarbleNameUtf8(FirstPlaceMarble);
+        std::string marbleName = ExtractMarbleNameUtf8(FirstPlaceMarble);
+        if (!marbleName.empty())
+            return marbleName;
+
+        std::vector<RaceResult> top1 = ExtractLiveScoreboard(1);
+        if (!top1.empty() && top1[0].bIsValid)
+        {
+            std::string boardName = CleanPlayerNameUtf8(top1[0].PlayerName);
+            if (!boardName.empty() && boardName != "Unknown")
+                return boardName;
+        }
+
+        return "";
     }
 
     SDK::AMarbleRaceGameMode* GetMarbleGameMode()
@@ -948,6 +1261,66 @@ namespace Mode_Race
         return "";
     }
 
+    std::string GetRaceLobbyContextInfo()
+    {
+        SDK::AMarbleRaceGameMode* GameMode = GetMarbleGameMode();
+        if (!GameMode)
+            return "";
+
+        SDK::AMarbleRaceGameState* GameState = GetActiveRaceGameState(GameMode);
+        SDK::AMarbleRaceHUDY2* HUD = GetActiveMarbleHUD();
+
+        std::vector<std::string> parts;
+
+        std::string mapName = ResolveRaceMapName(GameMode, GameState, HUD);
+        if (!mapName.empty())
+        {
+            parts.push_back("Map: " + mapName);
+        }
+
+        if (GameMode->IsA(SDK::AMarbleLapsRaceGameMode::StaticClass()))
+        {
+            auto* LapsMode = static_cast<SDK::AMarbleLapsRaceGameMode*>(GameMode);
+            if (LapsMode->RequiredLaps > 0)
+                parts.push_back("Mode: Laps (" + std::to_string(LapsMode->RequiredLaps) + " laps)");
+            else
+                parts.push_back("Mode: Laps");
+        }
+        else if (GameMode->IsA(SDK::ACustomMapRaceGameMode::StaticClass()))
+        {
+            parts.push_back("Mode: Community map");
+        }
+        else
+        {
+            parts.push_back("Mode: Standard Race");
+        }
+
+        if (GameMode->bWeightModeEnabled)
+        {
+            parts.push_back("Weight mode enabled");
+        }
+
+        if (GameMode->MaxPlayers > 0)
+        {
+            parts.push_back("Max players: " + std::to_string(GameMode->MaxPlayers));
+        }
+
+        std::string recordSummary = ResolveTrackRecordSummary(GameState, HUD);
+        if (!recordSummary.empty())
+        {
+            parts.push_back(recordSummary);
+        }
+
+        std::string combined;
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            if (i > 0)
+                combined += " | ";
+            combined += parts[i];
+        }
+        return combined;
+    }
+
     std::string GetSpectatedPlayerName()
     {
         SDK::APlayerController* PC = GetLocalPlayerController();
@@ -963,6 +1336,492 @@ namespace Mode_Race
         }
 
         return "";
+    }
+
+    std::string GetPositionFocusSummary(int position)
+    {
+        if (position < 1)
+            position = 1;
+
+        const char* ordinal = "1st";
+        if (position == 2) ordinal = "2nd";
+        else if (position == 3) ordinal = "3rd";
+
+        SDK::AMarbleRaceGameMode* GameMode = GetMarbleGameMode();
+        SDK::AMarbleRaceGameState* GameState = GetActiveRaceGameState(GameMode);
+        SDK::AFinishLine* FinishActor = GetFinishLineActor(GameMode, GameState);
+        SDK::FVector finishPos{};
+        const bool bHasFinishPos = MemoryHelpers::IsValidLiveUObject(FinishActor);
+        if (bHasFinishPos)
+        {
+            finishPos = FinishActor->K2_GetActorLocation();
+        }
+
+        std::string playerName;
+        std::vector<RaceResult> scoreboard = ExtractLiveScoreboard(position);
+        for (const auto& entry : scoreboard)
+        {
+            if (entry.bIsValid && entry.Rank == position)
+            {
+                std::string clean = CleanPlayerNameUtf8(entry.PlayerName);
+                if (!clean.empty() && clean != "Unknown")
+                {
+                    playerName = clean;
+                    break;
+                }
+            }
+        }
+        if (playerName.empty() && static_cast<int>(scoreboard.size()) >= position)
+        {
+            std::string clean = CleanPlayerNameUtf8(scoreboard[position - 1].PlayerName);
+            if (!clean.empty() && clean != "Unknown")
+            {
+                playerName = clean;
+            }
+        }
+
+        SDK::AMarble* targetMarble = nullptr;
+        if (GameMode)
+        {
+            if (!playerName.empty())
+            {
+                targetMarble = FindMarbleByNameSafe(GameMode, playerName);
+            }
+            if (!targetMarble)
+            {
+                SDK::AMarble* byPos = GameMode->FindMarbleAtPosition(position);
+                if (MemoryHelpers::IsValidLiveUObject(byPos))
+                {
+                    targetMarble = byPos;
+                    if (playerName.empty())
+                    {
+                        playerName = ExtractMarbleNameUtf8(byPos);
+                    }
+                }
+            }
+        }
+
+        if (playerName.empty())
+        {
+            playerName = GetSpectatedPlayerName();
+        }
+
+        if (playerName.empty())
+        {
+            return std::string("Focused the camera on ") + ordinal + " place.";
+        }
+
+        LiveRacerInfo info{};
+        SDK::FVector pos{};
+        if (targetMarble)
+        {
+            PopulateRacerActorData(targetMarble, finishPos, bHasFinishPos, info, pos);
+        }
+
+        std::string summary = std::string("Now focusing ") + ordinal + " place: " + playerName;
+        std::vector<std::string> details;
+        if (info.bIsLapsMarble && info.Lap > 0)
+        {
+            if (GameMode && GameMode->IsA(SDK::AMarbleLapsRaceGameMode::StaticClass()))
+            {
+                const int reqLaps = static_cast<SDK::AMarbleLapsRaceGameMode*>(GameMode)->RequiredLaps;
+                if (reqLaps > 0)
+                    details.push_back("Lap " + std::to_string(info.Lap) + "/" + std::to_string(reqLaps));
+                else
+                    details.push_back("Lap " + std::to_string(info.Lap));
+            }
+            else
+            {
+                details.push_back("Lap " + std::to_string(info.Lap));
+            }
+        }
+        if (info.SpeedMetersPerSec >= 0.0f)
+        {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%.1f m/s", info.SpeedMetersPerSec);
+            details.push_back(buf);
+        }
+        if (!info.bIsLapsMarble && info.DistanceToFinishMeters >= 0.0f)
+        {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%.0fm to finish", info.DistanceToFinishMeters);
+            details.push_back(buf);
+        }
+
+        if (!details.empty())
+        {
+            summary += " (";
+            for (size_t i = 0; i < details.size(); ++i)
+            {
+                if (i > 0) summary += ", ";
+                summary += details[i];
+            }
+            summary += ")";
+        }
+        summary += ".";
+        return summary;
+    }
+
+    bool CollectLiveRaceSnapshot(const std::string& selfCharacterName, LiveRaceSnapshot& outSnapshot)
+    {
+        outSnapshot = {};
+
+        SDK::AMarbleRaceGameMode* GameMode = GetMarbleGameMode();
+        if (!MemoryHelpers::IsValidLiveUObject(GameMode))
+            return false;
+
+        SDK::AMarbleRaceGameState* GameState = GetActiveRaceGameState(GameMode);
+        SDK::AMarbleRaceHUDY2* HUD = GetActiveMarbleHUD();
+
+        outSnapshot.bValid = true;
+        outSnapshot.bRaceFinished = GameMode->bRaceFinished;
+        outSnapshot.bWeightModeEnabled = GameMode->bWeightModeEnabled;
+        outSnapshot.bIsCommunityMap = GameMode->IsA(SDK::ACustomMapRaceGameMode::StaticClass());
+
+        if (GameMode->IsA(SDK::AMarbleLapsRaceGameMode::StaticClass()))
+        {
+            auto* LapsMode = static_cast<SDK::AMarbleLapsRaceGameMode*>(GameMode);
+            outSnapshot.bIsLapsMode = true;
+            outSnapshot.RequiredLaps = LapsMode->RequiredLaps;
+            outSnapshot.HighestLapCompleted = LapsMode->HighestLapCompleted;
+        }
+
+        if (GameState)
+        {
+            outSnapshot.ElapsedSeconds = GameState->MatchDurationRealTimeSeconds;
+        }
+
+        outSnapshot.MapName = ResolveRaceMapName(GameMode, GameState, HUD);
+        outSnapshot.TrackRecordSummary = ResolveTrackRecordSummary(GameState, HUD);
+
+        outSnapshot.TotalPlayers = (GameMode->PlayersJoined > 0) ? GameMode->PlayersJoined : 0;
+        outSnapshot.FinishedCount = (GameMode->PlayersFinished > 0) ? GameMode->PlayersFinished : 0;
+        outSnapshot.EliminatedCount = (GameMode->PlayersEliminated > 0) ? GameMode->PlayersEliminated : 0;
+        const int remainingRaw = outSnapshot.TotalPlayers - outSnapshot.FinishedCount - outSnapshot.EliminatedCount;
+        outSnapshot.AliveCount = (remainingRaw > 0) ? remainingRaw : 0;
+
+        SDK::UMarbleRaceWidgetY2* RaceWidget =
+            (MemoryHelpers::IsValidLiveUObject(HUD) && MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget))
+            ? HUD->MarbleRaceWidget
+            : nullptr;
+
+        if (RaceWidget && MemoryHelpers::IsValidLiveUObject(RaceWidget->HeaderWidget))
+        {
+            SDK::URaceHeaderWidgetY2* Header = RaceWidget->HeaderWidget;
+            if (MemoryHelpers::IsValidLiveUObject(Header->ForceRaceEndTimerTextBlock) &&
+                Header->ForceRaceEndTimerTextBlock->IsVisible())
+            {
+                std::string timerText = GetWidgetTextUtf8(Header->ForceRaceEndTimerTextBlock);
+                if (!timerText.empty() && timerText != "0" && timerText != "0:00" && timerText != "00:00")
+                {
+                    outSnapshot.bEndTimerActive = true;
+                    outSnapshot.EndTimerText = timerText;
+                }
+            }
+        }
+
+        SDK::AFinishLine* FinishActor = GetFinishLineActor(GameMode, GameState);
+        SDK::FVector finishPos{};
+        const bool bHasFinishPos = MemoryHelpers::IsValidLiveUObject(FinishActor);
+        if (bHasFinishPos)
+        {
+            finishPos = FinishActor->K2_GetActorLocation();
+        }
+
+        constexpr int kMaxTopRacers = 5;
+        std::vector<SDK::FVector> racerPositions;
+        std::vector<bool> racerHasPosition;
+
+        if (RaceWidget &&
+            MemoryHelpers::IsValidLiveUObject(RaceWidget->TopPositionsWidget) &&
+            MemoryHelpers::IsValidLiveUObject(RaceWidget->TopPositionsWidget->PositionsPanel))
+        {
+            SDK::UVerticalBox* Panel = RaceWidget->TopPositionsWidget->PositionsPanel;
+            SDK::UClass* entryClass = SDK::UTopRacePositionEntryWidgetY2::StaticClass();
+            const int childCount = Panel->GetChildrenCount();
+
+            for (int i = 0; i < childCount && static_cast<int>(outSnapshot.TopRacers.size()) < kMaxTopRacers; ++i)
+            {
+                SDK::UWidget* rawChild = Panel->GetChildAt(i);
+                if (!MemoryHelpers::IsValidLiveUObject(rawChild) || (entryClass && !rawChild->IsA(entryClass)))
+                    continue;
+                if (!rawChild->IsVisible())
+                    continue;
+
+                auto* Entry = static_cast<SDK::UTopRacePositionEntryWidgetY2*>(rawChild);
+                const std::string posText = GetWidgetTextUtf8(Entry->PositionTextBlock);
+                const std::string rawName = GetWidgetTextUtf8(Entry->PlayerNameTextBlock);
+                if (posText.empty() && rawName.empty())
+                    continue;
+
+                LiveRacerInfo info{};
+                info.Rank = ParseRankNumber(posText, static_cast<int>(outSnapshot.TopRacers.size()) + 1);
+                if (!rawName.empty())
+                {
+                    std::wstring wName = Utf8ToWide(rawName);
+                    std::string clean = CleanPlayerNameUtf8(wName);
+                    info.Name = clean.empty() ? rawName : clean;
+                }
+                if (info.Name.empty())
+                    continue;
+
+                if (MemoryHelpers::IsValidLiveUObject(Entry->StatTextBlock) && Entry->StatTextBlock->IsVisible())
+                {
+                    info.StatText = GetWidgetTextUtf8(Entry->StatTextBlock);
+                }
+                if (MemoryHelpers::IsValidLiveUObject(Entry->WorldRecordTimeDifferenceTextBlock) &&
+                    Entry->WorldRecordTimeDifferenceTextBlock->IsVisible())
+                {
+                    info.RecordDiffText = GetWidgetTextUtf8(Entry->WorldRecordTimeDifferenceTextBlock);
+                }
+
+                SDK::AMarble* marble = FindMarbleByNameSafe(GameMode, info.Name);
+                if (!marble)
+                {
+                    marble = GameMode->FindMarbleAtPosition(info.Rank);
+                    if (!MemoryHelpers::IsValidLiveUObject(marble))
+                        marble = nullptr;
+                }
+
+                SDK::FVector actorPos{};
+                if (marble)
+                {
+                    PopulateRacerActorData(marble, finishPos, bHasFinishPos, info, actorPos);
+                }
+
+                outSnapshot.TopRacers.push_back(std::move(info));
+                racerPositions.push_back(actorPos);
+                racerHasPosition.push_back(marble != nullptr);
+            }
+        }
+
+        // Fallback if TopPositionsWidget isn't populated yet
+        if (outSnapshot.TopRacers.empty())
+        {
+            for (int pos = 1; pos <= kMaxTopRacers; ++pos)
+            {
+                SDK::AMarble* marble = GameMode->FindMarbleAtPosition(pos);
+                if (!MemoryHelpers::IsValidLiveUObject(marble))
+                    continue;
+
+                std::string name = ExtractMarbleNameUtf8(marble);
+                if (name.empty())
+                    continue;
+
+                LiveRacerInfo info{};
+                info.Rank = pos;
+                info.Name = name;
+                SDK::FVector actorPos{};
+                PopulateRacerActorData(marble, finishPos, bHasFinishPos, info, actorPos);
+
+                outSnapshot.TopRacers.push_back(std::move(info));
+                racerPositions.push_back(actorPos);
+                racerHasPosition.push_back(true);
+            }
+        }
+
+        // Compute spatial gaps between consecutive top racers
+        for (size_t i = 1; i < outSnapshot.TopRacers.size(); ++i)
+        {
+            if (racerHasPosition[i - 1] && racerHasPosition[i])
+            {
+                const double dx = racerPositions[i - 1].X - racerPositions[i].X;
+                const double dy = racerPositions[i - 1].Y - racerPositions[i].Y;
+                const double dz = racerPositions[i - 1].Z - racerPositions[i].Z;
+                const double distSq = dx * dx + dy * dy + dz * dz;
+                if (distSq >= 0.0 && std::isfinite(distSq))
+                {
+                    outSnapshot.TopRacers[i].DistanceToAheadMeters = static_cast<float>(std::sqrt(distSq) / 100.0);
+                }
+            }
+        }
+
+        if (outSnapshot.TopRacers.size() >= 2 && outSnapshot.TopRacers[1].DistanceToAheadMeters >= 0.0f)
+        {
+            outSnapshot.LeadGapMeters = outSnapshot.TopRacers[1].DistanceToAheadMeters;
+        }
+        if (outSnapshot.TopRacers.size() >= 3 && racerHasPosition[0] && racerHasPosition[2])
+        {
+            const double dx = racerPositions[0].X - racerPositions[2].X;
+            const double dy = racerPositions[0].Y - racerPositions[2].Y;
+            const double dz = racerPositions[0].Z - racerPositions[2].Z;
+            const double distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq >= 0.0 && std::isfinite(distSq))
+            {
+                outSnapshot.Top3SpreadMeters = static_cast<float>(std::sqrt(distSq) / 100.0);
+            }
+        }
+
+        // Spectated marble info
+        SDK::APlayerController* PC = GetLocalPlayerController();
+        if (MemoryHelpers::IsValidLiveUObject(PC))
+        {
+            SDK::AActor* ViewTarget = PC->GetViewTarget();
+            if (MemoryHelpers::IsValidLiveUObject(ViewTarget) &&
+                ViewTarget->IsA(SDK::AMarble::StaticClass()))
+            {
+                auto* specMarble = static_cast<SDK::AMarble*>(ViewTarget);
+                outSnapshot.SpectatingName = ExtractMarbleNameUtf8(specMarble);
+                if (!outSnapshot.SpectatingName.empty())
+                {
+                    const SDK::FVector vel = specMarble->GetVelocity();
+                    const double speedCmSq = vel.X * vel.X + vel.Y * vel.Y + vel.Z * vel.Z;
+                    if (speedCmSq >= 0.0 && std::isfinite(speedCmSq))
+                    {
+                        outSnapshot.SpectatingSpeedMetersPerSec = static_cast<float>(std::sqrt(speedCmSq) / 100.0);
+                    }
+                    for (const auto& racer : outSnapshot.TopRacers)
+                    {
+                        if (EqualsIgnoreCase(racer.Name, outSnapshot.SpectatingName))
+                        {
+                            outSnapshot.SpectatingRank = racer.Rank;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Self (Neuro) marble status: check ActiveCharacterName first, then broadcaster PlayerState if in game
+        auto tryResolveSelfName = [&](const std::string& candidate) -> bool
+        {
+            if (candidate.empty())
+                return false;
+
+            for (const auto& racer : outSnapshot.TopRacers)
+            {
+                if (EqualsIgnoreCase(racer.Name, candidate))
+                {
+                    outSnapshot.bSelfInRace = true;
+                    outSnapshot.SelfRank = racer.Rank;
+                    outSnapshot.SelfLap = racer.Lap;
+                    outSnapshot.SelfSpeedMetersPerSec = racer.SpeedMetersPerSec;
+                    outSnapshot.SelfDistanceToFinishMeters = racer.DistanceToFinishMeters;
+                    break;
+                }
+            }
+
+            if (SDK::AMarble* selfMarble = FindMarbleByNameSafe(GameMode, candidate))
+            {
+                outSnapshot.bSelfInRace = true;
+                outSnapshot.bSelfAlive = true;
+                LiveRacerInfo selfInfo{};
+                SDK::FVector dummyPos{};
+                PopulateRacerActorData(selfMarble, finishPos, bHasFinishPos, selfInfo, dummyPos);
+                if (selfInfo.Lap > 0)
+                    outSnapshot.SelfLap = selfInfo.Lap;
+                if (selfInfo.SpeedMetersPerSec >= 0.0f)
+                    outSnapshot.SelfSpeedMetersPerSec = selfInfo.SpeedMetersPerSec;
+                if (selfInfo.DistanceToFinishMeters >= 0.0f)
+                    outSnapshot.SelfDistanceToFinishMeters = selfInfo.DistanceToFinishMeters;
+                return true;
+            }
+
+            if (!outSnapshot.bSelfInRace && GameState)
+            {
+                std::wstring wCandidate = Utf8ToWide(candidate);
+                if (!wCandidate.empty())
+                {
+                    SDK::AMOSPlayerState* ps = GameState->FindPlayerStateByName(SDK::FString(wCandidate.c_str()));
+                    if (MemoryHelpers::IsValidLiveUObject(ps))
+                    {
+                        outSnapshot.bSelfInRace = true;
+                        return true;
+                    }
+                }
+            }
+
+            return outSnapshot.bSelfInRace;
+        };
+
+        if (!tryResolveSelfName(selfCharacterName))
+        {
+            if (GameState && GameState->IsBroadcasterInGame() &&
+                MemoryHelpers::IsValidLiveUObject(PC) &&
+                MemoryHelpers::IsValidLiveUObject(PC->PlayerState))
+            {
+                SDK::FString psName = PC->PlayerState->GetPlayerName();
+                std::string localName = CleanPlayerNameUtf8(psName.ToWString());
+                tryResolveSelfName(localName);
+            }
+        }
+
+        // Winner banner info (once at least 1 player finished)
+        if (outSnapshot.FinishedCount > 0)
+        {
+            if (RaceWidget && MemoryHelpers::IsValidLiveUObject(RaceWidget->RaceWinnerWidget))
+            {
+                SDK::URaceWinnerWidgetY2* WinnerWidget = RaceWidget->RaceWinnerWidget;
+                if (WinnerWidget->Winner.IsValid())
+                {
+                    std::string clean = CleanPlayerNameUtf8(WinnerWidget->Winner.ToWString());
+                    if (!clean.empty())
+                        outSnapshot.WinnerName = clean;
+                }
+                if (outSnapshot.WinnerName.empty())
+                {
+                    std::string uiWinner = GetWidgetTextUtf8(WinnerWidget->WinnerNameTextBlock);
+                    if (!uiWinner.empty())
+                    {
+                        std::string clean = CleanPlayerNameUtf8(Utf8ToWide(uiWinner));
+                        outSnapshot.WinnerName = clean.empty() ? uiWinner : clean;
+                    }
+                }
+                outSnapshot.WinnerTimeText = GetWidgetTextUtf8(WinnerWidget->WinningTimeTextBlock);
+            }
+
+            if (outSnapshot.WinnerName.empty())
+            {
+                outSnapshot.WinnerName = GetFirstPlaceFinishedPlayer();
+            }
+        }
+
+        // Auto-camera story highlight
+        if (MemoryHelpers::IsValidLiveUObject(HUD) &&
+            MemoryHelpers::IsValidLiveUObject(HUD->AutoCameraStoryWidget) &&
+            HUD->AutoCameraStoryWidget->IsVisible() &&
+            MemoryHelpers::IsValidLiveUObject(HUD->AutoCameraStoryWidget->StoryDetail) &&
+            HUD->AutoCameraStoryWidget->StoryDetail->IsVisible())
+        {
+            outSnapshot.AutoCameraStory = GetWidgetTextUtf8(HUD->AutoCameraStoryWidget->StoryDetail);
+        }
+
+        // Event feed highlights
+        if (RaceWidget &&
+            MemoryHelpers::IsValidLiveUObject(RaceWidget->EventFeedWidget) &&
+            RaceWidget->EventFeedWidget->IsVisible() &&
+            MemoryHelpers::IsValidLiveUObject(RaceWidget->EventFeedWidget->EventFeedContainer))
+        {
+            SDK::UVerticalBox* FeedBox = RaceWidget->EventFeedWidget->EventFeedContainer;
+            SDK::UClass* feedTextClass = SDK::UEventFeedTextWidget::StaticClass();
+            const int feedCount = FeedBox->GetChildrenCount();
+            const int maxFeed = (feedCount < 8) ? feedCount : 8;
+
+            for (int i = 0; i < maxFeed; ++i)
+            {
+                SDK::UWidget* rawChild = FeedBox->GetChildAt(i);
+                if (!MemoryHelpers::IsValidLiveUObject(rawChild) || (feedTextClass && !rawChild->IsA(feedTextClass)))
+                    continue;
+                if (!rawChild->IsVisible())
+                    continue;
+
+                auto* FeedEntry = static_cast<SDK::UEventFeedTextWidget*>(rawChild);
+                const std::string lhs = GetWidgetTextUtf8(FeedEntry->EventTextLHS);
+                const std::string rhs = GetWidgetTextUtf8(FeedEntry->EventTextRHS);
+                std::string combined = lhs;
+                if (!lhs.empty() && !rhs.empty())
+                    combined += " ";
+                combined += rhs;
+                combined = TrimAsciiWhitespace(combined);
+
+                if (!combined.empty())
+                {
+                    outSnapshot.FeedMessages.push_back(std::move(combined));
+                }
+            }
+        }
+
+        return true;
     }
 
     std::string GetJoinedPlayers(int amount, bool* outSuccess)

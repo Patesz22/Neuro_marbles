@@ -3,10 +3,8 @@
 #include "MOSAPI_classes.hpp"
 #include "misc.h"
 
-//namespace MemoryHelpers
-//{
-//	extern bool SafeCopyMemory(void* destination, void* source, size_t size);
-//}
+#include <vector>
+#include <string>
 
 namespace Mode_Race
 {
@@ -17,6 +15,66 @@ namespace Mode_Race
 		int Score = 0;
 		float RaceTime = 0.0f;
 		bool bIsValid = false;
+	};
+
+	struct LiveRacerInfo
+	{
+		int Rank = 0;
+		std::string Name;
+		std::string StatText;
+		std::string RecordDiffText;
+		bool bHasActor = false;
+		bool bIsLapsMarble = false;
+		int Lap = 0;
+		int Checkpoint = 0;
+		int Health = 0;
+		int MaxHealth = 0;
+		float SpeedMetersPerSec = -1.0f;
+		float DistanceToAheadMeters = -1.0f;
+		float DistanceToFinishMeters = -1.0f;
+	};
+
+	struct LiveRaceSnapshot
+	{
+		bool bValid = false;
+		bool bRaceFinished = false;
+		bool bIsLapsMode = false;
+		bool bIsCommunityMap = false;
+		bool bWeightModeEnabled = false;
+		int RequiredLaps = 0;
+		int HighestLapCompleted = 0;
+		float ElapsedSeconds = 0.0f;
+
+		std::string MapName;
+		std::string TrackRecordSummary;
+
+		int TotalPlayers = 0;
+		int FinishedCount = 0;
+		int EliminatedCount = 0;
+		int AliveCount = 0;
+
+		bool bEndTimerActive = false;
+		std::string EndTimerText;
+
+		std::vector<LiveRacerInfo> TopRacers;
+		float LeadGapMeters = -1.0f;
+		float Top3SpreadMeters = -1.0f;
+
+		bool bSelfInRace = false;
+		bool bSelfAlive = false;
+		int SelfRank = 0;
+		int SelfLap = 0;
+		float SelfSpeedMetersPerSec = -1.0f;
+		float SelfDistanceToFinishMeters = -1.0f;
+
+		std::string SpectatingName;
+		int SpectatingRank = 0;
+		float SpectatingSpeedMetersPerSec = -1.0f;
+
+		std::string WinnerName;
+		std::string WinnerTimeText;
+		std::string AutoCameraStory;
+		std::vector<std::string> FeedMessages;
 	};
 
 	bool StartRaceMatch();
@@ -38,7 +96,10 @@ namespace Mode_Race
 	SDK::AMarbleRaceGameMode* GetMarbleGameMode();
 	bool IsRaceJoinable();
 	std::string GetRaceModeJoinInfo();
+	std::string GetRaceLobbyContextInfo();
 	std::string GetSpectatedPlayerName();
+	std::string GetPositionFocusSummary(int position);
+	bool CollectLiveRaceSnapshot(const std::string& selfCharacterName, LiveRaceSnapshot& outSnapshot);
 
 	bool ClickNextRandomTrack();
 	bool ClickReturnToRaceMenu();

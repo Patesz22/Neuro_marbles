@@ -4,6 +4,7 @@
 #include "Menu.h"
 #include "Race.h"
 #include "misc.h"
+#include <cctype>
 
 extern ENeuroState lastState;
 
@@ -15,14 +16,82 @@ namespace Mode_Race
 	static bool joinableSent = false;
 	static int maxLobbySize = -1;
 	static bool bIsWaitingForResults = false;
-	static bool sentFinished1st = false;
 
-	static std::wstring currentObservedLeader = L"";
-	static std::wstring previousLeader = L"";
-	static int consecutiveLeaderSeconds = 0;
-	static std::wstring lastAnnouncedLeader = L"";
-	static int lastAnnouncementTick = 0;
-	static int lastDeadCount = 0;
+	struct RaceTelemetryState
+	{
+		// Lobby batching
+		std::chrono::steady_clock::time_point lastJoinReportTime{};
+		int lastReportedJoinedPlayers = 0;
+
+		// Live race sampling & anti-flood cooldowns
+		std::chrono::steady_clock::time_point nextTelemetrySampleTime{};
+		std::chrono::steady_clock::time_point lastContextSentTime{};
+		std::chrono::steady_clock::time_point lastLoudContextTime{};
+		std::chrono::steady_clock::time_point lastDigestSentTime{};
+		std::chrono::steady_clock::time_point lastLeadChangeTime{};
+		std::chrono::steady_clock::time_point lastBattleContextTime{};
+		std::chrono::steady_clock::time_point lastSelfContextTime{};
+
+		// Leader tracking with 3-sample hysteresis
+		std::string observedLeader;
+		std::string previousLeader;
+		int consecutiveLeaderSamples = 0;
+		std::string lastAnnouncedLeader;
+
+		// Rolling 2.5s elimination burst window
+		std::chrono::steady_clock::time_point elimBurstWindowStart{};
+		int elimBurstCount = 0;
+		int lastSampleEliminatedCount = 0;
+
+		// One-shot & edge trackers
+		bool sentFinished1st = false;
+		bool sentNearFinishAlert = false;
+		bool wasEndTimerActive = false;
+		bool wasSelfInRace = false;
+		bool wasSelfAlive = false;
+		bool selfFinishedOrElimReported = false;
+		int lastSelfRank = 0;
+		std::string lastDigestSignature;
+		std::string lastAutoCamStory;
+		std::vector<std::string> seenFeedEntries;
+
+		void ResetLiveRace()
+		{
+			nextTelemetrySampleTime = {};
+			lastContextSentTime = {};
+			lastLoudContextTime = {};
+			lastDigestSentTime = {};
+			lastLeadChangeTime = {};
+			lastBattleContextTime = {};
+			lastSelfContextTime = {};
+			observedLeader.clear();
+			previousLeader.clear();
+			consecutiveLeaderSamples = 0;
+			lastAnnouncedLeader.clear();
+			elimBurstWindowStart = {};
+			elimBurstCount = 0;
+			lastSampleEliminatedCount = 0;
+			sentFinished1st = false;
+			sentNearFinishAlert = false;
+			wasEndTimerActive = false;
+			wasSelfInRace = false;
+			wasSelfAlive = false;
+			selfFinishedOrElimReported = false;
+			lastSelfRank = 0;
+			lastDigestSignature.clear();
+			lastAutoCamStory.clear();
+			seenFeedEntries.clear();
+		}
+
+		void ResetAll()
+		{
+			lastJoinReportTime = {};
+			lastReportedJoinedPlayers = 0;
+			ResetLiveRace();
+		}
+	};
+
+	static RaceTelemetryState telemetry;
 
 	static std::chrono::steady_clock::time_point raceCommentaryReadyTime{};
 	static std::chrono::steady_clock::time_point raceStartActionsReadyTime{};
@@ -379,13 +448,7 @@ namespace Mode_Race
 		if (bResetMaxLobbySize)
 			maxLobbySize = -1;
 		bIsWaitingForResults = false;
-		sentFinished1st = false;
-		currentObservedLeader = L"";
-		previousLeader = L"";
-		consecutiveLeaderSeconds = 0;
-		lastAnnouncedLeader = L"";
-		lastAnnouncementTick = 0;
-		lastDeadCount = 0;
+		telemetry.ResetAll();
 		raceCommentaryReadyTime = {};
 		raceStartActionsReadyTime = {};
 		raceStartedActionsRegistered = false;
@@ -412,6 +475,261 @@ namespace Mode_Race
 		state.ActiveSizeModifiers.clear();
 		state.IsGravityModified = false;
 		ResetCachedRacePointers();
+	}
+
+	static bool TelemetryEqualsIgnoreCase(const std::string& a, const std::string& b)
+	{
+		if (a.size() != b.size())
+			return false;
+		for (size_t i = 0; i < a.size(); ++i)
+		{
+			if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+				return false;
+		}
+		return true;
+	}
+
+	static bool EmitRaceContext(
+		NeuroMarbles& client,
+		const std::string& msg,
+		bool bSilent,
+		bool bBypassSpacing,
+		std::chrono::steady_clock::time_point now)
+	{
+		if (msg.empty())
+			return false;
+
+		if (!bBypassSpacing &&
+			telemetry.lastContextSentTime != std::chrono::steady_clock::time_point{} &&
+			(now - telemetry.lastContextSentTime) < std::chrono::milliseconds(4500))
+		{
+			return false;
+		}
+
+		bool actualSilent = bSilent;
+		if (!actualSilent &&
+			!bBypassSpacing &&
+			telemetry.lastLoudContextTime != std::chrono::steady_clock::time_point{} &&
+			(now - telemetry.lastLoudContextTime) < std::chrono::seconds(10))
+		{
+			actualSilent = true;
+		}
+
+		client.sendContext(msg, actualSilent);
+		telemetry.lastContextSentTime = now;
+		if (!actualSilent)
+		{
+			telemetry.lastLoudContextTime = now;
+		}
+
+		Logger::Printf("[Neuro Context] (silent=%d) %s\n", actualSilent ? 1 : 0, msg.c_str());
+		return true;
+	}
+
+	static std::string FormatRacerCompact(const LiveRacerInfo& racer, bool bIsLapsMode, int requiredLaps)
+	{
+		std::string s = "#" + std::to_string(racer.Rank) + " " + racer.Name;
+		std::vector<std::string> tags;
+
+		if (racer.bIsLapsMarble && racer.Lap > 0)
+		{
+			if (requiredLaps > 0)
+				tags.push_back("Lap " + std::to_string(racer.Lap) + "/" + std::to_string(requiredLaps));
+			else
+				tags.push_back("Lap " + std::to_string(racer.Lap));
+		}
+		else if (racer.Rank == 1 && !bIsLapsMode && racer.DistanceToFinishMeters >= 0.0f)
+		{
+			char buf[32];
+			snprintf(buf, sizeof(buf), "%.0fm left", racer.DistanceToFinishMeters);
+			tags.push_back(buf);
+		}
+
+		if (racer.Rank > 1 && racer.DistanceToAheadMeters >= 0.0f)
+		{
+			char buf[32];
+			snprintf(buf, sizeof(buf), "+%.1fm", racer.DistanceToAheadMeters);
+			tags.push_back(buf);
+		}
+		else if (racer.Rank == 1 && racer.SpeedMetersPerSec >= 0.0f)
+		{
+			char buf[32];
+			snprintf(buf, sizeof(buf), "%.1f m/s", racer.SpeedMetersPerSec);
+			tags.push_back(buf);
+		}
+		else if (tags.empty() && !racer.StatText.empty())
+		{
+			tags.push_back(racer.StatText);
+		}
+
+		if (!tags.empty())
+		{
+			s += " (";
+			for (size_t i = 0; i < tags.size(); ++i)
+			{
+				if (i > 0) s += ", ";
+				s += tags[i];
+			}
+			s += ")";
+		}
+		return s;
+	}
+
+	static std::string BuildRaceOpeningBriefing(const LiveRaceSnapshot& snap)
+	{
+		std::string msg = "The race is underway";
+		if (snap.bValid && !snap.MapName.empty())
+		{
+			msg += " on " + snap.MapName;
+		}
+		msg += "!";
+
+		if (snap.bValid)
+		{
+			std::vector<std::string> meta;
+			if (snap.bIsLapsMode)
+			{
+				if (snap.RequiredLaps > 0)
+					meta.push_back("Laps mode (" + std::to_string(snap.RequiredLaps) + " laps)");
+				else
+					meta.push_back("Laps mode");
+			}
+			else if (snap.bIsCommunityMap)
+			{
+				meta.push_back("Community map");
+			}
+			else
+			{
+				meta.push_back("Standard Race");
+			}
+
+			if (snap.bWeightModeEnabled)
+				meta.push_back("Weight mode active");
+			if (snap.TotalPlayers > 0)
+				meta.push_back(std::to_string(snap.TotalPlayers) + " marbles racing");
+			if (!snap.TrackRecordSummary.empty())
+				meta.push_back(snap.TrackRecordSummary);
+			if (snap.bSelfInRace)
+				meta.push_back("Your marble is in the race");
+
+			if (!meta.empty())
+			{
+				msg += " [";
+				for (size_t i = 0; i < meta.size(); ++i)
+				{
+					if (i > 0) msg += " | ";
+					msg += meta[i];
+				}
+				msg += "]";
+			}
+		}
+
+		msg += " Focus actions (race_focus_first_place, race_focus_second_place, race_focus_third_place) and race modifiers (set_global_gravity, set_marble_mass, set_marble_size) are now unlocked.";
+		return msg;
+	}
+
+	static std::string BuildLiveRaceDigest(
+		const LiveRaceSnapshot& snap,
+		const std::string& newStory,
+		const std::vector<std::string>& newFeedItems,
+		std::string& outSignature)
+	{
+		std::string sig = std::to_string(snap.AliveCount) + "/" +
+			std::to_string(snap.FinishedCount) + "/" +
+			std::to_string(snap.EliminatedCount) + "|" +
+			snap.EndTimerText + "|" +
+			std::to_string(snap.SelfRank) + "|" +
+			newStory;
+
+		std::string msg = "Race update";
+		if (snap.ElapsedSeconds >= 1.0f)
+		{
+			const int totalSec = static_cast<int>(snap.ElapsedSeconds);
+			const int mins = totalSec / 60;
+			const int secs = totalSec % 60;
+			char timeBuf[32];
+			if (mins > 0)
+				snprintf(timeBuf, sizeof(timeBuf), " (%dm %02ds)", mins, secs);
+			else
+				snprintf(timeBuf, sizeof(timeBuf), " (%ds)", secs);
+			msg += timeBuf;
+		}
+		msg += ": ";
+
+		if (!snap.TopRacers.empty())
+		{
+			const size_t showCount = (snap.TopRacers.size() < 4) ? snap.TopRacers.size() : 4;
+			msg += "Top " + std::to_string(showCount) + ": ";
+			for (size_t i = 0; i < showCount; ++i)
+			{
+				if (i > 0) msg += ", ";
+				msg += FormatRacerCompact(snap.TopRacers[i], snap.bIsLapsMode, snap.RequiredLaps);
+				sig += "|" + snap.TopRacers[i].Name;
+			}
+			msg += ". ";
+		}
+
+		msg += "Field: " + std::to_string(snap.AliveCount) + " racing, " +
+			std::to_string(snap.FinishedCount) + " finished, " +
+			std::to_string(snap.EliminatedCount) + " eliminated.";
+
+		if (snap.bEndTimerActive && !snap.EndTimerText.empty())
+		{
+			msg += " End timer: " + snap.EndTimerText + ".";
+		}
+
+		if (snap.bSelfInRace)
+		{
+			if (snap.bSelfAlive)
+			{
+				if (snap.SelfRank > 0)
+				{
+					msg += " You are currently #" + std::to_string(snap.SelfRank);
+					if (snap.SelfSpeedMetersPerSec >= 0.0f)
+					{
+						char sBuf[32];
+						snprintf(sBuf, sizeof(sBuf), " (%.1f m/s)", snap.SelfSpeedMetersPerSec);
+						msg += sBuf;
+					}
+					msg += ".";
+				}
+				else
+				{
+					msg += " Your marble is still rolling.";
+				}
+			}
+			else if (snap.SelfRank > 0 && snap.SelfRank <= snap.FinishedCount)
+			{
+				msg += " You already finished (#" + std::to_string(snap.SelfRank) + ").";
+			}
+			else
+			{
+				msg += " Your marble is out of the race.";
+			}
+		}
+
+		if (!snap.SpectatingName.empty())
+		{
+			msg += " Camera: " + snap.SpectatingName;
+			if (snap.SpectatingRank > 0)
+			{
+				msg += " (#" + std::to_string(snap.SpectatingRank) + ")";
+			}
+			msg += ".";
+		}
+
+		if (!newStory.empty())
+		{
+			msg += " Highlight: " + newStory + ".";
+		}
+		else if (!newFeedItems.empty())
+		{
+			msg += " Feed: " + newFeedItems.back() + ".";
+			sig += "|" + newFeedItems.back();
+		}
+
+		outSignature = std::move(sig);
+		return msg;
 	}
 
 	static void ClearCooldown(const char* cooldownKey)
@@ -804,12 +1122,7 @@ namespace Mode_Race
 				{
 					Logger::Printf("[Action]: STAGE 5: Neuro joined the game!\n");
 					state.CurrentState.store(STAGE_Race_Game_Waiting, std::memory_order_release);
-					sentFinished1st = false;
-					currentObservedLeader = L"";
-					previousLeader = L"";
-					consecutiveLeaderSeconds = 0;
-					lastAnnouncedLeader = L"";
-					lastAnnouncementTick = 0;
+					telemetry.ResetLiveRace();
 					bSuccess = true;
 					resp = "I have joined the race!";
 				}
@@ -828,8 +1141,10 @@ namespace Mode_Race
 				{
 					const auto now = std::chrono::steady_clock::now();
 					state.CurrentState.store(STAGE_Race_Game_Started, std::memory_order_release);
+					telemetry.ResetLiveRace();
 					raceCommentaryReadyTime = now + std::chrono::seconds(10);
 					raceStartActionsReadyTime = now + std::chrono::seconds(11);
+					telemetry.nextTelemetrySampleTime = raceCommentaryReadyTime;
 					raceStartedActionsRegistered = false;
 					TurnCamera();
 					bSuccess = true;
@@ -963,27 +1278,24 @@ namespace Mode_Race
 				}
 
 				char focusKey = '1';
-				const char* placeLabel = "first";
+				int focusPosition = 1;
 				if (action.ActionName == "race_focus_second_place")
 				{
 					focusKey = '2';
-					placeLabel = "second";
+					focusPosition = 2;
 				}
 				else if (action.ActionName == "race_focus_third_place")
 				{
 					focusKey = '3';
-					placeLabel = "third";
+					focusPosition = 3;
 				}
 
 				PressKey(focusKey);
 				SetFocusCameraDistance(1500.0f);
 				pendingFocusCameraDistanceApplyUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
 
-				std::string tmp = "Currently viewing ";
-				tmp.append(GetSpectatedPlayerName());
-				client.sendContext(tmp, false);
 				bSuccess = true;
-				resp = std::string("I am currently watching ") + placeLabel + " place. Let's cheer for them!";
+				resp = GetPositionFocusSummary(focusPosition);
 			}
 			else if (action.ActionName == "set_global_gravity")
 			{
@@ -1441,28 +1753,62 @@ namespace Mode_Race
 
 		if ((currentState == STAGE_Race_Game_Joining) && IsRaceJoinable() && !joinableSent)
 		{
-			client.sendContext("The race has loaded, the lobby is joinable!" + GetRaceModeJoinInfo(), false);
+			std::string lobbyInfo = GetRaceLobbyContextInfo();
+			std::string joinMsg = "The race has loaded and the lobby is open for !play!";
+			if (!lobbyInfo.empty())
+				joinMsg += " [" + lobbyInfo + "]";
+			else
+				joinMsg += GetRaceModeJoinInfo();
+
+			client.sendContext(joinMsg, false);
 			joinableSent = true;
 		}
 
 		if ((currentState == STAGE_Race_Game_Waiting) && !lobbyFull)
 		{
-			int totalJoined = GetRaceTotalPlayerCount();
-			if ((joinedPlayers + 1) <= totalJoined)
+			const auto lobbyNow = std::chrono::steady_clock::now();
+			const int totalJoined = GetRaceTotalPlayerCount();
+			joinedPlayers = totalJoined;
+
+			if (maxLobbySize > 0 && totalJoined >= maxLobbySize)
 			{
 				char buffer[256];
-				if (maxLobbySize > 0)
-					snprintf(buffer, sizeof(buffer), "Chat is joining... %d have joined out of %d.", totalJoined, maxLobbySize);
-				else
-					snprintf(buffer, sizeof(buffer), "Chat is joining... %d have joined.", totalJoined);
-
+				snprintf(buffer, sizeof(buffer),
+					"The lobby is full (%d/%d players joined)! Ready to start the race.",
+					totalJoined, maxLobbySize);
 				client.sendContext(std::string(buffer), false);
-				joinedPlayers = totalJoined;
-			}
-			if (maxLobbySize > 0 && joinedPlayers >= maxLobbySize && !lobbyFull)
-			{
-				client.sendContext("The lobby is full! Please start the map!", false);
+				telemetry.lastReportedJoinedPlayers = totalJoined;
+				telemetry.lastJoinReportTime = lobbyNow;
 				lobbyFull = true;
+			}
+			else if (totalJoined > telemetry.lastReportedJoinedPlayers)
+			{
+				const int delta = totalJoined - telemetry.lastReportedJoinedPlayers;
+				const bool bFirstJoin = (telemetry.lastReportedJoinedPlayers == 0);
+				const bool bMilestone = (delta >= 5);
+				const bool bCooldownReady = (telemetry.lastJoinReportTime != std::chrono::steady_clock::time_point{}) &&
+					((lobbyNow - telemetry.lastJoinReportTime) >= std::chrono::seconds(4));
+
+				if (bFirstJoin || bMilestone || bCooldownReady)
+				{
+					char buffer[256];
+					if (maxLobbySize > 0)
+					{
+						snprintf(buffer, sizeof(buffer),
+							"Lobby update: %d of %d player(s) joined so far.",
+							totalJoined, maxLobbySize);
+					}
+					else
+					{
+						snprintf(buffer, sizeof(buffer),
+							"Lobby update: %d player(s) joined so far.",
+							totalJoined);
+					}
+
+					client.sendContext(std::string(buffer), true);
+					telemetry.lastReportedJoinedPlayers = totalJoined;
+					telemetry.lastJoinReportTime = lobbyNow;
+				}
 			}
 		}
 
@@ -1598,119 +1944,381 @@ namespace Mode_Race
 				if (actSetGlobalGravity) actionsToRegister.push_back(*actSetGlobalGravity);
 				if (actSetMarbleMass) actionsToRegister.push_back(*actSetMarbleMass);
 				if (actSetMarbleSize) actionsToRegister.push_back(*actSetMarbleSize);
+				if (Audio_Radio::actSetRadioStation) actionsToRegister.push_back(*Audio_Radio::actSetRadioStation);
 
 				client.sendRegisterActions(actionsToRegister);
-				client.sendContext("The race has started! You can now use the focus player actions (race_focus_first_place, race_focus_second_place, race_focus_third_place) and race modifier actions (set_global_gravity, set_marble_mass, set_marble_size).", true);
+
+				LiveRaceSnapshot openingSnap;
+				CollectLiveRaceSnapshot(state.ActiveCharacterName, openingSnap);
+				client.sendContext(BuildRaceOpeningBriefing(openingSnap), true);
+				telemetry.lastContextSentTime = now;
+				telemetry.lastDigestSentTime = now;
+				if (openingSnap.bValid)
+				{
+					telemetry.wasSelfInRace = openingSnap.bSelfInRace;
+					telemetry.wasSelfAlive = openingSnap.bSelfAlive;
+					telemetry.lastSelfRank = openingSnap.SelfRank;
+					telemetry.lastSampleEliminatedCount = openingSnap.EliminatedCount;
+					telemetry.wasEndTimerActive = openingSnap.bEndTimerActive;
+				}
 				raceStartedActionsRegistered = true;
 			}
 
-			int totalPlayers = GetRaceTotalPlayerCount();
-			if (!bIsWaitingForResults && totalPlayers > 0 && ((GetRaceFinishedPlayerCount() + GetRaceDeadPlayerCount()) == totalPlayers))
+			SDK::AMarbleRaceGameMode* activeGameMode = GetMarbleGameMode();
+			const int totalPlayers = GetRaceTotalPlayerCount();
+			if (!bIsWaitingForResults &&
+				((totalPlayers > 0 && (GetRaceFinishedPlayerCount() + GetRaceDeadPlayerCount()) >= totalPlayers) ||
+				 (raceStartedActionsRegistered && activeGameMode && activeGameMode->bRaceFinished)))
 			{
 				state.CurrentState.store(STAGE_Race_Game_Finished, std::memory_order_release);
 				raceFinishStep = 0;
 				break;
 			}
 
-			if (!sentFinished1st)
+			if (now < telemetry.nextTelemetrySampleTime)
 			{
-				std::string firstplace = GetFirstPlaceFinishedPlayer();
-				if (!firstplace.empty())
-				{
-					std::string tmp = "We have a first place finisher: ";
-					tmp.append(firstplace);
-					client.sendContext(tmp, false);
-					sentFinished1st = true;
-				}
+				break;
+			}
+			telemetry.nextTelemetrySampleTime = now + std::chrono::seconds(1);
+
+			LiveRaceSnapshot snap;
+			if (!CollectLiveRaceSnapshot(state.ActiveCharacterName, snap) || !snap.bValid)
+			{
+				break;
 			}
 
-			if (searchTick % 100 == 0)
+			// 1. Track elimination deltas over a 2.5s rolling window
+			const int prevEliminatedCount = telemetry.lastSampleEliminatedCount;
+			const bool bElimIncreasedThisTick = (snap.EliminatedCount > prevEliminatedCount);
+			if (bElimIncreasedThisTick)
 			{
-				int currentDead = GetRaceDeadPlayerCount();
-
-				// MASS CARNAGE
-				if (currentDead - lastDeadCount >= 5 && (searchTick - lastAnnouncementTick) > 200)
+				const int delta = snap.EliminatedCount - prevEliminatedCount;
+				if (telemetry.elimBurstWindowStart == std::chrono::steady_clock::time_point{} ||
+					(now - telemetry.elimBurstWindowStart) > std::chrono::milliseconds(2500))
 				{
-					char buffer[256];
-					snprintf(buffer, sizeof(buffer),
-						"%d marbles were just eliminated all at once!",
-						(currentDead - lastDeadCount));
-
-					client.sendContext(std::string(buffer), true);
-
-					lastAnnouncementTick = searchTick;
-					lastDeadCount = currentDead;
+					telemetry.elimBurstWindowStart = now;
+					telemetry.elimBurstCount = delta;
 				}
 				else
 				{
-					lastDeadCount = currentDead;
+					telemetry.elimBurstCount += delta;
+				}
+			}
+			telemetry.lastSampleEliminatedCount = snap.EliminatedCount;
 
-					// LEAD CHANGES & BATTLES
-					std::vector<RaceResult> topPlayers = ExtractLiveScoreboard(10);
+			// 2. Collect unseen HUD story / event feed highlights
+			std::string newStory;
+			if (!snap.AutoCameraStory.empty() && snap.AutoCameraStory != telemetry.lastAutoCamStory)
+			{
+				newStory = snap.AutoCameraStory;
+				telemetry.lastAutoCamStory = snap.AutoCameraStory;
+			}
 
-					if (!topPlayers.empty() && topPlayers[0].bIsValid)
+			std::vector<std::string> newFeedItems;
+			for (const auto& feedMsg : snap.FeedMessages)
+			{
+				if (std::find(telemetry.seenFeedEntries.begin(), telemetry.seenFeedEntries.end(), feedMsg) ==
+					telemetry.seenFeedEntries.end())
+				{
+					newFeedItems.push_back(feedMsg);
+					telemetry.seenFeedEntries.push_back(feedMsg);
+					if (telemetry.seenFeedEntries.size() > 24)
 					{
-						std::wstring polledLeader = topPlayers[0].PlayerName;
-
-						if (polledLeader == currentObservedLeader)
-						{
-							consecutiveLeaderSeconds++;
-						}
-						else
-						{
-							previousLeader = currentObservedLeader;
-							currentObservedLeader = polledLeader;
-							consecutiveLeaderSeconds = 1;
-						}
-
-						if (consecutiveLeaderSeconds >= 3 &&
-							currentObservedLeader != lastAnnouncedLeader &&
-							(searchTick - lastAnnouncementTick) > 50)
-						{
-							const std::string observedUtf8 = CleanPlayerNameUtf8(currentObservedLeader);
-							const std::string previousUtf8 = CleanPlayerNameUtf8(previousLeader);
-							char buffer[512];
-
-							if (!previousLeader.empty() && previousLeader != currentObservedLeader)
-							{
-								snprintf(buffer, sizeof(buffer),
-									"%s just overtook %s for 1st place!",
-									observedUtf8.c_str(), previousUtf8.c_str());
-							}
-							else if (topPlayers.size() >= 2 && topPlayers[1].bIsValid)
-							{
-								const std::string secondUtf8 = CleanPlayerNameUtf8(topPlayers[1].PlayerName);
-								snprintf(buffer, sizeof(buffer),
-									"%s has broken away from the pack and is leading the race, but %s is chasing right behind them in 2nd!",
-									observedUtf8.c_str(), secondUtf8.c_str());
-							}
-							else
-							{
-								snprintf(buffer, sizeof(buffer),
-									"%s has taken a dominating lead!",
-									observedUtf8.c_str());
-							}
-
-							client.sendContext(std::string(buffer), false);
-							Logger::Printf("[Neuro Context] %s\n", buffer);
-
-							lastAnnouncedLeader = currentObservedLeader;
-							lastAnnouncementTick = searchTick;
-						}
+						telemetry.seenFeedEntries.erase(telemetry.seenFeedEntries.begin());
 					}
 				}
 			}
 
-			if (searchTick % 500 == 0 && totalPlayers > 0)
+			// 3. Leader tracking with 3-sample hysteresis
+			const std::string polledLeader = !snap.TopRacers.empty() ? snap.TopRacers[0].Name : "";
+			if (!polledLeader.empty())
 			{
-				const int deadCount = GetRaceDeadPlayerCount();
-				const int finishedCount = GetRaceFinishedPlayerCount();
-				const int aliveCount = (totalPlayers - deadCount - finishedCount) > 0 ? (totalPlayers - deadCount - finishedCount) : 0;
-				char buffer[512];
-				snprintf(buffer, sizeof(buffer),
-					"There are %d players alive, %d dead players and %d players have already finished.",
-					aliveCount, deadCount, finishedCount);
-				client.sendContext(std::string(buffer), (searchTick % 1000 != 0));
+				if (TelemetryEqualsIgnoreCase(polledLeader, telemetry.observedLeader))
+				{
+					telemetry.consecutiveLeaderSamples++;
+				}
+				else
+				{
+					telemetry.previousLeader = telemetry.observedLeader;
+					telemetry.observedLeader = polledLeader;
+					telemetry.consecutiveLeaderSamples = 1;
+				}
+			}
+
+			auto isInTopRacers = [&snap](const std::string& name) -> bool
+			{
+				if (name.empty())
+					return false;
+				for (const auto& r : snap.TopRacers)
+				{
+					if (TelemetryEqualsIgnoreCase(r.Name, name))
+						return true;
+				}
+				return false;
+			};
+
+			const bool bLeaderEliminated =
+				(snap.FinishedCount == 0) &&
+				(bElimIncreasedThisTick || telemetry.elimBurstCount > 0) &&
+				!telemetry.lastAnnouncedLeader.empty() &&
+				!TelemetryEqualsIgnoreCase(polledLeader, telemetry.lastAnnouncedLeader) &&
+				!isInTopRacers(telemetry.lastAnnouncedLeader);
+
+			// 4. Self (Neuro) transition detection
+			bool bSelfJustFinished = false;
+			bool bSelfJustEliminated = false;
+			if (telemetry.wasSelfAlive && !snap.bSelfAlive && !telemetry.selfFinishedOrElimReported)
+			{
+				if (snap.FinishedCount > 0 && snap.SelfRank > 0 && snap.SelfRank <= snap.FinishedCount)
+				{
+					bSelfJustFinished = true;
+					telemetry.selfFinishedOrElimReported = true;
+				}
+				else if ((snap.EliminatedCount > 0 && snap.FinishedCount == 0) ||
+						 (bElimIncreasedThisTick && snap.SelfRank == 0))
+				{
+					bSelfJustEliminated = true;
+					telemetry.selfFinishedOrElimReported = true;
+				}
+			}
+
+			// 5. Priority event dispatch (at most one primary context message per sample)
+			bool bSentEvent = false;
+
+			// Priority 1: First-place finisher (critical milestone)
+			if (!telemetry.sentFinished1st && snap.FinishedCount >= 1)
+			{
+				std::string winner = !snap.WinnerName.empty() ? snap.WinnerName : GetFirstPlaceFinishedPlayer();
+				if (!winner.empty())
+				{
+					std::string msg = "FIRST PLACE FINISHER: " + winner + " crossed the finish line";
+					if (!snap.WinnerTimeText.empty())
+					{
+						msg += " (" + snap.WinnerTimeText + ")";
+					}
+					msg += "! ";
+					msg += std::to_string(snap.AliveCount) + " marble(s) still racing.";
+					if (EmitRaceContext(client, msg, false, true, now))
+					{
+						telemetry.sentFinished1st = true;
+						bSentEvent = true;
+					}
+				}
+			}
+
+			// Priority 2: Force race end countdown timer started
+			if (!bSentEvent && snap.bEndTimerActive && !telemetry.wasEndTimerActive)
+			{
+				std::string msg = "Final countdown timer started (" + snap.EndTimerText + " remaining)! " +
+					std::to_string(snap.AliveCount) + " marble(s) still on the course.";
+				if (EmitRaceContext(client, msg, false, true, now))
+				{
+					bSentEvent = true;
+				}
+			}
+
+			// Priority 3: Mass elimination burst (>= 4 in 2.5s window)
+			if (!bSentEvent && telemetry.elimBurstCount >= 4)
+			{
+				std::string msg = "Obstacle wipeout: " + std::to_string(telemetry.elimBurstCount) +
+					" marbles were just eliminated! " + std::to_string(snap.AliveCount) + " still racing";
+				if (bLeaderEliminated)
+				{
+					msg += " (former leader " + telemetry.lastAnnouncedLeader + " was knocked out!)";
+				}
+				else if (bSelfJustEliminated)
+				{
+					msg += " (your marble got knocked out too!)";
+				}
+				msg += ".";
+
+				const bool bLoud = (telemetry.elimBurstCount >= 5) || bLeaderEliminated || bSelfJustEliminated;
+				if (EmitRaceContext(client, msg, !bLoud, false, now))
+				{
+					if (bLeaderEliminated && !polledLeader.empty())
+					{
+						telemetry.lastAnnouncedLeader = telemetry.observedLeader;
+						telemetry.lastLeadChangeTime = now;
+					}
+					telemetry.elimBurstCount = 0;
+					bSentEvent = true;
+				}
+			}
+
+			// Priority 4: Leader eliminated without finishing
+			if (!bSentEvent && bLeaderEliminated && !polledLeader.empty() && telemetry.consecutiveLeaderSamples >= 2)
+			{
+				std::string msg = "Huge upset! Leader " + telemetry.lastAnnouncedLeader +
+					" was eliminated! " + polledLeader + " inherits 1st place";
+				if (snap.TopRacers.size() >= 2 && snap.LeadGapMeters >= 0.0f)
+				{
+					char gapBuf[64];
+					snprintf(gapBuf, sizeof(gapBuf), " with %s %.1fm behind",
+						snap.TopRacers[1].Name.c_str(), snap.LeadGapMeters);
+					msg += gapBuf;
+				}
+				msg += ".";
+
+				if (EmitRaceContext(client, msg, false, false, now))
+				{
+					telemetry.lastAnnouncedLeader = telemetry.observedLeader;
+					telemetry.lastLeadChangeTime = now;
+					bSentEvent = true;
+				}
+			}
+
+			// Priority 5: Final stretch alert (non-Laps race, leader within 35m of finish line)
+			if (!bSentEvent &&
+				!snap.bIsLapsMode &&
+				snap.FinishedCount == 0 &&
+				!telemetry.sentNearFinishAlert &&
+				!snap.TopRacers.empty() &&
+				snap.TopRacers[0].DistanceToFinishMeters >= 0.0f &&
+				snap.TopRacers[0].DistanceToFinishMeters <= 35.0f)
+			{
+				char distBuf[64];
+				snprintf(distBuf, sizeof(distBuf), "%.0fm", snap.TopRacers[0].DistanceToFinishMeters);
+				std::string msg = std::string("Final stretch! ") + snap.TopRacers[0].Name +
+					" is only " + distBuf + " from the finish line";
+				if (snap.TopRacers.size() >= 2 && snap.LeadGapMeters >= 0.0f && snap.LeadGapMeters <= 15.0f)
+				{
+					char chaseBuf[64];
+					snprintf(chaseBuf, sizeof(chaseBuf), ", with %s just %.1fm behind",
+						snap.TopRacers[1].Name.c_str(), snap.LeadGapMeters);
+					msg += chaseBuf;
+				}
+				msg += "!";
+
+				if (EmitRaceContext(client, msg, false, false, now))
+				{
+					telemetry.sentNearFinishAlert = true;
+					bSentEvent = true;
+				}
+			}
+
+			// Priority 6: Confirmed lead change (before anyone finishes)
+			if (!bSentEvent &&
+				snap.FinishedCount == 0 &&
+				!polledLeader.empty() &&
+				telemetry.consecutiveLeaderSamples >= 3 &&
+				!TelemetryEqualsIgnoreCase(telemetry.observedLeader, telemetry.lastAnnouncedLeader) &&
+				(telemetry.lastLeadChangeTime == std::chrono::steady_clock::time_point{} ||
+				 (now - telemetry.lastLeadChangeTime) >= std::chrono::seconds(6)))
+			{
+				std::string msg;
+				if (!telemetry.lastAnnouncedLeader.empty())
+				{
+					msg = telemetry.observedLeader + " overtook " + telemetry.lastAnnouncedLeader + " for 1st place";
+				}
+				else
+				{
+					msg = telemetry.observedLeader + " has taken the early lead in 1st place";
+				}
+
+				if (snap.TopRacers.size() >= 2)
+				{
+					msg += ", ahead of " + snap.TopRacers[1].Name;
+					if (snap.LeadGapMeters >= 0.0f)
+					{
+						char gapBuf[32];
+						snprintf(gapBuf, sizeof(gapBuf), " by %.1fm", snap.LeadGapMeters);
+						msg += gapBuf;
+					}
+				}
+				msg += "!";
+
+				if (EmitRaceContext(client, msg, false, false, now))
+				{
+					telemetry.lastAnnouncedLeader = telemetry.observedLeader;
+					telemetry.lastLeadChangeTime = now;
+					bSentEvent = true;
+				}
+			}
+
+			// Priority 7: Self (Neuro) marble milestones
+			const bool bSelfTookLead = snap.bSelfInRace && snap.bSelfAlive && snap.SelfRank == 1 && telemetry.lastSelfRank != 1;
+			const bool bSelfTop3 = snap.bSelfInRace && snap.bSelfAlive && snap.SelfRank > 0 && snap.SelfRank <= 3 &&
+				(telemetry.lastSelfRank == 0 || telemetry.lastSelfRank > 3);
+			if (!bSentEvent &&
+				snap.bSelfInRace &&
+				(bSelfJustFinished || bSelfJustEliminated || bSelfTookLead || bSelfTop3) &&
+				(bSelfJustFinished || bSelfJustEliminated ||
+				 telemetry.lastSelfContextTime == std::chrono::steady_clock::time_point{} ||
+				 (now - telemetry.lastSelfContextTime) >= std::chrono::seconds(8)))
+			{
+				std::string msg;
+				if (bSelfJustFinished)
+				{
+					msg = "Your marble crossed the finish line in #" + std::to_string(snap.SelfRank) + " place!";
+				}
+				else if (bSelfJustEliminated)
+				{
+					msg = "Your marble was eliminated! (" + std::to_string(snap.AliveCount) + " marbles still racing.)";
+				}
+				else if (bSelfTookLead)
+				{
+					msg = "Your marble just moved into 1st place!";
+				}
+				else
+				{
+					msg = "Your marble climbed into the Top 3 (currently #" + std::to_string(snap.SelfRank) + ")!";
+				}
+
+				const bool bLoudSelf = bSelfJustFinished || bSelfJustEliminated || bSelfTookLead;
+				if (EmitRaceContext(client, msg, !bLoudSelf, false, now))
+				{
+					telemetry.lastSelfContextTime = now;
+					bSentEvent = true;
+				}
+			}
+
+			// Priority 8: Close 1st/2nd battle
+			if (!bSentEvent &&
+				snap.FinishedCount == 0 &&
+				snap.TopRacers.size() >= 2 &&
+				snap.LeadGapMeters >= 0.0f &&
+				snap.LeadGapMeters <= 6.0f &&
+				(telemetry.lastBattleContextTime == std::chrono::steady_clock::time_point{} ||
+				 (now - telemetry.lastBattleContextTime) >= std::chrono::seconds(15)))
+			{
+				char msgBuf[256];
+				snprintf(msgBuf, sizeof(msgBuf),
+					"Close battle for 1st: %s leads %s by just %.1fm!",
+					snap.TopRacers[0].Name.c_str(),
+					snap.TopRacers[1].Name.c_str(),
+					snap.LeadGapMeters);
+				if (EmitRaceContext(client, std::string(msgBuf), true, false, now))
+				{
+					telemetry.lastBattleContextTime = now;
+					bSentEvent = true;
+				}
+			}
+
+			// Priority 9: Smart periodic situation digest (every >=14s, skipped if unchanged or recent event)
+			if (!bSentEvent &&
+				(telemetry.lastDigestSentTime == std::chrono::steady_clock::time_point{} ||
+				 (now - telemetry.lastDigestSentTime) >= std::chrono::seconds(14)) &&
+				(telemetry.lastContextSentTime == std::chrono::steady_clock::time_point{} ||
+				 (now - telemetry.lastContextSentTime) >= std::chrono::seconds(10)))
+			{
+				std::string signature;
+				std::string digest = BuildLiveRaceDigest(snap, newStory, newFeedItems, signature);
+				if (!digest.empty() && signature != telemetry.lastDigestSignature)
+				{
+					if (EmitRaceContext(client, digest, true, false, now))
+					{
+						telemetry.lastDigestSentTime = now;
+						telemetry.lastDigestSignature = std::move(signature);
+					}
+				}
+			}
+
+			telemetry.wasEndTimerActive = snap.bEndTimerActive;
+			telemetry.wasSelfInRace = snap.bSelfInRace;
+			telemetry.wasSelfAlive = snap.bSelfAlive;
+			if (snap.SelfRank > 0)
+			{
+				telemetry.lastSelfRank = snap.SelfRank;
 			}
 			break;
 		}
@@ -1734,15 +2342,22 @@ namespace Mode_Race
 			else if (raceFinishStep == 2 && now >= raceFinishStepTime)
 			{
 				std::string top10 = ProcessRaceResults(10);
+				LiveRaceSnapshot endSnap;
+				CollectLiveRaceSnapshot(state.ActiveCharacterName, endSnap);
 
-				std::string msg;
-				msg.append("The race has finished. Out of the ");
+				std::string msg = "The race";
+				if (endSnap.bValid && !endSnap.MapName.empty())
+				{
+					msg.append(" on ");
+					msg.append(endSnap.MapName);
+				}
+				msg.append(" has finished! Out of ");
 				msg.append(std::to_string(GetRaceTotalPlayerCount()));
-				msg.append(" players, only ");
+				msg.append(" players, ");
 				msg.append(std::to_string(GetRaceFinishedPlayerCount()));
-				msg.append(" players have finished, ");
+				msg.append(" finished and ");
 				msg.append(std::to_string(GetRaceDeadPlayerCount()));
-				msg.append(" have died. The top 10 finishers are:\n");
+				msg.append(" were eliminated. Top 10 results:\n");
 				msg.append(top10);
 				client.sendContext(msg, false);
 
