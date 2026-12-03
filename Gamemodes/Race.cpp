@@ -1146,7 +1146,6 @@ namespace Mode_Race
 					raceStartActionsReadyTime = now + std::chrono::seconds(11);
 					telemetry.nextTelemetrySampleTime = raceCommentaryReadyTime;
 					raceStartedActionsRegistered = false;
-					TurnCamera();
 					bSuccess = true;
 					resp = "I have started the race! Let's roll!";
 				}
@@ -1948,6 +1947,8 @@ namespace Mode_Race
 
 				client.sendRegisterActions(actionsToRegister);
 
+			    TurnCamera();
+			    
 				LiveRaceSnapshot openingSnap;
 				CollectLiveRaceSnapshot(state.ActiveCharacterName, openingSnap);
 				client.sendContext(BuildRaceOpeningBriefing(openingSnap), true);
