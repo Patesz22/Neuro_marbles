@@ -115,7 +115,7 @@
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(ProjectDir)Dependencies\OpenSSL\lib\VC\x64\MTd;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>libssl.lib;libcrypto.lib;ws2_32.lib;crypt32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>libssl.lib;libcrypto.lib;ws2_32.lib;crypt32.lib;bcrypt.lib;mfplat.lib;mfuuid.lib;ole32.lib;oleaut32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -135,12 +135,13 @@
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(ProjectDir)Dependencies\OpenSSL\lib\VC\x64\MD;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>libssl.lib;libcrypto.lib;ws2_32.lib;crypt32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>libssl.lib;libcrypto.lib;ws2_32.lib;crypt32.lib;bcrypt.lib;mfplat.lib;mfuuid.lib;ole32.lib;oleaut32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="Actions\Actions.cpp" />
     <ClCompile Include="Actions\Actions_Complex.cpp" />
+    <ClCompile Include="Audio\RadioPlayer.cpp" />
     <ClCompile Include="Config\NeuroConfig.cpp" />
     <ClCompile Include="Dependencies\OpenSSL\include\openssl\applink.c" />
     <ClCompile Include="FunctionHelpers\GameThreadHook.cpp" />
@@ -168,6 +169,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="Actions\Actions_Complex.h" />
+    <ClInclude Include="Audio\RadioPlayer.h" />
     <ClInclude Include="Config\NeuroConfig.h" />
     <ClInclude Include="Dependencies\OpenSSL\include\openssl\aes.h" />
     <ClInclude Include="Dependencies\OpenSSL\include\openssl\asn1.h" />

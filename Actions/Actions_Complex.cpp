@@ -1,4 +1,10 @@
 #include "Actions_Complex.h"
+#include "Audio/RadioPlayer.h"
+
+namespace Audio_Radio
+{
+	NeuroIXWebsocket::Action* actSetRadioStation = nullptr;
+}
 
 namespace Mode_Race
 {
@@ -223,6 +229,49 @@ namespace Mode_Race
                 )")
 			);
 		}
+
+		Audio_Radio::Initialize();
+		if (!Audio_Radio::actSetRadioStation && Audio_Radio::IsRadioFeatureEnabled())
+		{
+			const std::vector<std::string> choices = Audio_Radio::GetStationActionChoices();
+			std::string choicesSummary;
+			for (size_t i = 0; i < choices.size(); ++i)
+			{
+				if (i > 0)
+					choicesSummary += ", ";
+				choicesSummary += "'" + choices[i] + "'";
+			}
+
+			int radioCooldown = GetConfigInt("RadioCooldown", 15);
+			if (radioCooldown < 0)
+				radioCooldown = 0;
+
+			std::string radioDesc =
+				"Switch the background music to a configured online radio station or 'game_music' to restore the game's soundtrack. Options: " +
+				choicesSummary + ".";
+			if (radioCooldown > 0)
+			{
+				radioDesc += " Cooldown: " + std::to_string(radioCooldown) + "s.";
+			}
+
+			nlohmann::json radioSchema = {
+				{ "type", "object" },
+				{ "properties", {
+					{ "station", {
+						{ "type", "string" },
+						{ "description", "Radio station preset name to stream, or 'game_music' to restore the in-game soundtrack." },
+						{ "enum", choices }
+					}}
+				}},
+				{ "required", nlohmann::json::array({ "station" }) }
+			};
+
+			Audio_Radio::actSetRadioStation = new NeuroIXWebsocket::Action(
+				"set_radio_station",
+				radioDesc,
+				radioSchema
+			);
+		}
 	}
 
 	void FreeComplexActions()
@@ -279,6 +328,12 @@ namespace Mode_Race
 		{
 			delete actSetMarbleSize;
 			actSetMarbleSize = nullptr;
+		}
+
+		if (Audio_Radio::actSetRadioStation)
+		{
+			delete Audio_Radio::actSetRadioStation;
+			Audio_Radio::actSetRadioStation = nullptr;
 		}
 	}
 };

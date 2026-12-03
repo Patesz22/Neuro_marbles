@@ -18,3 +18,8 @@ namespace Mode_Race
 
 	void FreeComplexActions();
 };
+
+namespace Audio_Radio
+{
+	extern NeuroIXWebsocket::Action* actSetRadioStation;
+}

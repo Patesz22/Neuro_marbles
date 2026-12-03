@@ -1,4 +1,5 @@
 #include "NeuroMarblesClient.h"
+#include "Audio/RadioPlayer.h"
 #include "Gamemodes/Menu.h"
 #include "Gamemodes/GameModes.h"
 #include "Gamemodes/Race.h"
@@ -433,6 +434,72 @@ void NeuroMarbles::handleMessage(const NeuroIXWebsocket::NeuroResponse& response
 	else if ((actionName == "result_exit_race_menu" || actionName == "result_next_random_map") && currentState == STAGE_Race_Game_At_Results)
 	{
 		bQueueAction = true;
+	}
+	else if (actionName == "set_radio_station" &&
+		(currentState == STAGE_Gamemode_Select ||
+		 currentState == STAGE_Race_Map_Select ||
+		 currentState == STAGE_Race_Lobby_Start ||
+		 currentState == STAGE_Race_Game_Joining ||
+		 currentState == STAGE_Race_Game_Waiting ||
+		 currentState == STAGE_Race_Game_Started ||
+		 currentState == STAGE_Race_Game_At_Results))
+	{
+		if (!Audio_Radio::IsRadioFeatureEnabled())
+		{
+			resp = "Online radio is disabled or has no configured stations.";
+		}
+		else
+		{
+			nlohmann::json parsedData;
+			if (parseObjectData(parsedData) && parsedData.contains("station") && parsedData["station"].is_string())
+			{
+				const std::string requestedStation = parsedData["station"].get<std::string>();
+				std::string canonicalStation;
+				if (!Audio_Radio::IsValidStationChoice(requestedStation, canonicalStation))
+				{
+					const std::vector<std::string> choices = Audio_Radio::GetStationActionChoices();
+					std::string validList;
+					for (size_t i = 0; i < choices.size(); ++i)
+					{
+						if (i > 0)
+							validList += ", ";
+						validList += choices[i];
+					}
+					resp = "Invalid 'station'. Valid options: " + validList + ".";
+				}
+				else
+				{
+					std::lock_guard<std::mutex> cdLock(GetGlobalCooldownsMutex());
+					const long long currentTime = GetCurrentTimeMs();
+					const long long cooldownExpiry = GetGlobalCooldowns().contains("radio_cooldown")
+						? GetGlobalCooldowns()["radio_cooldown"].get<long long>()
+						: 0;
+
+					int cd = GetConfigInt("RadioCooldown", 15);
+					if (cd < 0)
+						cd = 0;
+
+					if (cd > 0 && currentTime < cooldownExpiry)
+					{
+						const long long remainingSeconds = remainingCooldownSeconds(cooldownExpiry, currentTime);
+						resp = "I can't do that right now! The radio command is on cooldown for another " +
+							std::to_string(remainingSeconds) + " seconds.";
+					}
+					else
+					{
+						if (cd > 0)
+						{
+							GetGlobalCooldowns()["radio_cooldown"] = currentTime + (static_cast<long long>(cd) * 1000);
+						}
+						bQueueAction = true;
+					}
+				}
+			}
+			else
+			{
+				resp = "The data format is incorrect. Please provide string 'station'.";
+			}
+		}
 	}
 	else
 	{

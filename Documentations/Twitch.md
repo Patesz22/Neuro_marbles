@@ -129,6 +129,11 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 | `result_next_random_map` | `8` | *(none)* | Starts another random race and advances to stage `4`. |
 | `result_exit_race_menu` | `8` | *(none)* | Returns to race map selection (`2`). |
 
+**Audio / Radio (Cross-Stage)**
+| Action | Stage | Parameters | Description |
+|---|---|---|---|
+| `set_radio_station` | `1`–`6`, `8` | `{"station": "<preset>\|game_music"}` | Switches background audio to a configured `RadioStations` preset (muting UE in-game music) or `"game_music"` to restore the game's soundtrack. Note: in stage `6`, enforces the 11-second race-start countdown guard. |
+
 **Examples:**
 ```text
 !#override_action click_welcome_continue
@@ -145,5 +150,7 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 !#override_action set_global_gravity {"amount":-100,"duration":3}
 !#override_action set_marble_mass {"username":"SomeViewer","amount":80}
 !#override_action set_marble_size {"username":"SomeViewer","amount":2.5}
+!#override_action set_radio_station {"station":"lofi"}
+!#override_action set_radio_station {"station":"game_music"}
 !#override_action result_next_random_map
 ```

@@ -1,5 +1,6 @@
 #pragma once
 #include "main.h" 
+#include "Audio/RadioPlayer.h"
 #include "Gamemodes/GameModes.h"
 #include "Twitch/Twitch.h"
 
@@ -34,6 +35,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 
 	LoadConfig();
 	Logger::Init();
+	Audio_Radio::Initialize();
 
 	Logger::Printf("==========================================\n");
 	Logger::Printf("     MARBLES ON STREAM - NEURO INTEGRATION\n");
@@ -94,6 +96,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 					bWasBotActiveInTick = false;
 					Mode_Race::CancelPendingRandomize(client, "The integration is currently paused.");
 					Mode_Race::CancelPendingExitToMenu(client, "The integration is currently paused.");
+					Audio_Radio::CancelPendingSwitch(client, "The integration is currently paused.");
 					PendingAction staleAction;
 					while (gameState.TryPopPendingAction(staleAction))
 					{
@@ -183,6 +186,12 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 				PendingAction action;
 				while (gameState.TryPopPendingAction(action))
 				{
+					if (action.ActionName == "set_radio_station")
+					{
+						Audio_Radio::HandleAction(client, gameState, action);
+						continue;
+					}
+
 					const ENeuroState currentState = gameState.CurrentState.load(std::memory_order_acquire);
 
 					if (IsMenuState(currentState))
@@ -205,6 +214,8 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 					{
 						Logger::Printf("[Neuro DEBUG] Waiting for Neuro at state: %d\n", static_cast<int>(currentState));
 					}
+
+					Audio_Radio::Tick(client, gameState);
 
 					if (IsMenuState(currentState))
 						Mode_Menu::ProcessIdle(client, gameState, searchTick);
@@ -271,11 +282,17 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 		Logger::Printf("Ejecting...\n");
 
 		bBotActive.store(false, std::memory_order_release);
+		Audio_Radio::BeginShutdown();
+		for (int i = 0; i < 15 && Audio_Radio::NeedsGameMusicRestore(); ++i)
+		{
+			Sleep(10);
+		}
 		GameThreadHook::UninstallAllHooks();
 		client.stop();
 		Twitch.Stop();
 	}
 
+	Audio_Radio::Shutdown();
 	Mode_Race::FreeComplexActions();
 	Logger::Shutdown();
 	if (fDummy) fclose(fDummy);

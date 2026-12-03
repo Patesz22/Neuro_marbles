@@ -3,6 +3,23 @@
 
 void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMarbles& client)
 {
+	auto appendRadioIfEnabled = [](std::vector<NeuroIXWebsocket::Action>& list)
+	{
+		if (Audio_Radio::actSetRadioStation)
+		{
+			list.push_back(*Audio_Radio::actSetRadioStation);
+		}
+	};
+
+	auto unregisterStageActions = [&](std::vector<std::string> names)
+	{
+		if (Audio_Radio::actSetRadioStation)
+		{
+			names.push_back("set_radio_station");
+		}
+		client.sendUnregisterActions(names);
+	};
+
 	switch (targetStage)
 	{
 	case STAGE_Welcome_Continue:
@@ -14,9 +31,15 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 
 	case STAGE_Gamemode_Select:
 		if (operation == EActionRegistry::Register)
-			client.sendRegisterActions({ Mode_Menu::actSelectRace }); // other gamemodes's actions here
+		{
+			std::vector<NeuroIXWebsocket::Action> actionsToRegister = { Mode_Menu::actSelectRace }; // other gamemodes's actions here
+			appendRadioIfEnabled(actionsToRegister);
+			client.sendRegisterActions(actionsToRegister);
+		}
 		else
-			client.sendUnregisterActions({ "select_race_mode" });
+		{
+			unregisterStageActions({ "select_race_mode" });
+		}
 		break;
 
 	case STAGE_Race_Map_Select:
@@ -35,20 +58,27 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 				{
 					actionsToRegister.push_back(*Mode_Race::actSelectCommunityMapIndex);
 				}
+				appendRadioIfEnabled(actionsToRegister);
 				client.sendRegisterActions(actionsToRegister);
 				Mode_Race::SetCommunitySearchActionsRegistered(true);
 				Mode_Race::SetCommunitySelectIndexActionRegistered(bSelectIndexReady);
 			}
 			else
 			{
-				client.sendRegisterActions({ Mode_Race::actRaceRandomMap, *Mode_Race::actSwitchRaceCategory, Mode_Race::actMenuGoBack });
+				std::vector<NeuroIXWebsocket::Action> actionsToRegister = {
+					Mode_Race::actRaceRandomMap,
+					*Mode_Race::actSwitchRaceCategory,
+					Mode_Race::actMenuGoBack
+				};
+				appendRadioIfEnabled(actionsToRegister);
+				client.sendRegisterActions(actionsToRegister);
 				Mode_Race::SetCommunitySearchActionsRegistered(false);
 				Mode_Race::SetCommunitySelectIndexActionRegistered(false);
 			}
 		}
 		else
 		{
-			client.sendUnregisterActions({ "randomize_race_map", "switch_race_category", "search_community_maps", "select_community_map_index", "select_community_map", "menu_go_back" });
+			unregisterStageActions({ "randomize_race_map", "switch_race_category", "search_community_maps", "select_community_map_index", "select_community_map", "menu_go_back" });
 			Mode_Race::SetCommunitySearchActionsRegistered(false);
 			Mode_Race::SetCommunitySelectIndexActionRegistered(false);
 		}
@@ -56,24 +86,40 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 
 	case STAGE_Race_Lobby_Start:
 		if (operation == EActionRegistry::Register)
-			client.sendRegisterActions({ Mode_Race::actRaceStartLobby, Mode_Race::actMenuGoBack });
+		{
+			std::vector<NeuroIXWebsocket::Action> actionsToRegister = { Mode_Race::actRaceStartLobby, Mode_Race::actMenuGoBack };
+			appendRadioIfEnabled(actionsToRegister);
+			client.sendRegisterActions(actionsToRegister);
+		}
 		else
-			client.sendUnregisterActions({ "race_start_lobby", "menu_go_back" });
+		{
+			unregisterStageActions({ "race_start_lobby", "menu_go_back" });
+		}
 		break;
 
 	case STAGE_Race_Game_Joining:
 		if (operation == EActionRegistry::Register)
-			client.sendRegisterActions({ Mode_Race::actRaceJoinGame });
+		{
+			std::vector<NeuroIXWebsocket::Action> actionsToRegister = { Mode_Race::actRaceJoinGame };
+			appendRadioIfEnabled(actionsToRegister);
+			client.sendRegisterActions(actionsToRegister);
+		}
 		else
-			client.sendUnregisterActions({ "race_join_game" });
+		{
+			unregisterStageActions({ "race_join_game" });
+		}
 		break;
 
 	case STAGE_Race_Game_Waiting:
 		if (operation == EActionRegistry::Register)
-			client.sendRegisterActions({ Mode_Race::actRaceStartGame, *Mode_Race::actRaceGetJoinedPlayers, *Mode_Race::actKickPlayer });
+		{
+			std::vector<NeuroIXWebsocket::Action> actionsToRegister = { Mode_Race::actRaceStartGame, *Mode_Race::actRaceGetJoinedPlayers, *Mode_Race::actKickPlayer };
+			appendRadioIfEnabled(actionsToRegister);
+			client.sendRegisterActions(actionsToRegister);
+		}
 		else
 		{
-			client.sendUnregisterActions({ "race_start_game", "get_joined_players", "kick_player" });
+			unregisterStageActions({ "race_start_game", "get_joined_players", "kick_player" });
 		}
 		break;
 
@@ -90,21 +136,28 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 				if (Mode_Race::actSetGlobalGravity) actionsToRegister.push_back(*Mode_Race::actSetGlobalGravity);
 				if (Mode_Race::actSetMarbleMass) actionsToRegister.push_back(*Mode_Race::actSetMarbleMass);
 				if (Mode_Race::actSetMarbleSize) actionsToRegister.push_back(*Mode_Race::actSetMarbleSize);
+				appendRadioIfEnabled(actionsToRegister);
 				client.sendRegisterActions(actionsToRegister);
 			}
 		}
 		else
 		{
-			client.sendUnregisterActions({ "race_focus_first_place", "race_focus_second_place", "race_focus_third_place", /*"rotate_cam",*/ "set_global_gravity", "set_marble_mass", "set_marble_size" });
+			unregisterStageActions({ "race_focus_first_place", "race_focus_second_place", "race_focus_third_place", /*"rotate_cam",*/ "set_global_gravity", "set_marble_mass", "set_marble_size" });
 			Mode_Race::SetRaceStartedActionsRegistered(false);
 		}
 		break;
 
 	case STAGE_Race_Game_At_Results:
 		if (operation == EActionRegistry::Register)
-			client.sendRegisterActions({ Mode_Race::actResultMainMenu, Mode_Race::actResultNextRandomMap });
+		{
+			std::vector<NeuroIXWebsocket::Action> actionsToRegister = { Mode_Race::actResultMainMenu, Mode_Race::actResultNextRandomMap };
+			appendRadioIfEnabled(actionsToRegister);
+			client.sendRegisterActions(actionsToRegister);
+		}
 		else
-			client.sendUnregisterActions({ "result_exit_race_menu", "result_next_random_map" });
+		{
+			unregisterStageActions({ "result_exit_race_menu", "result_next_random_map" });
+		}
 		break;
 	}
 }

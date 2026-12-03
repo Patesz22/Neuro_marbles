@@ -47,6 +47,17 @@ AdminUsers = patesz_3,vedal987
 # Comma-separated usernames protected from kick_player in addition to the active character & channel owner
 ProtectedUsers = vedal987
 
+### Online Radio Settings (Windows Media Foundation)
+# 1 = enabled (default), 0 = disabled
+RadioEnabled = 1
+# Playback volume for online radio streams (0.05 to 1.0)
+RadioVolume = 0.35
+# Cooldown in seconds between radio station switches (0 disables cooldown)
+RadioCooldown = 15
+# Comma-separated station presets in name|url format (direct HTTP/HTTPS audio streams such as MP3/AAC Icecast/Shoutcast; do not include '#' comments on URLs)
+# Example: RadioStations = lofi|https://example.com/lofi.mp3,synthwave|https://example.com/synthwave.aac
+RadioStations =
+
 ### Debug Options
 # 0 = disabled, bot starts active automatically (default); 1 = start paused with widget inspector on left-click (press NUM1 to toggle)
 DebugWidgetInspector = 0
