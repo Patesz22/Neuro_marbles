@@ -85,7 +85,7 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 > **Important notes:**
 > - With the exception of `menu_go_back`, the action must match the mod's current `ENeuroState` (use `!#override_state` first if needed).
 > - Because `!#override_action` queues directly for execution, it bypasses Neuro's WebSocket-layer cooldowns and `ProtectedUsers` checks.
-> - Focus actions (`race_focus_*`) and race modifier actions (`set_global_gravity`, `set_marble_mass`, `set_marble_size`) still enforce the 11-second race-start countdown guard.
+> - Focus actions (`race_focus_*`), camera distance (`set_camera_distance`), and race modifier actions (`set_global_gravity`, `set_marble_mass`, `set_marble_size`) still enforce the 11-second race-start countdown guard.
 
 **Use-case:**
 - Manually triggering menu progression, camera focus, marble modifiers, or player kicks on Neuro's behalf, or testing actions with custom JSON payloads from chat.
@@ -119,6 +119,7 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 | `race_focus_first_place` | `6` | *(none)* | Focuses camera on 1st place (available after the 11s start countdown). |
 | `race_focus_second_place` | `6` | *(none)* | Focuses camera on 2nd place (available after the 11s start countdown). |
 | `race_focus_third_place` | `6` | *(none)* | Focuses camera on 3rd place (available after the 11s start countdown). |
+| `set_camera_distance` | `6` | `{"distance": <number>}` | Sets the camera distance (`150`–`6000`, `1500` default) from the focused marble / free camera (available after the 11s start countdown). |
 | `set_global_gravity` | `6` | `{"amount": <number>, "duration": <int>}` | Changes global gravity (`-3920` default) for `duration` seconds (available after the 11s start countdown). |
 | `set_marble_mass` | `6` | `{"username": "<string>", "amount": <number>}` | Sets a marble's mass in kg (`37.88` default) for 15 seconds (available after the 11s start countdown). |
 | `set_marble_size` | `6` | `{"username": "<string>", "amount": <number>}` | Sets a marble's scale multiplier (`1.0` default) for 20 seconds (available after the 11s start countdown). |
@@ -147,6 +148,7 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 !#override_action get_joined_players {"amount":15}
 !#override_action kick_player {"username":"SomeViewer"}
 !#override_action race_focus_first_place
+!#override_action set_camera_distance {"distance":400}
 !#override_action set_global_gravity {"amount":-100,"duration":3}
 !#override_action set_marble_mass {"username":"SomeViewer","amount":80}
 !#override_action set_marble_size {"username":"SomeViewer","amount":2.5}

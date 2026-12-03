@@ -431,6 +431,49 @@ void NeuroMarbles::handleMessage(const NeuroIXWebsocket::NeuroResponse& response
 			resp = "The data format is incorrect. Please provide a string 'username' and numeric 'amount'.";
 		}
 	}
+	else if (actionName == "set_camera_distance" && currentState == STAGE_Race_Game_Started)
+	{
+		nlohmann::json parsedData;
+		if (parseObjectData(parsedData) && parsedData.contains("distance") && parsedData["distance"].is_number())
+		{
+			const double requestedDistance = parsedData["distance"].get<double>();
+			if (std::isfinite(requestedDistance) && requestedDistance >= 150.0 && requestedDistance <= 6000.0)
+			{
+				std::lock_guard<std::mutex> cdLock(GetGlobalCooldownsMutex());
+				const long long currentTime = GetCurrentTimeMs();
+				const long long cooldownExpiry = GetGlobalCooldowns().contains("camera_distance_cooldown")
+					? GetGlobalCooldowns()["camera_distance_cooldown"].get<long long>()
+					: 0;
+
+				int cd = GetConfigInt("CameraDistanceCooldown", 0);
+				if (cd < 0)
+					cd = 0;
+
+				if (cd > 0 && currentTime < cooldownExpiry)
+				{
+					const long long remainingSeconds = remainingCooldownSeconds(cooldownExpiry, currentTime);
+					resp = "I can't do that right now! The camera distance command is on cooldown for another " +
+						std::to_string(remainingSeconds) + " seconds.";
+				}
+				else
+				{
+					if (cd > 0)
+					{
+						GetGlobalCooldowns()["camera_distance_cooldown"] = currentTime + (static_cast<long long>(cd) * 1000);
+					}
+					bQueueAction = true;
+				}
+			}
+			else
+			{
+				resp = "Camera distance must be between 150 and 6000.";
+			}
+		}
+		else
+		{
+			resp = "The data format is incorrect. Please provide numeric 'distance'.";
+		}
+	}
 	else if ((actionName == "result_exit_race_menu" || actionName == "result_next_random_map") && currentState == STAGE_Race_Game_At_Results)
 	{
 		bQueueAction = true;

@@ -13,6 +13,7 @@ namespace Mode_Race
 	extern NeuroIXWebsocket::Action* actSetMarbleMass;
 	extern NeuroIXWebsocket::Action* actKickPlayer;
 	extern NeuroIXWebsocket::Action* actSetMarbleSize;
+	extern NeuroIXWebsocket::Action* actSetCameraDistance;
 
 	void InitComplexActions();
 

@@ -941,8 +941,21 @@ namespace Mode_Race
         }
     }
 
-    bool SetFocusCameraDistance(float distance)
+    SDK::AActor* GetCurrentCameraViewTarget()
     {
+        SDK::APlayerController* playerController = GetLocalPlayerController();
+        if (!MemoryHelpers::IsValidLiveUObject(playerController))
+            return nullptr;
+
+        SDK::AActor* viewTarget = playerController->GetViewTarget();
+        return MemoryHelpers::IsValidLiveUObject(viewTarget) ? viewTarget : nullptr;
+    }
+
+    bool SetFocusCameraDistance(float distance, std::string* outFocusedMarbleName)
+    {
+        if (outFocusedMarbleName)
+            outFocusedMarbleName->clear();
+
         bool bUpdated = false;
         SDK::APlayerController* playerController = GetLocalPlayerController();
         SDK::APlayerCameraManager* cameraManager = nullptr;
@@ -990,16 +1003,39 @@ namespace Mode_Race
         if (MemoryHelpers::IsValidLiveUObject(playerController))
         {
             SDK::AActor* viewTarget = playerController->GetViewTarget();
-            SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
-            if (marbleClass &&
-                MemoryHelpers::IsValidLiveUObject(viewTarget) &&
-                viewTarget->IsA(marbleClass))
+            if (MemoryHelpers::IsValidLiveUObject(viewTarget))
             {
-                auto* marble = static_cast<SDK::AMarble*>(viewTarget);
-                if (MemoryHelpers::IsValidLiveUObject(marble->_CameraBoom))
+                SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
+                SDK::UClass* followCamClass = SDK::AFollowCamera::StaticClass();
+                if (marbleClass && viewTarget->IsA(marbleClass))
                 {
-                    marble->_CameraBoom->TargetArmLength = distance;
-                    bUpdated = true;
+                    auto* marble = static_cast<SDK::AMarble*>(viewTarget);
+                    if (MemoryHelpers::IsValidLiveUObject(marble->_CameraBoom))
+                    {
+                        if (marble->_MinTargetArmLength > 0.0f && distance < marble->_MinTargetArmLength)
+                        {
+                            marble->_MinTargetArmLength = distance;
+                        }
+                        if (marble->_MaxTargetArmLength > 0.0f && distance > marble->_MaxTargetArmLength)
+                        {
+                            marble->_MaxTargetArmLength = distance;
+                        }
+                        marble->_CameraBoom->TargetArmLength = distance;
+                        bUpdated = true;
+                    }
+                    if (outFocusedMarbleName)
+                    {
+                        *outFocusedMarbleName = ExtractMarbleNameUtf8(marble);
+                    }
+                }
+                else if (followCamClass && viewTarget->IsA(followCamClass))
+                {
+                    auto* followCam = static_cast<SDK::AFollowCamera*>(viewTarget);
+                    if (MemoryHelpers::IsValidLiveUObject(followCam->CameraBoom))
+                    {
+                        followCam->CameraBoom->TargetArmLength = distance;
+                        bUpdated = true;
+                    }
                 }
             }
         }

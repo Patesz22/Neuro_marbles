@@ -17,6 +17,7 @@ namespace Mode_Race
 	NeuroIXWebsocket::Action* actSetMarbleMass = nullptr;
 	NeuroIXWebsocket::Action* actKickPlayer = nullptr;
 	NeuroIXWebsocket::Action* actSetMarbleSize = nullptr;
+	NeuroIXWebsocket::Action* actSetCameraDistance = nullptr;
 
 	void InitComplexActions()
 	{
@@ -230,6 +231,39 @@ namespace Mode_Race
 			);
 		}
 
+		if (!actSetCameraDistance)
+		{
+			int cameraCooldown = GetConfigInt("CameraDistanceCooldown", 0);
+			if (cameraCooldown < 0)
+				cameraCooldown = 0;
+
+			std::string cameraDesc =
+				"Changes the camera distance from the marble (and free camera) in Unreal units. Default focus distance is 1500. Smaller values zoom closer (200-500 for close-up), larger values zoom out (3000-6000 for wide view). Range: 150 to 6000.";
+			if (cameraCooldown > 0)
+			{
+				cameraDesc += " Cooldown: " + std::to_string(cameraCooldown) + "s.";
+			}
+
+			actSetCameraDistance = new NeuroIXWebsocket::Action(
+				"set_camera_distance",
+				cameraDesc,
+				nlohmann::json::parse(R"(
+                {
+                    "type": "object",
+                    "properties": {
+                        "distance": {
+                            "type": "number",
+                            "description": "Camera distance in Unreal units (150 = very close-up, 1500 = default marble follow distance, 4500 = wide overhead view).",
+                            "minimum": 150,
+                            "maximum": 6000
+                        }
+                    },
+                    "required": ["distance"]
+                }
+                )")
+			);
+		}
+
 		Audio_Radio::Initialize();
 		if (!Audio_Radio::actSetRadioStation && Audio_Radio::IsRadioFeatureEnabled())
 		{
@@ -328,6 +362,12 @@ namespace Mode_Race
 		{
 			delete actSetMarbleSize;
 			actSetMarbleSize = nullptr;
+		}
+
+		if (actSetCameraDistance)
+		{
+			delete actSetCameraDistance;
+			actSetCameraDistance = nullptr;
 		}
 
 		if (Audio_Radio::actSetRadioStation)

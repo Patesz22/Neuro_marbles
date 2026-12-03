@@ -39,6 +39,7 @@ namespace Mode_Race
     extern NeuroIXWebsocket::Action* actSetMarbleMass;
     extern NeuroIXWebsocket::Action* actKickPlayer;
     extern NeuroIXWebsocket::Action* actSetMarbleSize;
+    extern NeuroIXWebsocket::Action* actSetCameraDistance;
 
     void ProcessAction(NeuroMarbles& client, MarblesGameState& state, const PendingAction& action);
     void ProcessIdle(NeuroMarbles& client, MarblesGameState& state, int searchTick);

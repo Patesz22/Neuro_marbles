@@ -136,13 +136,14 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 				if (Mode_Race::actSetGlobalGravity) actionsToRegister.push_back(*Mode_Race::actSetGlobalGravity);
 				if (Mode_Race::actSetMarbleMass) actionsToRegister.push_back(*Mode_Race::actSetMarbleMass);
 				if (Mode_Race::actSetMarbleSize) actionsToRegister.push_back(*Mode_Race::actSetMarbleSize);
+				if (Mode_Race::actSetCameraDistance) actionsToRegister.push_back(*Mode_Race::actSetCameraDistance);
 				appendRadioIfEnabled(actionsToRegister);
 				client.sendRegisterActions(actionsToRegister);
 			}
 		}
 		else
 		{
-			unregisterStageActions({ "race_focus_first_place", "race_focus_second_place", "race_focus_third_place", /*"rotate_cam",*/ "set_global_gravity", "set_marble_mass", "set_marble_size" });
+			unregisterStageActions({ "race_focus_first_place", "race_focus_second_place", "race_focus_third_place", /*"rotate_cam",*/ "set_global_gravity", "set_marble_mass", "set_marble_size", "set_camera_distance" });
 			Mode_Race::SetRaceStartedActionsRegistered(false);
 		}
 		break;

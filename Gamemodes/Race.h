@@ -91,7 +91,8 @@ namespace Mode_Race
 	std::string GetFirstPlaceFinishedPlayer();
 
 	void TurnCamera();
-	bool SetFocusCameraDistance(float distance);
+	bool SetFocusCameraDistance(float distance, std::string* outFocusedMarbleName = nullptr);
+	SDK::AActor* GetCurrentCameraViewTarget();
 
 	SDK::AMarbleRaceGameMode* GetMarbleGameMode();
 	bool IsRaceJoinable();

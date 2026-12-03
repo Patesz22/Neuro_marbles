@@ -5,6 +5,7 @@
 #include "Race.h"
 #include "misc.h"
 #include <cctype>
+#include <cmath>
 
 extern ENeuroState lastState;
 
@@ -125,6 +126,12 @@ namespace Mode_Race
 	static std::chrono::steady_clock::time_point pendingExitNextPollTime{};
 	static std::chrono::steady_clock::time_point pendingExitDeadline{};
 	static std::chrono::steady_clock::time_point pendingFocusCameraDistanceApplyUntil{};
+	static constexpr float kDefaultRaceCameraDistance = 1500.0f;
+	static constexpr float kMinRaceCameraDistance = 150.0f;
+	static constexpr float kMaxRaceCameraDistance = 6000.0f;
+	static float desiredRaceCameraDistance = kDefaultRaceCameraDistance;
+	static bool bCustomCameraDistanceActive = false;
+	static SDK::AActor* lastCameraDistanceViewTarget = nullptr;
 
 	bool AreRaceStartedActionsReady()
 	{
@@ -471,6 +478,9 @@ namespace Mode_Race
 		pendingExitNextPollTime = {};
 		pendingExitDeadline = {};
 		pendingFocusCameraDistanceApplyUntil = {};
+		desiredRaceCameraDistance = kDefaultRaceCameraDistance;
+		bCustomCameraDistanceActive = false;
+		lastCameraDistanceViewTarget = nullptr;
 		state.ActiveMassModifiers.clear();
 		state.ActiveSizeModifiers.clear();
 		state.IsGravityModified = false;
@@ -1142,6 +1152,10 @@ namespace Mode_Race
 					const auto now = std::chrono::steady_clock::now();
 					state.CurrentState.store(STAGE_Race_Game_Started, std::memory_order_release);
 					telemetry.ResetLiveRace();
+					desiredRaceCameraDistance = kDefaultRaceCameraDistance;
+					bCustomCameraDistanceActive = false;
+					lastCameraDistanceViewTarget = nullptr;
+					pendingFocusCameraDistanceApplyUntil = {};
 					raceCommentaryReadyTime = now + std::chrono::seconds(10);
 					raceStartActionsReadyTime = now + std::chrono::seconds(11);
 					telemetry.nextTelemetrySampleTime = raceCommentaryReadyTime;
@@ -1290,11 +1304,101 @@ namespace Mode_Race
 				}
 
 				PressKey(focusKey);
-				SetFocusCameraDistance(1500.0f);
+				lastCameraDistanceViewTarget = nullptr;
+				SetFocusCameraDistance(desiredRaceCameraDistance);
 				pendingFocusCameraDistanceApplyUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
 
 				bSuccess = true;
 				resp = GetPositionFocusSummary(focusPosition);
+			}
+			else if (action.ActionName == "set_camera_distance")
+			{
+				if (!raceStartedActionsRegistered)
+				{
+					if (action.HasNeuroResponse)
+						ClearCooldown("camera_distance_cooldown");
+					resp = formatRaceStartWaitMsg("changing the camera distance");
+					break;
+				}
+
+				try
+				{
+					nlohmann::json parsedData = nlohmann::json::parse(action.RawData);
+					if (parsedData.is_string())
+					{
+						parsedData = nlohmann::json::parse(parsedData.get<std::string>());
+					}
+
+					if (!parsedData.is_object() || !parsedData.contains("distance") || !parsedData["distance"].is_number())
+					{
+						if (action.HasNeuroResponse)
+							ClearCooldown("camera_distance_cooldown");
+						resp = "The data format is incorrect. Please provide numeric 'distance'.";
+						break;
+					}
+
+					const double requestedDistance = parsedData["distance"].get<double>();
+					if (!std::isfinite(requestedDistance) ||
+						requestedDistance < static_cast<double>(kMinRaceCameraDistance) ||
+						requestedDistance > static_cast<double>(kMaxRaceCameraDistance))
+					{
+						if (action.HasNeuroResponse)
+							ClearCooldown("camera_distance_cooldown");
+						resp = "Camera distance must be between 150 and 6000.";
+						break;
+					}
+
+					const float clampedDistance = static_cast<float>(requestedDistance);
+					desiredRaceCameraDistance = clampedDistance;
+					bCustomCameraDistanceActive = true;
+					lastCameraDistanceViewTarget = nullptr;
+
+					std::string focusedMarbleName;
+					const bool bApplied = SetFocusCameraDistance(desiredRaceCameraDistance, &focusedMarbleName);
+					if (bApplied)
+					{
+						lastCameraDistanceViewTarget = GetCurrentCameraViewTarget();
+						pendingFocusCameraDistanceApplyUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+
+						char distBuf[32];
+						const double rounded = std::round(requestedDistance);
+						if (std::fabs(requestedDistance - rounded) < 0.05)
+							snprintf(distBuf, sizeof(distBuf), "%.0f", rounded);
+						else
+							snprintf(distBuf, sizeof(distBuf), "%.1f", requestedDistance);
+
+						if (focusedMarbleName.empty())
+						{
+							focusedMarbleName = GetSpectatedPlayerName();
+						}
+
+						bSuccess = true;
+						if (!focusedMarbleName.empty())
+						{
+							resp = std::string("Set camera distance to ") + distBuf + " on " + focusedMarbleName + "'s marble.";
+						}
+						else
+						{
+							resp = std::string("Set camera distance to ") + distBuf +
+								" (free camera updated; will also apply when focusing a marble).";
+						}
+						Logger::Printf("[Action]: Set camera distance to %s (target=%s)\n",
+							distBuf, focusedMarbleName.empty() ? "<free/auto>" : focusedMarbleName.c_str());
+					}
+					else
+					{
+						if (action.HasNeuroResponse)
+							ClearCooldown("camera_distance_cooldown");
+						resp = "Could not find an active camera to adjust.";
+					}
+				}
+				catch (const std::exception& e)
+				{
+					if (action.HasNeuroResponse)
+						ClearCooldown("camera_distance_cooldown");
+					Logger::Printf("[DEBUG] JSON Parse Error in set_camera_distance execution: %s\n", e.what());
+					resp = "Failed to parse set_camera_distance arguments.";
+				}
 			}
 			else if (action.ActionName == "set_global_gravity")
 			{
@@ -1919,9 +2023,20 @@ namespace Mode_Race
 		case STAGE_Race_Game_Started:
 		{
 			const auto now = std::chrono::steady_clock::now();
+			if (bCustomCameraDistanceActive)
+			{
+				SDK::AActor* currentViewTarget = GetCurrentCameraViewTarget();
+				if (currentViewTarget && currentViewTarget != lastCameraDistanceViewTarget)
+				{
+					lastCameraDistanceViewTarget = currentViewTarget;
+					SetFocusCameraDistance(desiredRaceCameraDistance);
+					pendingFocusCameraDistanceApplyUntil = now + std::chrono::milliseconds(250);
+				}
+			}
+
 			if (pendingFocusCameraDistanceApplyUntil != std::chrono::steady_clock::time_point{})
 			{
-				SetFocusCameraDistance(1500.0f);
+				SetFocusCameraDistance(desiredRaceCameraDistance);
 				if (now >= pendingFocusCameraDistanceApplyUntil)
 				{
 					pendingFocusCameraDistanceApplyUntil = {};
@@ -1943,6 +2058,7 @@ namespace Mode_Race
 				if (actSetGlobalGravity) actionsToRegister.push_back(*actSetGlobalGravity);
 				if (actSetMarbleMass) actionsToRegister.push_back(*actSetMarbleMass);
 				if (actSetMarbleSize) actionsToRegister.push_back(*actSetMarbleSize);
+				if (actSetCameraDistance) actionsToRegister.push_back(*actSetCameraDistance);
 				if (Audio_Radio::actSetRadioStation) actionsToRegister.push_back(*Audio_Radio::actSetRadioStation);
 
 				client.sendRegisterActions(actionsToRegister);
