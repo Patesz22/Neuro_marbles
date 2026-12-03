@@ -4,6 +4,7 @@
 #include <ixwebsocket/IXWebSocket.h>
 
 #include <string>
+#include <string_view>
 #include <vector>
 #include <iostream>
 #include <algorithm>
@@ -19,18 +20,19 @@ class TwitchChatClient
 private:
     ix::WebSocket m_webSocket;
     std::string m_channel;
+    std::vector<std::string> m_adminUsers;
     std::atomic<bool> m_started{ false };
 
-    static std::string TrimWhitespace(const std::string& input)
+    static std::string_view TrimWhitespaceView(std::string_view input)
     {
         const size_t first = input.find_first_not_of(" \t\r\n");
-        if (first == std::string::npos)
-            return "";
+        if (first == std::string_view::npos)
+            return {};
         const size_t last = input.find_last_not_of(" \t\r\n");
         return input.substr(first, last - first + 1);
     }
 
-    static bool EqualsIgnoreCase(const std::string& a, const std::string& b)
+    static bool EqualsIgnoreCase(std::string_view a, std::string_view b)
     {
         if (a.size() != b.size())
             return false;
@@ -42,44 +44,43 @@ private:
         return true;
     }
 
-    static std::string NormalizeChannel(const std::string& channel)
+    static std::string NormalizeChannel(std::string_view channel)
     {
-        std::string normalized = TrimWhitespace(channel);
-        while (!normalized.empty() && normalized.front() == '#')
+        std::string_view trimmed = TrimWhitespaceView(channel);
+        while (!trimmed.empty() && trimmed.front() == '#')
         {
-            normalized.erase(normalized.begin());
+            trimmed.remove_prefix(1);
         }
+        std::string normalized(trimmed);
         std::transform(normalized.begin(), normalized.end(), normalized.begin(),
             [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
         return normalized;
     }
 
-    static std::string SanitizeInput(const std::string& input)
+    static std::string SanitizeInput(std::string_view input)
     {
-        std::string safe_str = input;
+        std::string safe_str;
+        safe_str.reserve((std::min)(input.size(), static_cast<size_t>(64)));
 
-        // Erase anything that is NOT a letter, number, or underscore
-        safe_str.erase(std::remove_if(safe_str.begin(), safe_str.end(), [](unsigned char c)
-            {
-                return !std::isalnum(c) && c != '_';
-            }), safe_str.end());
-
-        // Limit the maximum length to prevent memory exhaustion
-        if (safe_str.length() > 64)
+        for (unsigned char c : input)
         {
-            safe_str = safe_str.substr(0, 64);
+            if (std::isalnum(c) || c == '_')
+            {
+                safe_str.push_back(static_cast<char>(c));
+                if (safe_str.size() >= 64)
+                    break;
+            }
         }
 
         return safe_str;
     }
 
-    static bool IsAuthorizedAdmin(const std::string& sender)
+    bool IsAuthorizedAdmin(std::string_view sender) const
     {
-        if (sender.empty())
+        if (sender.empty() || m_adminUsers.empty())
             return false;
 
-        const std::vector<std::string> allowedUsers = GetConfigStringList("AdminUsers", "");
-        for (const auto& allowed : allowedUsers)
+        for (const auto& allowed : m_adminUsers)
         {
             if (EqualsIgnoreCase(allowed, sender))
                 return true;
@@ -87,25 +88,33 @@ private:
         return false;
     }
 
-    void HandleIrcLine(const std::string& line)
+    void HandleIrcLine(std::string_view line)
     {
         if (line.empty())
             return;
 
         // Handle Twitch Keep-Alive PINGs
-        if (line.rfind("PING", 0) == 0)
+        if (line.starts_with("PING"))
         {
-            const std::string pongPayload = (line.size() > 5) ? line.substr(5) : ":tmi.twitch.tv";
-            m_webSocket.sendText("PONG " + pongPayload + "\r\n");
+            const std::string_view pongPayload = (line.size() > 5) ? line.substr(5) : std::string_view(":tmi.twitch.tv");
+            std::string pongMsg;
+            pongMsg.reserve(7 + pongPayload.size());
+            pongMsg.append("PONG ");
+            pongMsg.append(pongPayload);
+            pongMsg.append("\r\n");
+            m_webSocket.sendText(pongMsg);
             return;
         }
 
+        if (m_adminUsers.empty())
+            return;
+
         // Skip optional IRCv3 tags (@key=val;... )
         size_t prefixStart = 0;
-        if (line[0] == '@')
+        if (line.front() == '@')
         {
             const size_t tagEnd = line.find(' ');
-            if (tagEnd == std::string::npos)
+            if (tagEnd == std::string_view::npos)
                 return;
             prefixStart = tagEnd + 1;
         }
@@ -114,63 +123,68 @@ private:
             return;
 
         const size_t prefixSpace = line.find(' ', prefixStart);
-        if (prefixSpace == std::string::npos)
+        if (prefixSpace == std::string_view::npos)
             return;
 
         // Format: :username!username@username.tmi.twitch.tv PRIVMSG #channel :text
-        std::string sender;
+        const size_t msgStart = line.find(" PRIVMSG #", prefixSpace);
+        if (msgStart == std::string_view::npos)
+            return;
+
+        const size_t textStart = line.find(" :", msgStart);
+        if (textStart == std::string_view::npos)
+            return;
+
+        // Fast-path exit: skip normal chat traffic with zero heap allocations or admin lookups
+        const std::string_view text = TrimWhitespaceView(line.substr(textStart + 2));
+        if (!text.starts_with("!#override_"))
+            return;
+
+        std::string_view sender;
         const size_t exclaimPos = line.find('!', prefixStart + 1);
-        if (exclaimPos != std::string::npos && exclaimPos < prefixSpace)
+        if (exclaimPos != std::string_view::npos && exclaimPos < prefixSpace)
         {
             sender = line.substr(prefixStart + 1, exclaimPos - (prefixStart + 1));
         }
 
-        const size_t msgStart = line.find("PRIVMSG #", prefixSpace);
-        if (msgStart == std::string::npos)
-            return;
-
-        const size_t textStart = line.find(" :", msgStart);
-        if (textStart == std::string::npos)
-            return;
-
         if (!IsAuthorizedAdmin(sender))
             return;
 
-        const std::string text = TrimWhitespace(line.substr(textStart + 2));
-        if (text.rfind("!#override_state ", 0) == 0)
+        const std::string senderStr(sender);
+        if (text.starts_with("!#override_state "))
         {
             const std::string safeState = SanitizeInput(text.substr(17));
             if (!safeState.empty())
             {
-                std::cout << "[Twitch] Incoming !#override_state from " << sender << std::endl;
+                std::cout << "[Twitch] Incoming !#override_state from " << senderStr << std::endl;
                 PushOverride("STATE", safeState);
             }
         }
-        else if (text.rfind("!#override_button ", 0) == 0)
+        else if (text.starts_with("!#override_button "))
         {
             const std::string safeButton = SanitizeInput(text.substr(18));
             if (!safeButton.empty())
             {
-                std::cout << "[Twitch] Incoming !#override_button from " << sender << std::endl;
+                std::cout << "[Twitch] Incoming !#override_button from " << senderStr << std::endl;
                 PushOverride("BUTTON", safeButton);
             }
         }
-        else if (text.rfind("!#override_action ", 0) == 0)
+        else if (text.starts_with("!#override_action "))
         {
-            const std::string rawArgs = TrimWhitespace(text.substr(18));
+            const std::string_view rawArgs = TrimWhitespaceView(text.substr(18));
             if (rawArgs.empty())
                 return;
 
             const size_t spacePos = rawArgs.find_first_of(" \t");
-            const std::string actionToken = (spacePos == std::string::npos) ? rawArgs : rawArgs.substr(0, spacePos);
+            const std::string_view actionToken = (spacePos == std::string_view::npos) ? rawArgs : rawArgs.substr(0, spacePos);
             const std::string safeActionName = SanitizeInput(actionToken);
             if (safeActionName.empty())
                 return;
 
             std::string validatedJsonArgs;
-            if (spacePos != std::string::npos)
+            if (spacePos != std::string_view::npos)
             {
-                std::string jsonPart = TrimWhitespace(rawArgs.substr(spacePos + 1));
+                const std::string_view jsonPart = TrimWhitespaceView(rawArgs.substr(spacePos + 1));
                 if (!jsonPart.empty())
                 {
                     if (jsonPart.size() > 512)
@@ -180,7 +194,7 @@ private:
                     }
                     try
                     {
-                        nlohmann::json parsed = nlohmann::json::parse(jsonPart);
+                        nlohmann::json parsed = nlohmann::json::parse(jsonPart.begin(), jsonPart.end());
                         if (!parsed.is_object())
                         {
                             std::cout << "[Twitch] Ignoring !#override_action: JSON arguments must be an object." << std::endl;
@@ -196,13 +210,14 @@ private:
                 }
             }
 
-            std::cout << "[Twitch] Incoming !#override_action from " << sender << ": " << safeActionName << std::endl;
+            std::cout << "[Twitch] Incoming !#override_action from " << senderStr << ": " << safeActionName << std::endl;
             PushOverride("ACTION", safeActionName, validatedJsonArgs);
         }
     }
 
     void SetupCallbacks()
     {
+        // Executed on IXWebSocket's dedicated background thread (separate from MainThread & UE GameThread).
         m_webSocket.setOnMessageCallback([this](const ix::WebSocketMessagePtr& msg)
             {
                 if (msg->type == ix::WebSocketMessageType::Open)
@@ -224,18 +239,18 @@ private:
                 }
                 else if (msg->type == ix::WebSocketMessageType::Message)
                 {
-                    const std::string& payload = msg->str;
+                    const std::string_view payload(msg->str);
                     size_t start = 0;
                     while (start < payload.size())
                     {
                         const size_t end = payload.find('\n', start);
-                        std::string line = (end == std::string::npos)
+                        std::string_view line = (end == std::string_view::npos)
                             ? payload.substr(start)
                             : payload.substr(start, end - start);
-                        start = (end == std::string::npos) ? payload.size() : end + 1;
+                        start = (end == std::string_view::npos) ? payload.size() : end + 1;
 
                         if (!line.empty() && line.back() == '\r')
-                            line.pop_back();
+                            line.remove_suffix(1);
 
                         HandleIrcLine(line);
                     }
@@ -255,6 +270,9 @@ public:
             std::cout << "[Twitch] Channel name is empty; Twitch IRC client not started." << std::endl;
             return;
         }
+
+        // Cache AdminUsers once at startup so incoming chat messages never parse config.txt per message.
+        m_adminUsers = GetConfigStringList("AdminUsers", "");
 
         // Initialize Windows networking systems for IXWebSocket
         ix::initNetSystem();
