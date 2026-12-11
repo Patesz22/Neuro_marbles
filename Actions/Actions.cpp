@@ -100,13 +100,17 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 	case STAGE_Race_Game_Joining:
 		if (operation == EActionRegistry::Register)
 		{
-			std::vector<NeuroIXWebsocket::Action> actionsToRegister = { Mode_Race::actRaceJoinGame };
-			appendRadioIfEnabled(actionsToRegister);
-			client.sendRegisterActions(actionsToRegister);
+			if (Mode_Race::AreRaceJoinActionsReady())
+			{
+				std::vector<NeuroIXWebsocket::Action> actionsToRegister = { Mode_Race::actRaceJoinGame };
+				appendRadioIfEnabled(actionsToRegister);
+				client.sendRegisterActions(actionsToRegister);
+			}
 		}
 		else
 		{
 			unregisterStageActions({ "race_join_game" });
+			Mode_Race::SetRaceJoinActionsRegistered(false);
 		}
 		break;
 
@@ -151,9 +155,12 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 	case STAGE_Race_Game_At_Results:
 		if (operation == EActionRegistry::Register)
 		{
-			std::vector<NeuroIXWebsocket::Action> actionsToRegister = { Mode_Race::actResultMainMenu, Mode_Race::actResultNextRandomMap };
-			appendRadioIfEnabled(actionsToRegister);
-			client.sendRegisterActions(actionsToRegister);
+			if (!Mode_Race::IsExitToMenuPending())
+			{
+				std::vector<NeuroIXWebsocket::Action> actionsToRegister = { Mode_Race::actResultMainMenu, Mode_Race::actResultNextRandomMap };
+				appendRadioIfEnabled(actionsToRegister);
+				client.sendRegisterActions(actionsToRegister);
+			}
 		}
 		else
 		{

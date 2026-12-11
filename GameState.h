@@ -64,6 +64,7 @@ class MarblesGameState
 public:
 	std::atomic<ENeuroState> CurrentState{ STAGE_Welcome_Continue };
 	std::atomic<bool> bReregisterAllRequested{ false };
+	std::atomic<bool> bIsLoadingScreen{ false };
 	bool successfulLastAction = false;
 
 	// Only accessed on the GameThread

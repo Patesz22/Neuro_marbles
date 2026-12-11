@@ -59,6 +59,12 @@ void NeuroMarbles::handleMessage(const NeuroIXWebsocket::NeuroResponse& response
 		return;
 	}
 
+	if (state.bIsLoadingScreen.load(std::memory_order_acquire))
+	{
+		sendActionResult(response, false, "The game is currently on a loading screen. Please wait a few seconds.");
+		return;
+	}
+
 	const std::string raw_data = response.getData();
 	const ENeuroState currentState = state.CurrentState.load(std::memory_order_acquire);
 

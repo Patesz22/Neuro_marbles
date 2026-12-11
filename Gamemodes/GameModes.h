@@ -45,6 +45,9 @@ namespace Mode_Race
     void ProcessIdle(NeuroMarbles& client, MarblesGameState& state, int searchTick);
     void CancelPendingRandomize(NeuroMarbles& client, const std::string& reason);
     void CancelPendingExitToMenu(NeuroMarbles& client, const std::string& reason);
+    bool IsExitToMenuPending();
+    bool AreRaceJoinActionsReady();
+    void SetRaceJoinActionsRegistered(bool bRegistered);
     bool AreRaceStartedActionsReady();
     void SetRaceStartedActionsRegistered(bool bRegistered);
     bool AreCommunitySearchActionsReady();

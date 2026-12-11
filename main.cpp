@@ -94,6 +94,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 				if (!bBotActive.load(std::memory_order_acquire))
 				{
 					bWasBotActiveInTick = false;
+					gameState.bIsLoadingScreen.store(false, std::memory_order_release);
 					Mode_Race::CancelPendingRandomize(client, "The integration is currently paused.");
 					Mode_Race::CancelPendingExitToMenu(client, "The integration is currently paused.");
 					Audio_Radio::CancelPendingSwitch(client, "The integration is currently paused.");

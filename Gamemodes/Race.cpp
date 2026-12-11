@@ -121,10 +121,16 @@ namespace Mode_Race
 	static std::string pendingSearchQuery;
 
 	static bool pendingExitToMenu = false;
+	static bool pendingExitResultsUnregistered = false;
 	static PendingAction pendingExitAction{};
 	static std::chrono::steady_clock::time_point pendingExitMinWaitTime{};
 	static std::chrono::steady_clock::time_point pendingExitNextPollTime{};
+	static std::chrono::steady_clock::time_point pendingExitDetectedMenuTime{};
 	static std::chrono::steady_clock::time_point pendingExitDeadline{};
+	static std::chrono::steady_clock::time_point raceJoinLoadingWaitUntil{};
+	static std::chrono::steady_clock::time_point raceJoinableDetectedTime{};
+	static bool raceJoinActionsRegistered = false;
+	static constexpr auto kPostLoadActionDelay = std::chrono::seconds(5);
 	static std::chrono::steady_clock::time_point pendingFocusCameraDistanceApplyUntil{};
 	static constexpr float kDefaultRaceCameraDistance = 1500.0f;
 	static constexpr float kMinRaceCameraDistance = 150.0f;
@@ -132,6 +138,21 @@ namespace Mode_Race
 	static float desiredRaceCameraDistance = kDefaultRaceCameraDistance;
 	static bool bCustomCameraDistanceActive = false;
 	static SDK::AActor* lastCameraDistanceViewTarget = nullptr;
+
+	bool IsExitToMenuPending()
+	{
+		return pendingExitToMenu;
+	}
+
+	bool AreRaceJoinActionsReady()
+	{
+		return raceJoinActionsRegistered;
+	}
+
+	void SetRaceJoinActionsRegistered(bool bRegistered)
+	{
+		raceJoinActionsRegistered = bRegistered;
+	}
 
 	bool AreRaceStartedActionsReady()
 	{
@@ -436,9 +457,11 @@ namespace Mode_Race
 
 		PendingAction stale = std::move(pendingExitAction);
 		pendingExitToMenu = false;
+		pendingExitResultsUnregistered = false;
 		pendingExitAction = {};
 		pendingExitMinWaitTime = {};
 		pendingExitNextPollTime = {};
+		pendingExitDetectedMenuTime = {};
 		pendingExitDeadline = {};
 
 		if (stale.HasNeuroResponse)
@@ -459,6 +482,9 @@ namespace Mode_Race
 		raceCommentaryReadyTime = {};
 		raceStartActionsReadyTime = {};
 		raceStartedActionsRegistered = false;
+		raceJoinLoadingWaitUntil = {};
+		raceJoinableDetectedTime = {};
+		raceJoinActionsRegistered = false;
 		communitySearchActionsRegistered = false;
 		communitySelectIndexActionRegistered = false;
 		hasPerformedCommunitySearch = false;
@@ -473,10 +499,13 @@ namespace Mode_Race
 		pendingSearchQuery.clear();
 		Mode_Menu::ClearCommunityMapFilter();
 		pendingExitToMenu = false;
+		pendingExitResultsUnregistered = false;
 		pendingExitAction = {};
 		pendingExitMinWaitTime = {};
 		pendingExitNextPollTime = {};
+		pendingExitDetectedMenuTime = {};
 		pendingExitDeadline = {};
+		state.bIsLoadingScreen.store(false, std::memory_order_release);
 		pendingFocusCameraDistanceApplyUntil = {};
 		desiredRaceCameraDistance = kDefaultRaceCameraDistance;
 		bCustomCameraDistanceActive = false;
@@ -1108,6 +1137,9 @@ namespace Mode_Race
 					Logger::Printf("[Action]: STAGE 4: Start initiated! Entering match...\n");
 					Logger::Printf("[Action] Waiting for map to load...\n");
 					ResetRaceSessionState(state, false);
+					const auto now = std::chrono::steady_clock::now();
+					raceJoinLoadingWaitUntil = now + kPostLoadActionDelay;
+					state.bIsLoadingScreen.store(true, std::memory_order_release);
 					state.CurrentState.store(STAGE_Race_Game_Joining, std::memory_order_release);
 
 					bSuccess = true;
@@ -1123,14 +1155,15 @@ namespace Mode_Race
 		case STAGE_Race_Game_Joining:
 			if (action.ActionName == "race_join_game")
 			{
-				if (!IsRaceJoinable())
+				if (!IsRaceJoinable() || !raceJoinActionsRegistered)
 				{
-					resp = "The race has not finished loading yet, please wait a bit.";
+					resp = "The race is still loading, please wait a few seconds.";
 					bSuccess = false;
 				}
 				else if (PressInGameButton("JoinButton"))
 				{
 					Logger::Printf("[Action]: STAGE 5: Neuro joined the game!\n");
+					state.bIsLoadingScreen.store(false, std::memory_order_release);
 					state.CurrentState.store(STAGE_Race_Game_Waiting, std::memory_order_release);
 					telemetry.ResetLiveRace();
 					bSuccess = true;
@@ -1609,11 +1642,19 @@ namespace Mode_Race
 					const auto now = std::chrono::steady_clock::now();
 					pendingExitToMenu = true;
 					pendingExitAction = action;
-					pendingExitMinWaitTime = now + std::chrono::milliseconds(500);
-					pendingExitNextPollTime = pendingExitMinWaitTime;
-					pendingExitDeadline = now + std::chrono::seconds(20);
+					pendingExitMinWaitTime = now + kPostLoadActionDelay;
+					pendingExitNextPollTime = now + std::chrono::milliseconds(500);
+					pendingExitDetectedMenuTime = {};
+					pendingExitDeadline = now + std::chrono::seconds(30);
+					state.bIsLoadingScreen.store(true, std::memory_order_release);
 
-					Logger::Printf("[STAGE 8] Exit to race menu triggered; waiting for menu to load...\n");
+					if (!pendingExitResultsUnregistered)
+					{
+						RegisterAnAction(EActionRegistry::Unregister, STAGE_Race_Game_At_Results, STAGE_Race_Game_At_Results, client);
+						pendingExitResultsUnregistered = true;
+					}
+
+					Logger::Printf("[STAGE 8] Exit to race menu triggered; waiting for menu and 5s loading delay...\n");
 					return;
 				}
 				else
@@ -1626,6 +1667,9 @@ namespace Mode_Race
 				if (ClickNextRandomTrack())
 				{
 					ResetRaceSessionState(state, false);
+					const auto now = std::chrono::steady_clock::now();
+					raceJoinLoadingWaitUntil = now + kPostLoadActionDelay;
+					state.bIsLoadingScreen.store(true, std::memory_order_release);
 					state.CurrentState.store(STAGE_Race_Game_Joining, std::memory_order_release);
 					bSuccess = true;
 					resp = "Starting the next race...";
@@ -1796,47 +1840,89 @@ namespace Mode_Race
 			if (currentState != STAGE_Race_Game_At_Results)
 			{
 				CancelPendingExitToMenu(client, "Cancelled returning to menu because the game state changed.");
+				state.bIsLoadingScreen.store(false, std::memory_order_release);
 			}
 			else
 			{
 				const auto now = std::chrono::steady_clock::now();
-				if (now >= pendingExitMinWaitTime && now >= pendingExitNextPollTime)
+				if (now >= pendingExitNextPollTime)
 				{
 					pendingExitNextPollTime = now + std::chrono::milliseconds(150);
 
-					if (Mode_Menu::IsRaceMapSelectionActive())
+					const bool bMapSelectActive = Mode_Menu::IsRaceMapSelectionActive();
+					const bool bExpSelectorActive = !bMapSelectActive && Mode_Menu::IsExperienceSelectorActive();
+					if ((bMapSelectActive || bExpSelectorActive) &&
+						pendingExitDetectedMenuTime == std::chrono::steady_clock::time_point{})
 					{
-						completedExitAction = std::move(pendingExitAction);
-						ResetRaceSessionState(state, true);
-						state.CurrentState.store(STAGE_Race_Map_Select, std::memory_order_release);
-						currentState = STAGE_Race_Map_Select;
-						bSendCompletedExitResult = true;
-						bCompletedExitSuccess = true;
-						completedExitResp = "I have returned to the race track selection menu.";
-						Logger::Printf("[STAGE 8] Race map selection widget detected; transitioning to STAGE_Race_Map_Select.\n");
+						pendingExitDetectedMenuTime = now;
+						Logger::Printf("[STAGE 8] Main menu UI detected; waiting 5s loading delay before enabling actions...\n");
 					}
-					else if (Mode_Menu::IsExperienceSelectorActive())
+
+					const bool bPostLoadDelayElapsed =
+						(now >= pendingExitMinWaitTime) &&
+						(pendingExitDetectedMenuTime != std::chrono::steady_clock::time_point{}) &&
+						(now >= pendingExitDetectedMenuTime + kPostLoadActionDelay);
+
+					bool bMapsStillLoading = false;
+					if (bPostLoadDelayElapsed && bMapSelectActive)
 					{
-						completedExitAction = std::move(pendingExitAction);
-						ResetRaceSessionState(state, true);
-						state.CurrentState.store(STAGE_Gamemode_Select, std::memory_order_release);
-						RegisterAnAction(EActionRegistry::Unregister, lastState, STAGE_Gamemode_Select, client);
-						RegisterAnAction(EActionRegistry::Register, lastState, STAGE_Gamemode_Select, client);
-						client.sendContext("We are at the game mode selection screen. Please select the gamemode for chat to play!", true);
-						lastState = STAGE_Gamemode_Select;
-						if (completedExitAction.HasNeuroResponse)
+						Mode_Menu::ERaceMapCategory activeCat = Mode_Menu::ERaceMapCategory::Standard;
+						if (Mode_Menu::GetCurrentRaceMapCategory(activeCat))
 						{
-							client.sendActionResultById(completedExitAction.ResponseId, true, "I have returned to the gamemode selection menu.");
+							bMapsStillLoading = Mode_Menu::IsRaceCategoryLoading(activeCat);
 						}
-						Logger::Printf("[STAGE 8] Experience selector detected; transitioning to STAGE_Gamemode_Select.\n");
-						return;
+					}
+
+					if (bPostLoadDelayElapsed &&
+						(bExpSelectorActive || (bMapSelectActive && (!bMapsStillLoading || now >= pendingExitDeadline))))
+					{
+						if (bMapSelectActive)
+						{
+							const bool bAlreadyUnregistered = pendingExitResultsUnregistered;
+							completedExitAction = std::move(pendingExitAction);
+							ResetRaceSessionState(state, true);
+							if (bAlreadyUnregistered)
+							{
+								lastState = static_cast<ENeuroState>(-1);
+							}
+							state.CurrentState.store(STAGE_Race_Map_Select, std::memory_order_release);
+							currentState = STAGE_Race_Map_Select;
+							bSendCompletedExitResult = true;
+							bCompletedExitSuccess = true;
+							completedExitResp = "I have returned to the race track selection menu.";
+							Logger::Printf("[STAGE 8] Race map selection ready after loading delay; transitioning to STAGE_Race_Map_Select.\n");
+						}
+						else
+						{
+							const ENeuroState prevStageForUnreg = pendingExitResultsUnregistered
+								? static_cast<ENeuroState>(-1)
+								: lastState;
+							completedExitAction = std::move(pendingExitAction);
+							ResetRaceSessionState(state, true);
+							state.CurrentState.store(STAGE_Gamemode_Select, std::memory_order_release);
+							RegisterAnAction(EActionRegistry::Unregister, prevStageForUnreg, STAGE_Gamemode_Select, client);
+							RegisterAnAction(EActionRegistry::Register, prevStageForUnreg, STAGE_Gamemode_Select, client);
+							client.sendContext("We are at the game mode selection screen. Please select the gamemode for chat to play!", true);
+							lastState = STAGE_Gamemode_Select;
+							if (completedExitAction.HasNeuroResponse)
+							{
+								client.sendActionResultById(completedExitAction.ResponseId, true, "I have returned to the gamemode selection menu.");
+							}
+							Logger::Printf("[STAGE 8] Experience selector ready after loading delay; transitioning to STAGE_Gamemode_Select.\n");
+							return;
+						}
 					}
 					else if (now >= pendingExitDeadline)
 					{
 						if (Mode_Menu::IsMainMenuWorldActive())
 						{
+							const bool bAlreadyUnregistered = pendingExitResultsUnregistered;
 							completedExitAction = std::move(pendingExitAction);
 							ResetRaceSessionState(state, true);
+							if (bAlreadyUnregistered)
+							{
+								lastState = static_cast<ENeuroState>(-1);
+							}
 							state.CurrentState.store(STAGE_Race_Map_Select, std::memory_order_release);
 							currentState = STAGE_Race_Map_Select;
 							bSendCompletedExitResult = true;
@@ -1846,25 +1932,61 @@ namespace Mode_Race
 						}
 						else
 						{
+							const bool bNeedReregisterResults = pendingExitResultsUnregistered;
 							Logger::Printf("[STAGE 8] Timed out waiting for race menu to load after clicking Return to Race Menu.\n");
 							CancelPendingExitToMenu(client, "Timed out waiting to return to the race menu.");
+							state.bIsLoadingScreen.store(false, std::memory_order_release);
+							if (bNeedReregisterResults)
+							{
+								RegisterAnAction(EActionRegistry::Register, static_cast<ENeuroState>(-1), STAGE_Race_Game_At_Results, client);
+							}
 						}
 					}
 				}
 			}
 		}
 
-		if ((currentState == STAGE_Race_Game_Joining) && IsRaceJoinable() && !joinableSent)
+		if (currentState == STAGE_Race_Game_Joining)
 		{
-			std::string lobbyInfo = GetRaceLobbyContextInfo();
-			std::string joinMsg = "The race has loaded and the lobby is open for !play!";
-			if (!lobbyInfo.empty())
-				joinMsg += " [" + lobbyInfo + "]";
-			else
-				joinMsg += GetRaceModeJoinInfo();
+			const auto joinNow = std::chrono::steady_clock::now();
+			if (IsRaceJoinable())
+			{
+				if (raceJoinableDetectedTime == std::chrono::steady_clock::time_point{})
+				{
+					raceJoinableDetectedTime = joinNow;
+					Logger::Printf("[STAGE 4/5] Race lobby detected; waiting 5s loading delay before enabling join actions...\n");
+				}
 
-			client.sendContext(joinMsg, false);
-			joinableSent = true;
+				const bool bJoinLoadingDelayElapsed =
+					(raceJoinLoadingWaitUntil == std::chrono::steady_clock::time_point{} || joinNow >= raceJoinLoadingWaitUntil) &&
+					(joinNow >= raceJoinableDetectedTime + kPostLoadActionDelay);
+
+				if (bJoinLoadingDelayElapsed && lastState == STAGE_Race_Game_Joining)
+				{
+					state.bIsLoadingScreen.store(false, std::memory_order_release);
+					if (!raceJoinActionsRegistered)
+					{
+						raceJoinActionsRegistered = true;
+						RegisterAnAction(EActionRegistry::Register, static_cast<ENeuroState>(-1), STAGE_Race_Game_Joining, client);
+					}
+					if (!joinableSent)
+					{
+						std::string lobbyInfo = GetRaceLobbyContextInfo();
+						std::string joinMsg = "The race has loaded and the lobby is open for !play!";
+						if (!lobbyInfo.empty())
+							joinMsg += " [" + lobbyInfo + "]";
+						else
+							joinMsg += GetRaceModeJoinInfo();
+
+						client.sendContext(joinMsg, false);
+						joinableSent = true;
+					}
+				}
+			}
+		}
+		else if (!pendingExitToMenu && state.bIsLoadingScreen.load(std::memory_order_acquire))
+		{
+			state.bIsLoadingScreen.store(false, std::memory_order_release);
 		}
 
 		if ((currentState == STAGE_Race_Game_Waiting) && !lobbyFull)
@@ -2002,7 +2124,7 @@ namespace Mode_Race
 				client.sendContext("The track has been selected. Start the lobby so chat can join, or go back if you want a different map!", true);
 				break;
 			case STAGE_Race_Game_Joining:
-				client.sendContext("The lobby is opening... Chat can join by typing !play in chat! Don't forget to join the game yourself!", true);
+				client.sendContext("Loading into the race map... The lobby will open shortly.", true);
 				break;
 			case STAGE_Race_Game_At_Results:
 				client.sendContext("The race results are on screen. Would you like to return to menu or play another random map?", true);
