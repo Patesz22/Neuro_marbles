@@ -68,7 +68,7 @@ RadioStations =
 LoadingScreenEnabled = 1
 # Comma-separated HTTPS direct image URLs (PNG/JPG/BMP/TGA)
 # Example: LoadingScreenImages = https://example.com/loading1.png,https://example.com/loading2.jpg
-LoadingScreenImages =
+LoadingScreenImages = https://static-cdn.jtvnw.net/jtv_user_pictures/7c8161dd-4ed9-45e3-8f59-08d9f33aa443-channel_offline_image-1920x1080.jpeg
 
 ### Debug Options
 # 0 = disabled, bot starts active automatically (default); 1 = start paused with widget inspector on left-click (press NUM1 to toggle)
