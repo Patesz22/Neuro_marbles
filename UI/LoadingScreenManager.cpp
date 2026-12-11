@@ -30,6 +30,7 @@ namespace UI_LoadingScreen
 		constexpr DWORD kSendTimeoutMs = 10000;
 		constexpr DWORD kReceiveTimeoutMs = 15000;
 		constexpr auto kTickPollInterval = std::chrono::milliseconds(100);
+		constexpr auto kBootSettleFallbackDuration = std::chrono::milliseconds(2500);
 		constexpr auto kAllFailedBackoff = std::chrono::seconds(15);
 
 		struct DownloadedImage
@@ -69,6 +70,12 @@ namespace UI_LoadingScreen
 		size_t g_consecutiveDecodeFailures = 0;
 
 		// GameThread-only state
+		bool g_initialBootComplete = false;
+		bool g_hasBootIdleStart = false;
+		std::chrono::steady_clock::time_point g_bootIdleStartTime{};
+		std::string g_cachedHostClassNameLower;
+		bool g_hasCachedHostClassName = false;
+
 		SDK::UTexture2D* g_activeTexture = nullptr;
 		std::string g_activeUrl;
 		SDK::UWorld* g_lastObservedWorld = nullptr;
@@ -114,6 +121,25 @@ namespace UI_LoadingScreen
 				return false;
 
 			return true;
+		}
+
+		std::string SafeObjectName(const SDK::UObject* obj)
+		{
+			if (!IsSafeReadableObject(obj))
+				return "<null>";
+			return obj->GetName();
+		}
+
+		std::string JoinNames(const std::vector<std::string>& names)
+		{
+			std::string out;
+			for (size_t i = 0; i < names.size(); ++i)
+			{
+				if (i > 0)
+					out += ", ";
+				out += names[i];
+			}
+			return out;
 		}
 
 		void SetActiveSessionHandle(HINTERNET hSession)
@@ -330,13 +356,11 @@ namespace UI_LoadingScreen
 			return bSuccess;
 		}
 
-		// Caller holds no locks needed since g_shuffleBag/g_rng/g_imageUrls are worker-thread-only after Initialize().
+		// Worker-thread-only after Initialize().
 		size_t PickNextRandomIndex()
 		{
 			const size_t count = g_imageUrls.size();
-			if (count == 0)
-				return 0;
-			if (count == 1)
+			if (count <= 1)
 				return 0;
 
 			if (g_shuffleBag.empty())
@@ -348,7 +372,6 @@ namespace UI_LoadingScreen
 				}
 				std::shuffle(g_shuffleBag.begin(), g_shuffleBag.end(), g_rng);
 
-				// Avoid repeating the immediately preceding URL across bag refills
 				if (g_shuffleBag.back() == g_lastPickedIndex && g_shuffleBag.size() > 1)
 				{
 					std::swap(g_shuffleBag.back(), g_shuffleBag.front());
@@ -455,6 +478,47 @@ namespace UI_LoadingScreen
 
 		// --- Unreal UMG / LoadingScreen patching helpers (GameThread only) ---
 
+		const std::string& GetHostLoadingScreenClassNameLower()
+		{
+			if (!g_hasCachedHostClassName)
+			{
+				g_hasCachedHostClassName = true;
+				g_cachedHostClassNameLower.clear();
+
+				SDK::UCommonLoadingScreenSettings* commonSettings = SDK::UCommonLoadingScreenSettings::GetDefaultObj();
+				if (IsSafeReadableObject(commonSettings))
+				{
+					const std::string assetName = commonSettings->LoadingScreenWidget.AssetPath.AssetName.ToString();
+					if (!assetName.empty() && assetName != "None")
+					{
+						g_cachedHostClassNameLower = ToLowerAscii(assetName);
+					}
+				}
+			}
+			return g_cachedHostClassNameLower;
+		}
+
+		bool IsExcludedLoadingClassName(const std::string& lowerName)
+		{
+			// Never touch Login, Hall, or the outer CommonLoadingScreen host/container widget
+			if (lowerName.find("login") != std::string::npos)
+				return true;
+			if (lowerName.find("hallloading") != std::string::npos)
+				return true;
+			if (lowerName.find("commonloadingscreen") != std::string::npos)
+				return true;
+			if (lowerName.find("host") != std::string::npos)
+				return true;
+			if (lowerName.find("container") != std::string::npos)
+				return true;
+
+			const std::string& hostNameLower = GetHostLoadingScreenClassNameLower();
+			if (!hostNameLower.empty() && lowerName == hostNameLower)
+				return true;
+
+			return false;
+		}
+
 		bool IsTravelLoadingScreenClass(const SDK::UClass* cls)
 		{
 			if (!IsSafeReadableObject(cls))
@@ -464,11 +528,7 @@ namespace UI_LoadingScreen
 				return false;
 
 			const std::string lowerName = ToLowerAscii(cls->GetName());
-
-			// Strictly exclude login loading screens and Hall loading widgets
-			if (lowerName.find("login") != std::string::npos)
-				return false;
-			if (lowerName.find("hallloading") != std::string::npos)
+			if (IsExcludedLoadingClassName(lowerName))
 				return false;
 
 			return lowerName.find("loadingscreen") != std::string::npos;
@@ -482,12 +542,7 @@ namespace UI_LoadingScreen
 				return false;
 
 			const std::string lowerName = ToLowerAscii(cls->GetName());
-			if (lowerName.find("login") != std::string::npos)
-				return false;
-			if (lowerName.find("hallloading") != std::string::npos)
-				return false;
-
-			return true;
+			return !IsExcludedLoadingClassName(lowerName);
 		}
 
 		void CollectLoadingImagesFromWidget(
@@ -495,6 +550,7 @@ namespace UI_LoadingScreen
 			std::unordered_set<const SDK::UWidget*>& visited,
 			std::vector<SDK::UImage*>& primaryMatches,
 			std::vector<SDK::UImage*>& fallbackMatches,
+			bool bRecurseNestedUserWidgets,
 			int depth = 0)
 		{
 			if (!widget || depth > 24 || !IsSafeReadableObject(widget))
@@ -535,24 +591,26 @@ namespace UI_LoadingScreen
 						SDK::UPanelSlot* slot = panel->Slots[i];
 						if (IsSafeReadableObject(slot) && slot->Content)
 						{
-							CollectLoadingImagesFromWidget(slot->Content, visited, primaryMatches, fallbackMatches, depth + 1);
+							CollectLoadingImagesFromWidget(
+								slot->Content, visited, primaryMatches, fallbackMatches, bRecurseNestedUserWidgets, depth + 1);
 						}
 					}
 				}
 				return;
 			}
 
-			if (widget->IsA(SDK::UUserWidget::StaticClass()))
+			if (bRecurseNestedUserWidgets && widget->IsA(SDK::UUserWidget::StaticClass()))
 			{
 				auto* nestedUserWidget = static_cast<SDK::UUserWidget*>(widget);
 				if (IsSafeReadableObject(nestedUserWidget->WidgetTree) && nestedUserWidget->WidgetTree->RootWidget)
 				{
-					CollectLoadingImagesFromWidget(nestedUserWidget->WidgetTree->RootWidget, visited, primaryMatches, fallbackMatches, depth + 1);
+					CollectLoadingImagesFromWidget(
+						nestedUserWidget->WidgetTree->RootWidget, visited, primaryMatches, fallbackMatches, true, depth + 1);
 				}
 			}
 		}
 
-		bool PatchWidgetTreeWithTexture(SDK::UWidgetTree* widgetTree, SDK::UTexture2D* texture)
+		bool WidgetTreeHasPatchableImage(SDK::UWidgetTree* widgetTree, bool bRecurseNestedUserWidgets)
 		{
 			if (!IsSafeReadableObject(widgetTree) || !widgetTree->RootWidget)
 				return false;
@@ -561,7 +619,26 @@ namespace UI_LoadingScreen
 			std::vector<SDK::UImage*> primaryMatches;
 			std::vector<SDK::UImage*> fallbackMatches;
 
-			CollectLoadingImagesFromWidget(widgetTree->RootWidget, visited, primaryMatches, fallbackMatches);
+			CollectLoadingImagesFromWidget(
+				widgetTree->RootWidget, visited, primaryMatches, fallbackMatches, bRecurseNestedUserWidgets);
+
+			return !primaryMatches.empty() || !fallbackMatches.empty();
+		}
+
+		bool PatchWidgetTreeWithTexture(
+			SDK::UWidgetTree* widgetTree,
+			SDK::UTexture2D* texture,
+			bool bRecurseNestedUserWidgets)
+		{
+			if (!IsSafeReadableObject(widgetTree) || !widgetTree->RootWidget)
+				return false;
+
+			std::unordered_set<const SDK::UWidget*> visited;
+			std::vector<SDK::UImage*> primaryMatches;
+			std::vector<SDK::UImage*> fallbackMatches;
+
+			CollectLoadingImagesFromWidget(
+				widgetTree->RootWidget, visited, primaryMatches, fallbackMatches, bRecurseNestedUserWidgets);
 
 			auto& targets = !primaryMatches.empty() ? primaryMatches : fallbackMatches;
 			if (targets.empty())
@@ -601,20 +678,142 @@ namespace UI_LoadingScreen
 			return static_cast<SDK::UMOSLoadingScreenSubsystem*>(rawSub);
 		}
 
+		// Returns true once initial game boot / login loading has finished and the player
+		// is in an interactive menu or race world.
+		bool CheckInitialBootComplete(SDK::UWorld* world, SDK::UMOSLoadingScreenSubsystem* loadingSub, std::chrono::steady_clock::time_point now)
+		{
+			if (g_initialBootComplete)
+				return true;
+
+			if (!MemoryHelpers::IsValidLiveUObject(world) || !MemoryHelpers::IsValidLiveUObject(world->AuthorityGameMode))
+			{
+				g_hasBootIdleStart = false;
+				return false;
+			}
+
+			if (loadingSub->IsMovieOrLoadingScreenPlaying())
+			{
+				g_hasBootIdleStart = false;
+				return false;
+			}
+
+			bool bLoginScreenVisible = false;
+			bool bInteractiveMenuVisible = false;
+
+			SDK::UClass* raceModeClass = SDK::AMarbleRaceGameMode::StaticClass();
+			if (raceModeClass && world->AuthorityGameMode->IsA(raceModeClass))
+			{
+				bInteractiveMenuVisible = true;
+			}
+
+			if (SDK::UObject::GObjects)
+			{
+				SDK::UClass* loginClass = SDK::UW_LoadingScreen_Login_C::StaticClass();
+				SDK::UClass* mainMenuClass = SDK::UW_MainMenu_C::StaticClass();
+				SDK::UClass* playMenuClass = SDK::UW_PlayMenu_C::StaticClass();
+				SDK::UClass* expSelectorClass = SDK::UW_UserFacingExperienceSelector_C::StaticClass();
+				SDK::UClass* raceMapListClass = SDK::URaceExperienceMapList::StaticClass();
+
+				const int32_t objCount = SDK::UObject::GObjects->Num();
+				for (int32_t i = 0; i < objCount; ++i)
+				{
+					if (i >= SDK::UObject::GObjects->Num())
+						break;
+
+					SDK::UObject* obj = SDK::UObject::GObjects->GetByIndex(i);
+					if (!MemoryHelpers::IsValidLiveUObject(obj))
+						continue;
+
+					if (loginClass && obj->IsA(loginClass))
+					{
+						auto* loginWidget = static_cast<SDK::UUserWidget*>(obj);
+						if (loginWidget->IsVisible())
+						{
+							bLoginScreenVisible = true;
+							break;
+						}
+					}
+
+					if (!bInteractiveMenuVisible && obj->IsA(SDK::UUserWidget::StaticClass()))
+					{
+						if ((mainMenuClass && obj->IsA(mainMenuClass)) ||
+							(playMenuClass && obj->IsA(playMenuClass)) ||
+							(expSelectorClass && obj->IsA(expSelectorClass)) ||
+							(raceMapListClass && obj->IsA(raceMapListClass)))
+						{
+							auto* menuWidget = static_cast<SDK::UUserWidget*>(obj);
+							if (menuWidget->IsVisible())
+							{
+								bInteractiveMenuVisible = true;
+							}
+						}
+					}
+				}
+			}
+
+			if (bLoginScreenVisible)
+			{
+				g_hasBootIdleStart = false;
+				return false;
+			}
+
+			if (bInteractiveMenuVisible)
+			{
+				g_initialBootComplete = true;
+			}
+			else
+			{
+				if (!g_hasBootIdleStart)
+				{
+					g_hasBootIdleStart = true;
+					g_bootIdleStartTime = now;
+				}
+				else if (now - g_bootIdleStartTime >= kBootSettleFallbackDuration)
+				{
+					g_initialBootComplete = true;
+				}
+			}
+
+			if (g_initialBootComplete)
+			{
+				SDK::UMOSLoadingScreenSettings* settings = SDK::UMOSLoadingScreenSettings::GetDefaultObj();
+				const int32_t randomCount = IsSafeReadableObject(settings) ? settings->RandomLoadingScreens.Num() : -1;
+				Logger::Printf(
+					"[LoadingScreen] Initial boot complete (world=%s, host=%s, content=%s, widget=%s, override=%s, settingsRandom=%d).\n",
+					SafeObjectName(world).c_str(),
+					GetHostLoadingScreenClassNameLower().empty() ? "<none>" : GetHostLoadingScreenClassNameLower().c_str(),
+					SafeObjectName(loadingSub->GetLoadingScreenContentWidget().Get()).c_str(),
+					SafeObjectName(loadingSub->LoadingScreenWidgetClass.Get()).c_str(),
+					SafeObjectName(loadingSub->LoadingScreenOverrideClass.Get()).c_str(),
+					randomCount);
+			}
+
+			return g_initialBootComplete;
+		}
+
+		bool IsValidPatchableTravelTemplate(SDK::UClass* cls)
+		{
+			if (!IsExplicitNonLoginTravelClass(cls))
+				return false;
+			auto* wbpgc = static_cast<SDK::UWidgetBlueprintGeneratedClass*>(cls);
+			return WidgetTreeHasPatchableImage(wbpgc->WidgetTree, false);
+		}
+
 		SDK::UWidgetBlueprintGeneratedClass* ResolveCanonicalTravelClass(SDK::UMOSLoadingScreenSubsystem* loadingSub)
 		{
-			if (IsSafeReadableObject(g_canonicalLoadingClass) && IsExplicitNonLoginTravelClass(g_canonicalLoadingClass))
+			if (IsValidPatchableTravelTemplate(g_canonicalLoadingClass))
 				return g_canonicalLoadingClass;
 
 			g_canonicalLoadingClass = nullptr;
 
 			auto TryAcceptClass = [](SDK::UClass* cls) -> SDK::UWidgetBlueprintGeneratedClass*
 			{
-				if (IsExplicitNonLoginTravelClass(cls))
+				if (IsValidPatchableTravelTemplate(cls))
 					return static_cast<SDK::UWidgetBlueprintGeneratedClass*>(cls);
 				return nullptr;
 			};
 
+			// 1. Prefer what UMOSLoadingScreenSubsystem already holds (if it has a patchable template UImage)
 			if (loadingSub)
 			{
 				if (auto* c = TryAcceptClass(loadingSub->GetLoadingScreenContentWidget().Get()))
@@ -634,7 +833,44 @@ namespace UI_LoadingScreen
 				}
 			}
 
-			// Fallback: scan already-loaded travel loading screen classes in GObjects
+			// 2. Check UMOSLoadingScreenSettings (DefaultLoadingScreen / RandomLoadingScreens)
+			SDK::UMOSLoadingScreenSettings* settings = SDK::UMOSLoadingScreenSettings::GetDefaultObj();
+			if (IsSafeReadableObject(settings))
+			{
+				if (auto* c = TryAcceptClass(settings->DefaultLoadingScreen.Get()))
+				{
+					g_canonicalLoadingClass = c;
+					return c;
+				}
+				if (SDK::UClass* loaded = SDK::UKismetSystemLibrary::LoadClassAsset_Blocking(settings->DefaultLoadingScreen))
+				{
+					if (auto* c = TryAcceptClass(loaded))
+					{
+						g_canonicalLoadingClass = c;
+						return c;
+					}
+				}
+
+				const int32_t randomCount = settings->RandomLoadingScreens.Num();
+				for (int32_t i = 0; i < randomCount; ++i)
+				{
+					if (auto* c = TryAcceptClass(settings->RandomLoadingScreens[i].Get()))
+					{
+						g_canonicalLoadingClass = c;
+						return c;
+					}
+					if (SDK::UClass* loaded = SDK::UKismetSystemLibrary::LoadClassAsset_Blocking(settings->RandomLoadingScreens[i]))
+					{
+						if (auto* c = TryAcceptClass(loaded))
+						{
+							g_canonicalLoadingClass = c;
+							return c;
+						}
+					}
+				}
+			}
+
+			// 3. Scan already-loaded travel loading screen classes in GObjects
 			if (SDK::UObject::GObjects)
 			{
 				const int32_t objCount = SDK::UObject::GObjects->Num();
@@ -648,7 +884,7 @@ namespace UI_LoadingScreen
 					if (obj->IsA(SDK::UWidgetBlueprintGeneratedClass::StaticClass()))
 					{
 						auto* cls = static_cast<SDK::UClass*>(obj);
-						if (IsTravelLoadingScreenClass(cls))
+						if (IsTravelLoadingScreenClass(cls) && IsValidPatchableTravelTemplate(cls))
 						{
 							g_canonicalLoadingClass = static_cast<SDK::UWidgetBlueprintGeneratedClass*>(cls);
 							return g_canonicalLoadingClass;
@@ -657,28 +893,34 @@ namespace UI_LoadingScreen
 				}
 			}
 
-			// Last resort: load DefaultLoadingScreen (or first RandomLoadingScreens entry) from UMOSLoadingScreenSettings
-			SDK::UMOSLoadingScreenSettings* settings = SDK::UMOSLoadingScreenSettings::GetDefaultObj();
-			if (IsSafeReadableObject(settings))
+			// 4. Fallback: inspect loaded UMOSUserFacingExperienceDefinition assets for their LoadingScreenWidget
+			if (SDK::UObject::GObjects)
 			{
-				if (SDK::UClass* loaded = SDK::UKismetSystemLibrary::LoadClassAsset_Blocking(settings->DefaultLoadingScreen))
+				SDK::UClass* expClass = SDK::UMOSUserFacingExperienceDefinition::StaticClass();
+				if (expClass)
 				{
-					if (auto* c = TryAcceptClass(loaded))
+					const int32_t objCount = SDK::UObject::GObjects->Num();
+					for (int32_t i = 0; i < objCount; ++i)
 					{
-						g_canonicalLoadingClass = c;
-						return c;
-					}
-				}
+						if (i >= SDK::UObject::GObjects->Num())
+							break;
+						SDK::UObject* obj = SDK::UObject::GObjects->GetByIndex(i);
+						if (!MemoryHelpers::IsValidLiveUObject(obj) || !obj->IsA(expClass))
+							continue;
 
-				const int32_t randomCount = settings->RandomLoadingScreens.Num();
-				for (int32_t i = 0; i < randomCount; ++i)
-				{
-					if (SDK::UClass* loaded = SDK::UKismetSystemLibrary::LoadClassAsset_Blocking(settings->RandomLoadingScreens[i]))
-					{
-						if (auto* c = TryAcceptClass(loaded))
+						auto* expDef = static_cast<SDK::UMOSUserFacingExperienceDefinition*>(obj);
+						if (auto* c = TryAcceptClass(expDef->LoadingScreenWidget.Get()))
 						{
 							g_canonicalLoadingClass = c;
 							return c;
+						}
+						if (SDK::UClass* loaded = SDK::UKismetSystemLibrary::LoadClassAsset_Blocking(expDef->LoadingScreenWidget))
+						{
+							if (auto* c = TryAcceptClass(loaded))
+							{
+								g_canonicalLoadingClass = c;
+								return c;
+							}
 						}
 					}
 				}
@@ -687,13 +929,65 @@ namespace UI_LoadingScreen
 			return nullptr;
 		}
 
-		int ApplyTextureToTravelLoadingScreens(
+		void LogMissingTravelClassDiagnostics(SDK::UMOSLoadingScreenSubsystem* loadingSub)
+		{
+			std::vector<std::string> foundClasses;
+			if (SDK::UObject::GObjects)
+			{
+				const int32_t objCount = SDK::UObject::GObjects->Num();
+				for (int32_t i = 0; i < objCount; ++i)
+				{
+					if (i >= SDK::UObject::GObjects->Num())
+						break;
+					SDK::UObject* obj = SDK::UObject::GObjects->GetByIndex(i);
+					if (!IsSafeReadableObject(obj))
+						continue;
+					if (obj->IsA(SDK::UWidgetBlueprintGeneratedClass::StaticClass()))
+					{
+						const std::string name = obj->GetName();
+						if (ToLowerAscii(name).find("loadingscreen") != std::string::npos)
+						{
+							auto* wbpgc = static_cast<SDK::UWidgetBlueprintGeneratedClass*>(obj);
+							const bool hasImg = WidgetTreeHasPatchableImage(wbpgc->WidgetTree, false);
+							foundClasses.push_back(name + (hasImg ? "(hasImg)" : "(noImg)"));
+						}
+					}
+				}
+			}
+
+			SDK::UMOSLoadingScreenSettings* settings = SDK::UMOSLoadingScreenSettings::GetDefaultObj();
+			const std::string defaultName = IsSafeReadableObject(settings)
+				? settings->DefaultLoadingScreen.ObjectID.AssetPath.AssetName.ToString()
+				: "<null>";
+			const int32_t randomCount = IsSafeReadableObject(settings)
+				? settings->RandomLoadingScreens.Num()
+				: -1;
+
+			Logger::Printf(
+				"[LoadingScreen] Warning: No patchable travel loading screen class found yet (content=%s, widget=%s, override=%s, default=%s, randomCount=%d, gobjects=[%s]); will retry.\n",
+				SafeObjectName(loadingSub->GetLoadingScreenContentWidget().Get()).c_str(),
+				SafeObjectName(loadingSub->LoadingScreenWidgetClass.Get()).c_str(),
+				SafeObjectName(loadingSub->LoadingScreenOverrideClass.Get()).c_str(),
+				defaultName.c_str(),
+				randomCount,
+				JoinNames(foundClasses).c_str());
+		}
+
+		struct PatchApplyResult
+		{
+			std::vector<std::string> PatchedTemplates;
+			std::vector<std::string> PatchedLive;
+			int TotalCount() const { return static_cast<int>(PatchedTemplates.size() + PatchedLive.size()); }
+		};
+
+		PatchApplyResult ApplyTextureToTravelLoadingScreens(
 			SDK::UMOSLoadingScreenSubsystem* loadingSub,
 			SDK::UTexture2D* texture,
 			bool bResetPatchedSet)
 		{
+			PatchApplyResult result{};
 			if (!loadingSub || !MemoryHelpers::IsValidLiveUObject(texture))
-				return 0;
+				return result;
 
 			if (bResetPatchedSet)
 			{
@@ -702,7 +996,7 @@ namespace UI_LoadingScreen
 
 			std::set<SDK::UWidgetBlueprintGeneratedClass*> targetClasses;
 
-			// 1. Pin one canonical travel loading screen class so SetRandomLoadingScreen() / per-map
+			// 1. Pin one verified travel loading screen content class so SetRandomLoadingScreen() / per-map
 			//    overrides cannot swap to an unpatched W_LoadingScreen_* class right before LoadMap.
 			if (auto* canonical = ResolveCanonicalTravelClass(loadingSub))
 			{
@@ -718,17 +1012,17 @@ namespace UI_LoadingScreen
 				}
 			}
 
-			// 2. Also include whatever the subsystem currently points to (if non-Login)
-			auto AddIfTravelClass = [&targetClasses](SDK::UClass* cls)
+			// 2. Also include whatever non-Login content class the subsystem currently points to
+			auto AddIfPatchableTravelClass = [&targetClasses](SDK::UClass* cls)
 			{
-				if (IsExplicitNonLoginTravelClass(cls))
+				if (IsValidPatchableTravelTemplate(cls))
 				{
 					targetClasses.insert(static_cast<SDK::UWidgetBlueprintGeneratedClass*>(cls));
 				}
 			};
-			AddIfTravelClass(loadingSub->GetLoadingScreenContentWidget().Get());
-			AddIfTravelClass(loadingSub->LoadingScreenWidgetClass.Get());
-			AddIfTravelClass(loadingSub->LoadingScreenOverrideClass.Get());
+			AddIfPatchableTravelClass(loadingSub->GetLoadingScreenContentWidget().Get());
+			AddIfPatchableTravelClass(loadingSub->LoadingScreenWidgetClass.Get());
+			AddIfPatchableTravelClass(loadingSub->LoadingScreenOverrideClass.Get());
 
 			// 3. Scan GObjects for ALL loaded travel loading screen classes AND live widget instances
 			std::vector<SDK::UUserWidget*> liveTravelWidgets;
@@ -747,14 +1041,14 @@ namespace UI_LoadingScreen
 					if (obj->IsA(SDK::UWidgetBlueprintGeneratedClass::StaticClass()))
 					{
 						auto* cls = static_cast<SDK::UClass*>(obj);
-						if (IsTravelLoadingScreenClass(cls))
+						if (IsTravelLoadingScreenClass(cls) && IsValidPatchableTravelTemplate(cls))
 						{
 							targetClasses.insert(static_cast<SDK::UWidgetBlueprintGeneratedClass*>(cls));
 						}
 					}
 					else if (MemoryHelpers::IsValidLiveUObject(obj) && obj->IsA(SDK::UUserWidget::StaticClass()))
 					{
-						if (IsTravelLoadingScreenClass(obj->Class) ||
+						if ((IsTravelLoadingScreenClass(obj->Class) && IsValidPatchableTravelTemplate(obj->Class)) ||
 							(g_canonicalLoadingClass && obj->Class == g_canonicalLoadingClass))
 						{
 							liveTravelWidgets.push_back(static_cast<SDK::UUserWidget*>(obj));
@@ -763,30 +1057,28 @@ namespace UI_LoadingScreen
 				}
 			}
 
-			int patchedTemplates = 0;
 			for (SDK::UWidgetBlueprintGeneratedClass* cls : targetClasses)
 			{
 				if (!IsSafeReadableObject(cls))
 					continue;
-				if (PatchWidgetTreeWithTexture(cls->WidgetTree, texture))
+				if (PatchWidgetTreeWithTexture(cls->WidgetTree, texture, false))
 				{
 					g_patchedClassesForCurrentTexture.insert(cls);
-					++patchedTemplates;
+					result.PatchedTemplates.push_back(cls->GetName());
 				}
 			}
 
-			int patchedLive = 0;
 			for (SDK::UUserWidget* widget : liveTravelWidgets)
 			{
 				if (!MemoryHelpers::IsValidLiveUObject(widget))
 					continue;
-				if (PatchWidgetTreeWithTexture(widget->WidgetTree, texture))
+				if (PatchWidgetTreeWithTexture(widget->WidgetTree, texture, false))
 				{
-					++patchedLive;
+					result.PatchedLive.push_back(widget->GetName());
 				}
 			}
 
-			return patchedTemplates + patchedLive;
+			return result;
 		}
 	} // namespace
 
@@ -837,7 +1129,7 @@ namespace UI_LoadingScreen
 
 		{
 			std::lock_guard<std::mutex> lock(g_workerMutex);
-			g_fetchRequested = true; // Pre-fetch first random image right away
+			g_fetchRequested = true; // Pre-fetch first random image in background while game finishes booting
 		}
 		g_workerThread = std::thread(&WorkerThreadProc);
 		g_workerStarted = true;
@@ -865,7 +1157,6 @@ namespace UI_LoadingScreen
 			g_hasReadyImage = false;
 			g_readyImage = {};
 		}
-
 		{
 			std::lock_guard<std::mutex> lock(g_workerMutex);
 			g_fetchRequested = false;
@@ -880,6 +1171,11 @@ namespace UI_LoadingScreen
 		g_imageUrls.clear();
 		g_shuffleBag.clear();
 		g_lastPickedIndex = static_cast<size_t>(-1);
+		g_initialBootComplete = false;
+		g_hasBootIdleStart = false;
+		g_bootIdleStartTime = {};
+		g_cachedHostClassNameLower.clear();
+		g_hasCachedHostClassName = false;
 		g_activeTexture = nullptr;
 		g_activeUrl.clear();
 		g_lastObservedWorld = nullptr;
@@ -896,7 +1192,6 @@ namespace UI_LoadingScreen
 		if (!g_enabled || g_shuttingDown.load(std::memory_order_acquire))
 			return;
 
-		// 1. Check if a newly downloaded HTTPS image is ready to decode on the GameThread
 		bool bHasPendingDownload = false;
 		{
 			std::lock_guard<std::mutex> lock(g_readyMutex);
@@ -904,7 +1199,7 @@ namespace UI_LoadingScreen
 		}
 
 		const auto now = std::chrono::steady_clock::now();
-		if (!bHasPendingDownload && (now - g_lastPollTime) < kTickPollInterval)
+		if ((now - g_lastPollTime) < kTickPollInterval)
 			return;
 		g_lastPollTime = now;
 
@@ -916,8 +1211,29 @@ namespace UI_LoadingScreen
 		if (!loadingSub)
 			return;
 
+		// Do not patch or touch any loading screens during initial game boot / login!
+		if (!CheckInitialBootComplete(world, loadingSub, now))
+		{
+			g_lastObservedWorld = world;
+			g_wasLoadingPlaying = loadingSub->IsMovieOrLoadingScreenPlaying();
+			return;
+		}
+
+		// 1. If a newly downloaded HTTPS image is ready, wait until we have a valid travel loading screen
+		//    class so we don't decode and lose the texture before attaching it to a UPROPERTY Brush.
 		if (bHasPendingDownload)
 		{
+			SDK::UWidgetBlueprintGeneratedClass* canonical = ResolveCanonicalTravelClass(loadingSub);
+			if (!canonical)
+			{
+				if (!g_loggedMissingClassOnce)
+				{
+					g_loggedMissingClassOnce = true;
+					LogMissingTravelClassDiagnostics(loadingSub);
+				}
+				return;
+			}
+
 			DownloadedImage downloaded{};
 			{
 				std::lock_guard<std::mutex> lock(g_readyMutex);
@@ -938,8 +1254,8 @@ namespace UI_LoadingScreen
 				SDK::UTexture2D* importedTex = SDK::UKismetRenderingLibrary::ImportBufferAsTexture2D(world, bufferView);
 				if (MemoryHelpers::IsValidLiveUObject(importedTex))
 				{
-					const int patchedCount = ApplyTextureToTravelLoadingScreens(loadingSub, importedTex, true);
-					if (patchedCount > 0)
+					const PatchApplyResult applied = ApplyTextureToTravelLoadingScreens(loadingSub, importedTex, true);
+					if (applied.TotalCount() > 0)
 					{
 						g_activeTexture = importedTex;
 						g_activeUrl = downloaded.Url;
@@ -948,21 +1264,17 @@ namespace UI_LoadingScreen
 							std::lock_guard<std::mutex> lock(g_backoffMutex);
 							g_consecutiveDecodeFailures = 0;
 						}
-						Logger::Printf("[LoadingScreen] Armed travel loading screen (%d target(s)) with %s (%.1f KB)\n",
-							patchedCount,
+						Logger::Printf(
+							"[LoadingScreen] Armed travel loading screen (templates=[%s], live=[%s]) with %s (%.1f KB)\n",
+							JoinNames(applied.PatchedTemplates).c_str(),
+							JoinNames(applied.PatchedLive).c_str(),
 							g_activeUrl.c_str(),
 							static_cast<double>(downloaded.Bytes.size()) / 1024.0);
 					}
-					else
+					else if (!g_loggedMissingClassOnce)
 					{
-						if (!g_loggedMissingClassOnce)
-						{
-							g_loggedMissingClassOnce = true;
-							Logger::Printf("[LoadingScreen] Warning: No travel loading screen widget class found yet; will retry.\n");
-						}
-						// Keep texture around and retry applying on subsequent ticks while world/subsystem finishes initializing
-						g_activeTexture = importedTex;
-						g_activeUrl = downloaded.Url;
+						g_loggedMissingClassOnce = true;
+						LogMissingTravelClassDiagnostics(loadingSub);
 					}
 				}
 				else
@@ -1001,13 +1313,12 @@ namespace UI_LoadingScreen
 
 		const bool bActiveTextureAlive = MemoryHelpers::IsValidLiveUObject(g_activeTexture);
 
-		if (bActiveTextureAlive && !bPlayingNow)
+		if (bActiveTextureAlive)
 		{
-			// Ensure our canonical override and any newly switched travel loading screen class stay patched
 			SDK::UClass* currentContentClass = loadingSub->GetLoadingScreenContentWidget().Get();
 			const bool bNeedReapply =
 				g_patchedClassesForCurrentTexture.empty() ||
-				(IsExplicitNonLoginTravelClass(currentContentClass) &&
+				(IsValidPatchableTravelTemplate(currentContentClass) &&
 					g_patchedClassesForCurrentTexture.find(currentContentClass) == g_patchedClassesForCurrentTexture.end()) ||
 				(g_canonicalLoadingClass != nullptr && loadingSub->LoadingScreenOverrideClass.Get() != g_canonicalLoadingClass);
 
