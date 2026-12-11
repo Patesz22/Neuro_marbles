@@ -1,5 +1,6 @@
 #include "Race.h"
 #include "../main.h"
+#include <cmath>
 #include <cwchar>
 
 namespace Mode_Race
@@ -887,7 +888,7 @@ namespace Mode_Race
         return finalResults;
     }
 
-    void TurnCamera()
+    void TurnCamera(float freeCamDistance)
     {
         SDK::APlayerController* playerController = GetLocalPlayerController();
         SDK::APlayerCameraManager* cameraManager = nullptr;
@@ -930,7 +931,7 @@ namespace Mode_Race
             currentRot.Pitch = -89.0f;
             currentRot.Yaw = -113.0f;
 
-            cameraManager->FreeCamDistance = 4500.0f;
+            cameraManager->FreeCamDistance = freeCamDistance;
             playerController->K2_SetActorRotation(currentRot, false);
             cameraManager->K2_SetActorRotation(currentRot, false);
             playerController->SetControlRotation(currentRot);
@@ -955,6 +956,9 @@ namespace Mode_Race
     {
         if (outFocusedMarbleName)
             outFocusedMarbleName->clear();
+
+        if (!std::isfinite(distance) || distance <= 0.0f)
+            return false;
 
         bool bUpdated = false;
         SDK::APlayerController* playerController = GetLocalPlayerController();
@@ -1010,16 +1014,33 @@ namespace Mode_Race
                 if (marbleClass && viewTarget->IsA(marbleClass))
                 {
                     auto* marble = static_cast<SDK::AMarble*>(viewTarget);
+                    if (marble->_MinTargetArmLength > 0.0f && distance < marble->_MinTargetArmLength)
+                    {
+                        marble->_MinTargetArmLength = distance;
+                    }
+                    if (marble->_MaxTargetArmLength > 0.0f && distance > marble->_MaxTargetArmLength)
+                    {
+                        marble->_MaxTargetArmLength = distance;
+                    }
+                    marble->_InitialCameraBoomLength = distance;
+
+                    // AMarble stores its unreflected desired arm target at 0x0594
+                    // (between _TargetArmLengthZoomSpeed and _TargetArmLengthLerpSpeed)
+                    // and FInterpTo's _CameraBoom->TargetArmLength toward it on tick.
+                    constexpr uintptr_t kMarbleDesiredArmLengthOffset = 0x0594;
+                    const uintptr_t desiredArmLengthAddr = reinterpret_cast<uintptr_t>(marble) + kMarbleDesiredArmLengthOffset;
+                    int32_t rawTargetInt = 0;
+                    float currentDesiredArmLength = 0.0f;
+                    if (MemoryHelpers::SafeRead4Bytes(desiredArmLengthAddr, &rawTargetInt, &currentDesiredArmLength) &&
+                        std::isfinite(currentDesiredArmLength) &&
+                        currentDesiredArmLength >= 10.0f &&
+                        currentDesiredArmLength <= 25000.0f)
+                    {
+                        MemoryHelpers::SafeWriteFloat(desiredArmLengthAddr, distance);
+                    }
+
                     if (MemoryHelpers::IsValidLiveUObject(marble->_CameraBoom))
                     {
-                        if (marble->_MinTargetArmLength > 0.0f && distance < marble->_MinTargetArmLength)
-                        {
-                            marble->_MinTargetArmLength = distance;
-                        }
-                        if (marble->_MaxTargetArmLength > 0.0f && distance > marble->_MaxTargetArmLength)
-                        {
-                            marble->_MaxTargetArmLength = distance;
-                        }
                         marble->_CameraBoom->TargetArmLength = distance;
                         bUpdated = true;
                     }

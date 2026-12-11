@@ -90,7 +90,7 @@ namespace Mode_Race
 	std::string ProcessRaceResults(const int playersWanted);
 	std::string GetFirstPlaceFinishedPlayer();
 
-	void TurnCamera();
+	void TurnCamera(float freeCamDistance = 4500.0f);
 	bool SetFocusCameraDistance(float distance, std::string* outFocusedMarbleName = nullptr);
 	SDK::AActor* GetCurrentCameraViewTarget();
 

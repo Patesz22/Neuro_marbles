@@ -22,6 +22,22 @@ namespace MemoryHelpers
         }
     }
 
+    bool SafeWriteFloat(uintptr_t address, float value)
+    {
+        if (!address)
+            return false;
+
+        __try
+        {
+            *reinterpret_cast<float*>(address) = value;
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
     bool SafeCopyMemory(void* destination, void* source, size_t size)
     {
         if (!source || !destination || size <= 0) return false;

@@ -16,6 +16,7 @@ namespace SDK
 namespace MemoryHelpers
 {
     bool SafeRead4Bytes(uintptr_t address, int32_t* outInt, float* outFloat);
+    bool SafeWriteFloat(uintptr_t address, float value);
     bool SafeCopyMemory(void* destination, void* source, size_t size);
     bool IsValidLiveUObject(const SDK::UObject* Obj);
 }

@@ -2029,12 +2029,15 @@ namespace Mode_Race
 				if (currentViewTarget && currentViewTarget != lastCameraDistanceViewTarget)
 				{
 					lastCameraDistanceViewTarget = currentViewTarget;
-					SetFocusCameraDistance(desiredRaceCameraDistance);
-					pendingFocusCameraDistanceApplyUntil = now + std::chrono::milliseconds(250);
+				}
+				SetFocusCameraDistance(desiredRaceCameraDistance);
+				if (pendingFocusCameraDistanceApplyUntil != std::chrono::steady_clock::time_point{} &&
+					now >= pendingFocusCameraDistanceApplyUntil)
+				{
+					pendingFocusCameraDistanceApplyUntil = {};
 				}
 			}
-
-			if (pendingFocusCameraDistanceApplyUntil != std::chrono::steady_clock::time_point{})
+			else if (pendingFocusCameraDistanceApplyUntil != std::chrono::steady_clock::time_point{})
 			{
 				SetFocusCameraDistance(desiredRaceCameraDistance);
 				if (now >= pendingFocusCameraDistanceApplyUntil)
@@ -2063,7 +2066,7 @@ namespace Mode_Race
 
 				client.sendRegisterActions(actionsToRegister);
 
-			    TurnCamera();
+				TurnCamera(bCustomCameraDistanceActive ? desiredRaceCameraDistance : 4500.0f);
 
 				LiveRaceSnapshot openingSnap;
 				CollectLiveRaceSnapshot(state.ActiveCharacterName, openingSnap);
