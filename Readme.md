@@ -63,6 +63,13 @@ RadioCooldown = 15
 # Example: RadioStations = lofi|https://example.com/lofi.mp3,synthwave|https://example.com/synthwave.aac
 RadioStations =
 
+### Map / Travel Loading Screen Image Pool
+# 1 = enabled (default), 0 = disabled
+LoadingScreenEnabled = 1
+# Comma-separated HTTPS direct image URLs (PNG/JPG/BMP/TGA)
+# Example: LoadingScreenImages = https://example.com/loading1.png,https://example.com/loading2.jpg
+LoadingScreenImages =
+
 ### Debug Options
 # 0 = disabled, bot starts active automatically (default); 1 = start paused with widget inspector on left-click (press NUM1 to toggle)
 DebugWidgetInspector = 0

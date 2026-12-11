@@ -1,6 +1,7 @@
 #pragma once
 #include "main.h" 
 #include "Audio/RadioPlayer.h"
+#include "UI/LoadingScreenManager.h"
 #include "Gamemodes/GameModes.h"
 #include "Twitch/Twitch.h"
 
@@ -36,6 +37,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 	LoadConfig();
 	Logger::Init();
 	Audio_Radio::Initialize();
+	UI_LoadingScreen::Initialize();
 
 	Logger::Printf("==========================================\n");
 	Logger::Printf("     MARBLES ON STREAM - NEURO INTEGRATION\n");
@@ -90,6 +92,8 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 					lastHookRefreshTime = now;
 					GameThreadHook::EnsureHooksInstalled();
 				}
+
+				UI_LoadingScreen::Tick();
 
 				if (!bBotActive.load(std::memory_order_acquire))
 				{
@@ -283,6 +287,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 		Logger::Printf("Ejecting...\n");
 
 		bBotActive.store(false, std::memory_order_release);
+		UI_LoadingScreen::BeginShutdown();
 		Audio_Radio::BeginShutdown();
 		for (int i = 0; i < 15 && Audio_Radio::NeedsGameMusicRestore(); ++i)
 		{
@@ -293,6 +298,7 @@ DWORD WINAPI MainThread(LPVOID lpReserved)
 		Twitch.Stop();
 	}
 
+	UI_LoadingScreen::Shutdown();
 	Audio_Radio::Shutdown();
 	Mode_Race::FreeComplexActions();
 	Logger::Shutdown();
