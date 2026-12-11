@@ -127,8 +127,6 @@ namespace Mode_Race
 	static std::chrono::steady_clock::time_point pendingExitNextPollTime{};
 	static std::chrono::steady_clock::time_point pendingExitDetectedMenuTime{};
 	static std::chrono::steady_clock::time_point pendingExitDeadline{};
-	static std::chrono::steady_clock::time_point raceJoinLoadingWaitUntil{};
-	static std::chrono::steady_clock::time_point raceJoinableDetectedTime{};
 	static bool raceJoinActionsRegistered = false;
 	static constexpr auto kPostLoadActionDelay = std::chrono::seconds(5);
 	static std::chrono::steady_clock::time_point pendingFocusCameraDistanceApplyUntil{};
@@ -482,8 +480,6 @@ namespace Mode_Race
 		raceCommentaryReadyTime = {};
 		raceStartActionsReadyTime = {};
 		raceStartedActionsRegistered = false;
-		raceJoinLoadingWaitUntil = {};
-		raceJoinableDetectedTime = {};
 		raceJoinActionsRegistered = false;
 		communitySearchActionsRegistered = false;
 		communitySelectIndexActionRegistered = false;
@@ -1137,8 +1133,6 @@ namespace Mode_Race
 					Logger::Printf("[Action]: STAGE 4: Start initiated! Entering match...\n");
 					Logger::Printf("[Action] Waiting for map to load...\n");
 					ResetRaceSessionState(state, false);
-					const auto now = std::chrono::steady_clock::now();
-					raceJoinLoadingWaitUntil = now + kPostLoadActionDelay;
 					state.bIsLoadingScreen.store(true, std::memory_order_release);
 					state.CurrentState.store(STAGE_Race_Game_Joining, std::memory_order_release);
 
@@ -1667,8 +1661,6 @@ namespace Mode_Race
 				if (ClickNextRandomTrack())
 				{
 					ResetRaceSessionState(state, false);
-					const auto now = std::chrono::steady_clock::now();
-					raceJoinLoadingWaitUntil = now + kPostLoadActionDelay;
 					state.bIsLoadingScreen.store(true, std::memory_order_release);
 					state.CurrentState.store(STAGE_Race_Game_Joining, std::memory_order_release);
 					bSuccess = true;
@@ -1948,39 +1940,25 @@ namespace Mode_Race
 
 		if (currentState == STAGE_Race_Game_Joining)
 		{
-			const auto joinNow = std::chrono::steady_clock::now();
-			if (IsRaceJoinable())
+			if (IsRaceJoinable() && lastState == STAGE_Race_Game_Joining)
 			{
-				if (raceJoinableDetectedTime == std::chrono::steady_clock::time_point{})
+				state.bIsLoadingScreen.store(false, std::memory_order_release);
+				if (!raceJoinActionsRegistered)
 				{
-					raceJoinableDetectedTime = joinNow;
-					Logger::Printf("[STAGE 4/5] Race lobby detected; waiting 5s loading delay before enabling join actions...\n");
+					raceJoinActionsRegistered = true;
+					RegisterAnAction(EActionRegistry::Register, static_cast<ENeuroState>(-1), STAGE_Race_Game_Joining, client);
 				}
-
-				const bool bJoinLoadingDelayElapsed =
-					(raceJoinLoadingWaitUntil == std::chrono::steady_clock::time_point{} || joinNow >= raceJoinLoadingWaitUntil) &&
-					(joinNow >= raceJoinableDetectedTime + kPostLoadActionDelay);
-
-				if (bJoinLoadingDelayElapsed && lastState == STAGE_Race_Game_Joining)
+				if (!joinableSent)
 				{
-					state.bIsLoadingScreen.store(false, std::memory_order_release);
-					if (!raceJoinActionsRegistered)
-					{
-						raceJoinActionsRegistered = true;
-						RegisterAnAction(EActionRegistry::Register, static_cast<ENeuroState>(-1), STAGE_Race_Game_Joining, client);
-					}
-					if (!joinableSent)
-					{
-						std::string lobbyInfo = GetRaceLobbyContextInfo();
-						std::string joinMsg = "The race has loaded and the lobby is open for !play!";
-						if (!lobbyInfo.empty())
-							joinMsg += " [" + lobbyInfo + "]";
-						else
-							joinMsg += GetRaceModeJoinInfo();
+					std::string lobbyInfo = GetRaceLobbyContextInfo();
+					std::string joinMsg = "The race has loaded and the lobby is open for !play!";
+					if (!lobbyInfo.empty())
+						joinMsg += " [" + lobbyInfo + "]";
+					else
+						joinMsg += GetRaceModeJoinInfo();
 
-						client.sendContext(joinMsg, false);
-						joinableSent = true;
-					}
+					client.sendContext(joinMsg, false);
+					joinableSent = true;
 				}
 			}
 		}
