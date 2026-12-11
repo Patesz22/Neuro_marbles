@@ -84,7 +84,11 @@ namespace Mode_Race
 	int GetRaceDeadPlayerCount();
 	int GetRaceFinishedPlayerCount();
 
-	void ForceProceedToResults();
+	bool ForceProceedToResults();
+	bool IsRaceWinnerWidgetVisible();
+	bool IsRaceResultsWidgetVisible();
+	bool HasRaceResultsPopulated();
+	bool IsRaceActuallyFinished(std::string* outReason = nullptr);
 	std::vector<RaceResult> ExtractLiveScoreboard(int maxPlayersToFetch);
 	std::vector<RaceResult> ExtractResultsFromListView(int maxPlayersToFetch);
 	std::string ProcessRaceResults(const int playersWanted);

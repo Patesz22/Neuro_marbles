@@ -356,9 +356,27 @@ namespace Mode_Race
             return (bFoundDigit && value > 0) ? value : fallbackRank;
         }
 
+        bool IsWidgetEffectivelyVisible(SDK::UWidget* widget)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(widget))
+                return false;
+            if (!widget->IsVisible())
+                return false;
+
+            SDK::UPanelWidget* parent = widget->GetParent();
+            for (int depth = 0; depth < 16 && MemoryHelpers::IsValidLiveUObject(parent); ++depth)
+            {
+                if (!parent->IsVisible())
+                    return false;
+                parent = parent->GetParent();
+            }
+
+            return widget->IsRendered();
+        }
+
         std::string FormatSecondsClean(float seconds)
         {
-            if (seconds <= 0.0f || !std::isfinite(seconds))
+            if (seconds <= 0.0f || !std::isfinite(seconds) || seconds >= 86400.0f)
                 return "";
 
             char buf[64];
@@ -490,13 +508,13 @@ namespace Mode_Race
                 MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget->HeaderWidget))
             {
                 SDK::URaceHeaderWidgetY2* header = HUD->MarbleRaceWidget->HeaderWidget;
-                if (MemoryHelpers::IsValidLiveUObject(header->WorldRecordTextBlock) && header->WorldRecordTextBlock->IsVisible())
+                if (IsWidgetEffectivelyVisible(header->WorldRecordTextBlock))
                 {
                     std::string wr = GetWidgetTextUtf8(header->WorldRecordTextBlock);
                     if (!wr.empty())
                         return "World record: " + wr;
                 }
-                if (MemoryHelpers::IsValidLiveUObject(header->LocalRecordTextBlock) && header->LocalRecordTextBlock->IsVisible())
+                if (IsWidgetEffectivelyVisible(header->LocalRecordTextBlock))
                 {
                     std::string lr = GetWidgetTextUtf8(header->LocalRecordTextBlock);
                     if (!lr.empty())
@@ -712,43 +730,161 @@ namespace Mode_Race
         return CurrentGameMode ? CurrentGameMode->PlayersFinished : 0;
     }
 
-    void ForceProceedToResults()
+    namespace
     {
-        if (!SDK::UObject::GObjects)
-            return;
-
-        SDK::UClass* winnerClass = SDK::URaceWinnerWidgetY2::StaticClass();
-        if (!winnerClass)
-            return;
-
-        SDK::URaceWinnerWidgetY2* winnerWidget = nullptr;
-        const int initialCount = SDK::UObject::GObjects->Num();
-        for (int i = initialCount - 1; i >= 0; --i)
+        SDK::URaceWinnerWidgetY2* FindVisibleRaceWinnerWidget()
         {
-            if (i >= SDK::UObject::GObjects->Num())
-                break;
-
-            SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
-            if (!MemoryHelpers::IsValidLiveUObject(Obj))
-                continue;
-
-            if (Obj->IsA(winnerClass))
+            SDK::AMarbleRaceHUDY2* HUD = GetActiveMarbleHUD();
+            if (MemoryHelpers::IsValidLiveUObject(HUD) &&
+                MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget) &&
+                IsWidgetEffectivelyVisible(HUD->MarbleRaceWidget->RaceWinnerWidget))
             {
-                winnerWidget = static_cast<SDK::URaceWinnerWidgetY2*>(Obj);
-                break;
+                return HUD->MarbleRaceWidget->RaceWinnerWidget;
+            }
+
+            if (!SDK::UObject::GObjects)
+                return nullptr;
+
+            SDK::UClass* winnerClass = SDK::URaceWinnerWidgetY2::StaticClass();
+            if (!winnerClass)
+                return nullptr;
+
+            const int initialCount = SDK::UObject::GObjects->Num();
+            for (int i = initialCount - 1; i >= 0; --i)
+            {
+                if (i >= SDK::UObject::GObjects->Num())
+                    break;
+
+                SDK::UObject* Obj = SDK::UObject::GObjects->GetByIndex(i);
+                if (!MemoryHelpers::IsValidLiveUObject(Obj) || !Obj->IsA(winnerClass))
+                    continue;
+
+                auto* candidate = static_cast<SDK::URaceWinnerWidgetY2*>(Obj);
+                if (IsWidgetEffectivelyVisible(candidate))
+                {
+                    return candidate;
+                }
+            }
+
+            return nullptr;
+        }
+    }
+
+    bool IsRaceWinnerWidgetVisible()
+    {
+        return FindVisibleRaceWinnerWidget() != nullptr;
+    }
+
+    bool IsRaceResultsWidgetVisible()
+    {
+        SDK::AMarbleRaceHUDY2* HUD = GetActiveMarbleHUD();
+        if (MemoryHelpers::IsValidLiveUObject(HUD) &&
+            MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget) &&
+            IsWidgetEffectivelyVisible(HUD->MarbleRaceWidget->RaceResultsWidget))
+        {
+            return true;
+        }
+
+        SDK::URaceResultsWidgetY2* resultsWidget = GetActiveRaceResultsWidget();
+        return IsWidgetEffectivelyVisible(resultsWidget);
+    }
+
+    bool HasRaceResultsPopulated()
+    {
+        SDK::URaceResultsWidgetY2* resultsWidget = nullptr;
+        SDK::AMarbleRaceHUDY2* HUD = GetActiveMarbleHUD();
+        if (MemoryHelpers::IsValidLiveUObject(HUD) &&
+            MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget) &&
+            MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget->RaceResultsWidget))
+        {
+            resultsWidget = HUD->MarbleRaceWidget->RaceResultsWidget;
+        }
+        if (!resultsWidget)
+        {
+            resultsWidget = GetActiveRaceResultsWidget();
+        }
+        if (!MemoryHelpers::IsValidLiveUObject(resultsWidget) ||
+            !MemoryHelpers::IsValidLiveUObject(resultsWidget->RaceResultsListView))
+        {
+            return false;
+        }
+        return resultsWidget->RaceResultsListView->ListItems.Num() > 0;
+    }
+
+    bool IsRaceActuallyFinished(std::string* outReason)
+    {
+        SDK::AMarbleRaceGameMode* GameMode = GetMarbleGameMode();
+        if (!MemoryHelpers::IsValidLiveUObject(GameMode))
+            return false;
+
+        const bool bWinnerVisible = IsRaceWinnerWidgetVisible();
+        const bool bResultsVisible = IsRaceResultsWidgetVisible();
+        const bool bFlagFinished = GameMode->bRaceFinished;
+
+        SDK::UClass* survivalModeClass = SDK::AProceduralSurvivalGameMode::StaticClass();
+        const bool bIsSurvival = (survivalModeClass != nullptr && GameMode->IsA(survivalModeClass));
+        int survivorsRemaining = -1;
+        int piecesSurvived = -1;
+        if (bIsSurvival)
+        {
+            SDK::AMarbleRaceGameState* baseGS = GetActiveRaceGameState(GameMode);
+            SDK::UClass* survivalStateClass = SDK::AProceduralSurvivalGameState::StaticClass();
+            if (MemoryHelpers::IsValidLiveUObject(baseGS) &&
+                survivalStateClass != nullptr &&
+                baseGS->IsA(survivalStateClass))
+            {
+                auto* survivalGS = static_cast<SDK::AProceduralSurvivalGameState*>(baseGS);
+                survivorsRemaining = survivalGS->SurvivorsRemaining;
+                piecesSurvived = survivalGS->PiecesSurvived;
             }
         }
 
+        bool bFinished = false;
+        if (bWinnerVisible || bResultsVisible)
+        {
+            bFinished = true;
+        }
+        else if (bFlagFinished)
+        {
+            if (!bIsSurvival || survivorsRemaining <= 0)
+            {
+                bFinished = true;
+            }
+        }
+
+        if (bFinished && outReason)
+        {
+            const std::string modeName = GameMode->Class ? GameMode->Class->GetName() : "<unknown>";
+            char buf[256];
+            snprintf(buf, sizeof(buf),
+                "mode=%s bRaceFinished=%d joined=%d finished=%d dead=%d winnerVis=%d resultsVis=%d survival=%d survivors=%d pieces=%d",
+                modeName.c_str(),
+                bFlagFinished ? 1 : 0,
+                GameMode->PlayersJoined,
+                GameMode->PlayersFinished,
+                GameMode->PlayersEliminated,
+                bWinnerVisible ? 1 : 0,
+                bResultsVisible ? 1 : 0,
+                bIsSurvival ? 1 : 0,
+                survivorsRemaining,
+                piecesSurvived);
+            *outReason = buf;
+        }
+
+        return bFinished;
+    }
+
+    bool ForceProceedToResults()
+    {
+        SDK::URaceWinnerWidgetY2* winnerWidget = FindVisibleRaceWinnerWidget();
         if (winnerWidget)
         {
             Logger::Printf("[Action Function]: Forcing game out of 'Awaiting' state and triggering Continue...\n");
             winnerWidget->SetIsAwaitingMatchResults(false);
             winnerWidget->OnContinueButtonClicked();
+            return true;
         }
-        else
-        {
-            Logger::Printf("[Action Function]: RaceWinnerWidgetY2 not found in memory.\n");
-        }
+        return false;
     }
 
     std::vector<RaceResult> ExtractResultsFromListView(int maxPlayersToFetch)
@@ -1565,8 +1701,7 @@ namespace Mode_Race
         if (RaceWidget && MemoryHelpers::IsValidLiveUObject(RaceWidget->HeaderWidget))
         {
             SDK::URaceHeaderWidgetY2* Header = RaceWidget->HeaderWidget;
-            if (MemoryHelpers::IsValidLiveUObject(Header->ForceRaceEndTimerTextBlock) &&
-                Header->ForceRaceEndTimerTextBlock->IsVisible())
+            if (IsWidgetEffectivelyVisible(Header->ForceRaceEndTimerTextBlock))
             {
                 std::string timerText = GetWidgetTextUtf8(Header->ForceRaceEndTimerTextBlock);
                 if (!timerText.empty() && timerText != "0" && timerText != "0:00" && timerText != "00:00")

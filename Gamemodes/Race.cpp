@@ -102,6 +102,7 @@ namespace Mode_Race
 	static bool hasPerformedCommunitySearch = false;
 	static int raceFinishStep = 0;
 	static std::chrono::steady_clock::time_point raceFinishStepTime{};
+	static std::chrono::steady_clock::time_point raceFinishDeadline{};
 
 	enum class EPendingMapOp
 	{
@@ -486,6 +487,7 @@ namespace Mode_Race
 		hasPerformedCommunitySearch = false;
 		raceFinishStep = 0;
 		raceFinishStepTime = {};
+		raceFinishDeadline = {};
 		pendingMapOp = EPendingMapOp::None;
 		pendingMapAction = {};
 		pendingMapMinWaitTime = {};
@@ -1283,9 +1285,11 @@ namespace Mode_Race
 
 		case STAGE_Race_Game_Started:
 		{
-			SDK::AMarbleRaceGameMode* GameMode = GetMarbleGameMode();
-			if (GameMode && GameMode->bRaceFinished)
+			std::string finishReason;
+			if ((raceStartedActionsRegistered || IsRaceWinnerWidgetVisible() || IsRaceResultsWidgetVisible()) &&
+				IsRaceActuallyFinished(&finishReason))
 			{
+				Logger::Printf("[STAGE 6->7] Race finish detected during action (%s).\n", finishReason.c_str());
 				state.CurrentState.store(STAGE_Race_Game_Finished, std::memory_order_release);
 				raceFinishStep = 0;
 				resp = "The race has already finished!";
@@ -2184,12 +2188,12 @@ namespace Mode_Race
 				raceStartedActionsRegistered = true;
 			}
 
-			SDK::AMarbleRaceGameMode* activeGameMode = GetMarbleGameMode();
-			const int totalPlayers = GetRaceTotalPlayerCount();
+			std::string finishReason;
 			if (!bIsWaitingForResults &&
-				((totalPlayers > 0 && (GetRaceFinishedPlayerCount() + GetRaceDeadPlayerCount()) >= totalPlayers) ||
-				 (raceStartedActionsRegistered && activeGameMode && activeGameMode->bRaceFinished)))
+				(raceStartedActionsRegistered || IsRaceWinnerWidgetVisible() || IsRaceResultsWidgetVisible()) &&
+				IsRaceActuallyFinished(&finishReason))
 			{
+				Logger::Printf("[STAGE 6->7] Race finish detected (%s).\n", finishReason.c_str());
 				state.CurrentState.store(STAGE_Race_Game_Finished, std::memory_order_release);
 				raceFinishStep = 0;
 				break;
@@ -2550,17 +2554,45 @@ namespace Mode_Race
 			if (raceFinishStep == 0)
 			{
 				raceFinishStepTime = now + std::chrono::seconds(3);
+				raceFinishDeadline = now + std::chrono::seconds(12);
 				raceFinishStep = 1;
 			}
 			else if (raceFinishStep == 1 && now >= raceFinishStepTime)
 			{
-				ForceProceedToResults();
-				Logger::Printf("[Action]: Race finished, continue button pressed.\n");
-				raceFinishStepTime = now + std::chrono::seconds(1);
-				raceFinishStep = 2;
+				if (IsRaceResultsWidgetVisible())
+				{
+					Logger::Printf("[Action]: Race results screen already visible.\n");
+					raceFinishStepTime = now + std::chrono::milliseconds(500);
+					raceFinishDeadline = now + std::chrono::seconds(5);
+					raceFinishStep = 2;
+				}
+				else if (ForceProceedToResults())
+				{
+					Logger::Printf("[Action]: Race finished, continue button pressed.\n");
+					raceFinishStepTime = now + std::chrono::seconds(1);
+					raceFinishDeadline = now + std::chrono::seconds(6);
+					raceFinishStep = 2;
+				}
+				else if (now >= raceFinishDeadline)
+				{
+					Logger::Printf("[Action]: Timed out waiting for visible RaceWinnerWidgetY2; checking results screen directly.\n");
+					raceFinishStepTime = now;
+					raceFinishDeadline = now + std::chrono::seconds(2);
+					raceFinishStep = 2;
+				}
+				else
+				{
+					raceFinishStepTime = now + std::chrono::milliseconds(200);
+				}
 			}
 			else if (raceFinishStep == 2 && now >= raceFinishStepTime)
 			{
+				if (!HasRaceResultsPopulated() && now < raceFinishDeadline)
+				{
+					raceFinishStepTime = now + std::chrono::milliseconds(200);
+					break;
+				}
+
 				std::string top10 = ProcessRaceResults(10);
 				LiveRaceSnapshot endSnap;
 				CollectLiveRaceSnapshot(state.ActiveCharacterName, endSnap);
@@ -2587,6 +2619,7 @@ namespace Mode_Race
 				state.IsGravityModified = false;
 
 				raceFinishStep = 0;
+				raceFinishDeadline = {};
 				state.CurrentState.store(STAGE_Race_Game_At_Results, std::memory_order_release);
 			}
 			break;
