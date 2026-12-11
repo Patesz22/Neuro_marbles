@@ -13,8 +13,8 @@
 #include <condition_variable>
 
 #include "json/json.hpp"
-#include "Logging/Logging.h"
-#include "Config/NeuroConfig.h"
+#include "Core/Logging.h"
+#include "Core/Config.h"
 
 namespace NeuroIXWebsocket
 {
