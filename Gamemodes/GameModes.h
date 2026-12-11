@@ -30,7 +30,6 @@ namespace Mode_Race
     extern NeuroIXWebsocket::Action actRaceFocusFirst;
     extern NeuroIXWebsocket::Action actRaceFocusSecond;
     extern NeuroIXWebsocket::Action actRaceFocusThird;
-    extern NeuroIXWebsocket::Action actRotateCamera;
     extern NeuroIXWebsocket::Action actResultMainMenu;
     extern NeuroIXWebsocket::Action actResultNextRandomMap;
 

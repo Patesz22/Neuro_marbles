@@ -130,13 +130,13 @@ namespace Mode_Race
 	static std::chrono::steady_clock::time_point pendingExitDeadline{};
 	static bool raceJoinActionsRegistered = false;
 	static constexpr auto kPostLoadActionDelay = std::chrono::seconds(5);
-	static std::chrono::steady_clock::time_point pendingFocusCameraDistanceApplyUntil{};
 	static constexpr float kDefaultRaceCameraDistance = 1500.0f;
 	static constexpr float kMinRaceCameraDistance = 150.0f;
 	static constexpr float kMaxRaceCameraDistance = 6000.0f;
 	static float desiredRaceCameraDistance = kDefaultRaceCameraDistance;
 	static bool bCustomCameraDistanceActive = false;
-	static SDK::AActor* lastCameraDistanceViewTarget = nullptr;
+	static bool bCinematicCameraActive = false;
+	static std::chrono::steady_clock::time_point nextCinematicCameraRetryTime{};
 
 	bool IsExitToMenuPending()
 	{
@@ -201,7 +201,6 @@ namespace Mode_Race
 	NeuroIXWebsocket::Action actRaceFocusFirst("race_focus_first_place", "Focus the first place player in view", empty_schema);
 	NeuroIXWebsocket::Action actRaceFocusSecond("race_focus_second_place", "Focus the second place player in view", empty_schema);
 	NeuroIXWebsocket::Action actRaceFocusThird("race_focus_third_place", "Focus the third place player in view", empty_schema);
-	NeuroIXWebsocket::Action actRotateCamera("rotate_cam", "Rotate the camera so chat can see better", empty_schema);
 	NeuroIXWebsocket::Action actResultMainMenu("result_exit_race_menu", "Exit to main menu after seeing the results.", empty_schema);
 	NeuroIXWebsocket::Action actResultNextRandomMap("result_next_random_map", "Start the next map, randomly", empty_schema);
 
@@ -504,10 +503,10 @@ namespace Mode_Race
 		pendingExitDetectedMenuTime = {};
 		pendingExitDeadline = {};
 		state.bIsLoadingScreen.store(false, std::memory_order_release);
-		pendingFocusCameraDistanceApplyUntil = {};
 		desiredRaceCameraDistance = kDefaultRaceCameraDistance;
 		bCustomCameraDistanceActive = false;
-		lastCameraDistanceViewTarget = nullptr;
+		bCinematicCameraActive = false;
+		nextCinematicCameraRetryTime = {};
 		state.ActiveMassModifiers.clear();
 		state.ActiveSizeModifiers.clear();
 		state.IsGravityModified = false;
@@ -661,7 +660,7 @@ namespace Mode_Race
 			}
 		}
 
-		msg += " Focus actions (race_focus_first_place, race_focus_second_place, race_focus_third_place) and race modifiers (set_global_gravity, set_marble_mass, set_marble_size) are now unlocked.";
+		msg += " Focus actions (race_focus_first_place, race_focus_second_place, race_focus_third_place), camera distance control (set_camera_distance), and race modifiers (set_global_gravity, set_marble_mass, set_marble_size) are now unlocked.";
 		return msg;
 	}
 
@@ -1183,8 +1182,9 @@ namespace Mode_Race
 					telemetry.ResetLiveRace();
 					desiredRaceCameraDistance = kDefaultRaceCameraDistance;
 					bCustomCameraDistanceActive = false;
-					lastCameraDistanceViewTarget = nullptr;
-					pendingFocusCameraDistanceApplyUntil = {};
+					bCinematicCameraActive = false;
+					nextCinematicCameraRetryTime = {};
+					ResetCinematicCameraState();
 					raceCommentaryReadyTime = now + std::chrono::seconds(10);
 					raceStartActionsReadyTime = now + std::chrono::seconds(11);
 					telemetry.nextTelemetrySampleTime = raceCommentaryReadyTime;
@@ -1290,6 +1290,11 @@ namespace Mode_Race
 				IsRaceActuallyFinished(&finishReason))
 			{
 				Logger::Printf("[STAGE 6->7] Race finish detected during action (%s).\n", finishReason.c_str());
+				if (bCinematicCameraActive)
+				{
+					bCinematicCameraActive = false;
+					SetCinematicCameraEnabled(false);
+				}
 				state.CurrentState.store(STAGE_Race_Game_Finished, std::memory_order_release);
 				raceFinishStep = 0;
 				resp = "The race has already finished!";
@@ -1334,10 +1339,14 @@ namespace Mode_Race
 					focusPosition = 3;
 				}
 
-				PressKey(focusKey);
-				lastCameraDistanceViewTarget = nullptr;
-				SetFocusCameraDistance(desiredRaceCameraDistance);
-				pendingFocusCameraDistanceApplyUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+				if (!FocusMarbleAtPositionSmooth(focusPosition, 0.85f))
+				{
+					PressKey(focusKey);
+				}
+				if (bCustomCameraDistanceActive)
+				{
+					SetFocusCameraDistance(desiredRaceCameraDistance);
+				}
 
 				bSuccess = true;
 				resp = GetPositionFocusSummary(focusPosition);
@@ -1382,14 +1391,11 @@ namespace Mode_Race
 					const float clampedDistance = static_cast<float>(requestedDistance);
 					desiredRaceCameraDistance = clampedDistance;
 					bCustomCameraDistanceActive = true;
-					lastCameraDistanceViewTarget = nullptr;
 
 					std::string focusedMarbleName;
 					const bool bApplied = SetFocusCameraDistance(desiredRaceCameraDistance, &focusedMarbleName);
 					if (bApplied)
 					{
-						lastCameraDistanceViewTarget = GetCurrentCameraViewTarget();
-						pendingFocusCameraDistanceApplyUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
 
 						char distBuf[32];
 						const double rounded = std::round(requestedDistance);
@@ -2127,26 +2133,22 @@ namespace Mode_Race
 		case STAGE_Race_Game_Started:
 		{
 			const auto now = std::chrono::steady_clock::now();
-			if (bCustomCameraDistanceActive)
+			if (bCinematicCameraActive)
 			{
-				SDK::AActor* currentViewTarget = GetCurrentCameraViewTarget();
-				if (currentViewTarget && currentViewTarget != lastCameraDistanceViewTarget)
-				{
-					lastCameraDistanceViewTarget = currentViewTarget;
-				}
-				SetFocusCameraDistance(desiredRaceCameraDistance);
-				if (pendingFocusCameraDistanceApplyUntil != std::chrono::steady_clock::time_point{} &&
-					now >= pendingFocusCameraDistanceApplyUntil)
-				{
-					pendingFocusCameraDistanceApplyUntil = {};
-				}
+				UpdateCinematicCamera(bCustomCameraDistanceActive, desiredRaceCameraDistance);
 			}
-			else if (pendingFocusCameraDistanceApplyUntil != std::chrono::steady_clock::time_point{})
+			else if (raceStartedActionsRegistered && now >= nextCinematicCameraRetryTime)
 			{
-				SetFocusCameraDistance(desiredRaceCameraDistance);
-				if (now >= pendingFocusCameraDistanceApplyUntil)
+				std::string cineTargetName;
+				if (SetCinematicCameraEnabled(true, &cineTargetName))
 				{
-					pendingFocusCameraDistanceApplyUntil = {};
+					bCinematicCameraActive = true;
+					Logger::Printf("[STAGE 6] Cinematic camera enabled (target=%s).\n",
+						cineTargetName.empty() ? "<leader>" : cineTargetName.c_str());
+				}
+				else
+				{
+					nextCinematicCameraRetryTime = now + std::chrono::seconds(1);
 				}
 			}
 
@@ -2170,7 +2172,18 @@ namespace Mode_Race
 
 				client.sendRegisterActions(actionsToRegister);
 
-				TurnCamera(bCustomCameraDistanceActive ? desiredRaceCameraDistance : 4500.0f);
+				std::string cineTargetName;
+				if (SetCinematicCameraEnabled(true, &cineTargetName))
+				{
+					bCinematicCameraActive = true;
+					Logger::Printf("[STAGE 6] Cinematic camera auto-enabled at race start (target=%s).\n",
+						cineTargetName.empty() ? "<leader>" : cineTargetName.c_str());
+				}
+				else
+				{
+					nextCinematicCameraRetryTime = now + std::chrono::seconds(1);
+					Logger::Printf("[STAGE 6] Warning: Could not enable cinematic camera at race start; will retry.\n");
+				}
 
 				LiveRaceSnapshot openingSnap;
 				CollectLiveRaceSnapshot(state.ActiveCharacterName, openingSnap);
@@ -2194,6 +2207,11 @@ namespace Mode_Race
 				IsRaceActuallyFinished(&finishReason))
 			{
 				Logger::Printf("[STAGE 6->7] Race finish detected (%s).\n", finishReason.c_str());
+				if (bCinematicCameraActive)
+				{
+					bCinematicCameraActive = false;
+					SetCinematicCameraEnabled(false);
+				}
 				state.CurrentState.store(STAGE_Race_Game_Finished, std::memory_order_release);
 				raceFinishStep = 0;
 				break;

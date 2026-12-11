@@ -147,7 +147,7 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 		}
 		else
 		{
-			unregisterStageActions({ "race_focus_first_place", "race_focus_second_place", "race_focus_third_place", /*"rotate_cam",*/ "set_global_gravity", "set_marble_mass", "set_marble_size", "set_camera_distance" });
+			unregisterStageActions({ "race_focus_first_place", "race_focus_second_place", "race_focus_third_place", "set_global_gravity", "set_marble_mass", "set_marble_size", "set_camera_distance" });
 			Mode_Race::SetRaceStartedActionsRegistered(false);
 		}
 		break;
