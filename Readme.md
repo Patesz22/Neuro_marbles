@@ -81,8 +81,9 @@ See [`Documentations/Twitch.md`](./Documentations/Twitch.md) for the full list o
 
 ### Requirements
 - **Windows x64** and Windows SDK
-- **Dumper-7 Unreal Engine SDK headers/sources** placed in `SDK/`
-- **Dependencies:** OpenSSL headers/static libs under `Dependencies/OpenSSL/`
+- **Dependencies:** 
+  - OpenSSL headers/static libs under `Dependencies/OpenSSL/`
+  - json.hpp in `json/json.hpp`
 
 ### Build Steps
 1. Clone the repository and generate/place the game's `SDK/` dump files at the repository root.
