@@ -247,6 +247,10 @@ namespace Mode_Race
             std::chrono::steady_clock::time_point springLastStepTime{};
             std::chrono::steady_clock::time_point springLastExitTime{};
             std::chrono::steady_clock::time_point springLastBlockedSearchTime{};
+            std::chrono::steady_clock::time_point lastPlayerSwitchTime{};
+            std::chrono::steady_clock::time_point cameraCollisionSince{};
+            std::chrono::steady_clock::time_point cameraCollisionClearSince{};
+            std::chrono::steady_clock::time_point lastCollisionRecoveryTime{};
             float elapsedSec = 0.0f;
             float currentYaw = -113.0f;
             float currentPitch = -26.0f;
@@ -255,6 +259,13 @@ namespace Mode_Race
             float currentBoomRotLagSpeed = 5.0f;
             int lastLoggedShot = -1;
             int reacquireFailures = 0;
+            int collisionRecoveryStreak = 0;
+            int prevDirectorTelemetryCollisionFrames = 0;
+            bool bHasPrevDirectorTelemetry = false;
+            std::string lastCollisionHitName;
+            std::string lastLoggedViewedPlayer;
+            std::string pendingViewedPlayer;
+            int pendingViewedPlayerStreak = 0;
 
             ECinematicDirectorStyle activeDirectorStyle = ECinematicDirectorStyle::HighCrane;
             ECinematicDirectorStyle prevDirectorStyle = ECinematicDirectorStyle::WideBroadcast;
@@ -357,6 +368,46 @@ namespace Mode_Race
         constexpr int64_t kDirectorBlockedSeedRecoveryMs = 1750;
         constexpr int64_t kDirectorReplanCooldownMs = 950;
         constexpr int64_t kDirectorEnclosedReplanCooldownMs = 3000;
+        constexpr int64_t kDefaultMinPlayerSwitchDelayMs = 3000;
+        constexpr int64_t kDefaultCameraCollisionRecoveryMs = 800;
+        constexpr int64_t kCameraCollisionClearGraceMs = 300;
+        constexpr int64_t kCameraCollisionRecoveryCooldownMs = 1200;
+
+        int64_t GetMinPlayerSwitchDelayMs()
+        {
+            const int cfgMs = GetConfigInt("CameraMinPlayerSwitchDelayMs", static_cast<int>(kDefaultMinPlayerSwitchDelayMs));
+            return static_cast<int64_t>(std::clamp(cfgMs, 0, 30000));
+        }
+
+        int64_t GetCameraCollisionRecoveryMs()
+        {
+            const int cfgMs = GetConfigInt("CameraCollisionRecoveryMs", static_cast<int>(kDefaultCameraCollisionRecoveryMs));
+            return static_cast<int64_t>(std::clamp(cfgMs, 150, 10000));
+        }
+
+        int64_t GetRemainingPlayerSwitchDelayMs(const std::chrono::steady_clock::time_point& now)
+        {
+            const int64_t minDelayMs = GetMinPlayerSwitchDelayMs();
+            if (minDelayMs <= 0 || g_CineCam.lastPlayerSwitchTime == std::chrono::steady_clock::time_point{})
+                return 0;
+
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now - g_CineCam.lastPlayerSwitchTime).count();
+            if (elapsedMs >= minDelayMs)
+                return 0;
+
+            return minDelayMs - elapsedMs;
+        }
+
+        std::string FormatPlayerSwitchWaitMessage(int64_t remainingMs)
+        {
+            const double sec = static_cast<double>((std::max)(remainingMs, static_cast<int64_t>(100))) / 1000.0;
+            char buf[128];
+            snprintf(buf, sizeof(buf),
+                "Camera just switched players. Please wait %.1f more second(s) before switching again.",
+                sec);
+            return std::string(buf);
+        }
 
         const char* AutoCameraShotTypeToString(SDK::ERaceAutoCameraShotType shot)
         {
@@ -949,6 +1000,16 @@ namespace Mode_Race
             g_CineCam.bHasPlinkoLockedYaw = false;
             g_CineCam.bHasSpringTunnelExit = false;
             g_CineCam.lastLoggedShot = -1;
+            g_CineCam.lastLoggedViewedPlayer.clear();
+            g_CineCam.pendingViewedPlayer.clear();
+            g_CineCam.pendingViewedPlayerStreak = 0;
+            g_CineCam.cameraCollisionSince = {};
+            g_CineCam.cameraCollisionClearSince = {};
+            g_CineCam.lastCollisionRecoveryTime = {};
+            g_CineCam.collisionRecoveryStreak = 0;
+            g_CineCam.prevDirectorTelemetryCollisionFrames = 0;
+            g_CineCam.bHasPrevDirectorTelemetry = false;
+            g_CineCam.lastCollisionHitName.clear();
             HideRacePlayerCard();
 
             std::string shotName = "Broadcast";
@@ -1681,6 +1742,113 @@ namespace Mode_Race
             return false;
         }
 
+        // Detects when the camera lens itself is physically colliding with, embedded inside, or pressed directly against
+        // a solid opaque map piece (ignores marbles, camera actors, hidden colliders, and transparent glass).
+        bool ProbeCameraBodyCollision(
+            SDK::UObject* worldContext,
+            const SDK::FVector& camPos,
+            const SDK::FVector& targetLoc,
+            std::string* outHitName,
+            SDK::FVector* outHitNormal)
+        {
+            if (outHitName)
+                outHitName->clear();
+            if (outHitNormal)
+                *outHitNormal = SDK::FVector{ 0.0, 0.0, 1.0 };
+
+            if (!MemoryHelpers::IsValidLiveUObject(worldContext))
+                return false;
+
+            if (!std::isfinite(camPos.X) || !std::isfinite(camPos.Y) || !std::isfinite(camPos.Z))
+                return false;
+
+            auto describeHit = [](const SDK::FHitResult& hit) -> std::string
+            {
+                if (SDK::UPrimitiveComponent* comp = hit.Component.Get())
+                {
+                    if (MemoryHelpers::IsValidLiveUObject(comp))
+                    {
+                        if (SDK::AActor* owner = comp->GetOwner())
+                        {
+                            if (MemoryHelpers::IsValidLiveUObject(owner))
+                                return owner->GetName() + "." + comp->GetName();
+                        }
+                        return comp->GetName();
+                    }
+                }
+                return "map_piece";
+            };
+
+            // 1. Short vertical sphere sweep centered directly on the camera lens (catches overlap/embedding in map pieces).
+            {
+                const SDK::TArray<SDK::AActor*> emptyIgnore{};
+                const SDK::FLinearColor zeroColor{ 0.0f, 0.0f, 0.0f, 0.0f };
+                const SDK::FVector sStart{ camPos.X, camPos.Y, camPos.Z + 8.0 };
+                const SDK::FVector sEnd{ camPos.X, camPos.Y, camPos.Z - 8.0 };
+                SDK::FHitResult sphereHit{};
+                const bool bHit = SDK::UKismetSystemLibrary::SphereTraceSingle(
+                    worldContext,
+                    sStart,
+                    sEnd,
+                    34.0f,
+                    SDK::ETraceTypeQuery::TraceTypeQuery2,
+                    false,
+                    emptyIgnore,
+                    SDK::EDrawDebugTrace::None,
+                    &sphereHit,
+                    true,
+                    zeroColor,
+                    zeroColor,
+                    0.0f);
+
+                if (bHit && sphereHit.bBlockingHit && !IsHitTransparentOrIgnored(sphereHit))
+                {
+                    if (outHitName)
+                        *outHitName = describeHit(sphereHit);
+                    if (outHitNormal && std::isfinite(sphereHit.ImpactNormal.X) &&
+                        std::isfinite(sphereHit.ImpactNormal.Y) && std::isfinite(sphereHit.ImpactNormal.Z))
+                    {
+                        *outHitNormal = sphereHit.ImpactNormal;
+                    }
+                    return true;
+                }
+            }
+
+            // 2. Short 60cm opaque ray from camera lens toward the target marble (catches lens wedged directly against
+            //    or inside a single-sided map piece wall that ProbeCameraSightline's 24cm inset/0.94f skip ignores).
+            if (std::isfinite(targetLoc.X) && std::isfinite(targetLoc.Y) && std::isfinite(targetLoc.Z))
+            {
+                const double dx = targetLoc.X - camPos.X;
+                const double dy = targetLoc.Y - camPos.Y;
+                const double dz = (targetLoc.Z + 24.0) - camPos.Z;
+                const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (std::isfinite(dist) && dist > 80.0)
+                {
+                    const double probeLen = (std::min)(60.0, dist * 0.35);
+                    const double invDist = 1.0 / dist;
+                    const SDK::FVector rayEnd{
+                        camPos.X + dx * invDist * probeLen,
+                        camPos.Y + dy * invDist * probeLen,
+                        camPos.Z + dz * invDist * probeLen
+                    };
+                    SDK::FHitResult nearHit{};
+                    if (TraceFirstOpaqueHit(worldContext, camPos, rayEnd, 10.0f, nearHit, nullptr))
+                    {
+                        if (outHitName)
+                            *outHitName = describeHit(nearHit);
+                        if (outHitNormal && std::isfinite(nearHit.ImpactNormal.X) &&
+                            std::isfinite(nearHit.ImpactNormal.Y) && std::isfinite(nearHit.ImpactNormal.Z))
+                        {
+                            *outHitNormal = nearHit.ImpactNormal;
+                        }
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
         bool FindBestUnblockedCameraAngle(
             SDK::AMarble* marble,
             const SDK::FVector& marbleLoc,
@@ -1728,7 +1896,12 @@ namespace Mode_Race
                         const float candYaw = static_cast<float>(NormalizeAngleDeg(static_cast<double>(preferredYaw) + static_cast<double>(yawOff)));
                         const SDK::FVector candPos = ComputeSpringArmCameraPos(pivot, candPitch, candYaw, armLen, socketOffsetZ);
                         float clearFrac = 1.0f;
-                        const bool bClear = ProbeCameraSightline(marble, marbleLoc, candPos, &clearFrac);
+                        bool bClear = ProbeCameraSightline(marble, marbleLoc, candPos, &clearFrac);
+                        if (bClear && ProbeCameraBodyCollision(marble, candPos, marbleLoc, nullptr, nullptr))
+                        {
+                            bClear = false;
+                            clearFrac = (std::min)(clearFrac, 0.50f);
+                        }
 
                         const double yawDeltaCurrent = std::abs(NormalizeAngleDeg(static_cast<double>(candYaw) - static_cast<double>(currentYaw)));
                         const double pitchDeltaCurrent = std::abs(static_cast<double>(candPitch) - static_cast<double>(currentPitch));
@@ -3283,6 +3456,197 @@ namespace Mode_Race
             ComputeAndStepDirectorSpringCamera(director, leader, g_CineCam.springCustomDistMult, dt);
         }
 
+        void LogCameraPlayerSwitch(
+            const std::string& newPlayerName,
+            SDK::AMarble* marble,
+            const char* contextLabel,
+            bool bForceLog = false)
+        {
+            if (newPlayerName.empty())
+                return;
+
+            const bool bSamePlayer = EqualsIgnoreCase(g_CineCam.lastLoggedViewedPlayer, newPlayerName);
+            if (!bForceLog && bSamePlayer)
+                return;
+
+            const std::string prevPlayer = g_CineCam.lastLoggedViewedPlayer;
+            g_CineCam.lastLoggedViewedPlayer = newPlayerName;
+            g_CineCam.pendingViewedPlayer.clear();
+            g_CineCam.pendingViewedPlayerStreak = 0;
+
+            int rank = 0;
+            float trackLeftM = -1.0f;
+            const InternalPlacementSnapshot& placement = GetInternalPlacementList();
+            if (placement.bValid)
+            {
+                for (const auto& entry : placement.Entries)
+                {
+                    if ((marble && entry.Marble == marble) || EqualsIgnoreCase(entry.Name, newPlayerName))
+                    {
+                        rank = entry.Rank;
+                        trackLeftM = entry.TrackDistanceLeftMeters;
+                        break;
+                    }
+                }
+            }
+            if (trackLeftM < 0.0f && MemoryHelpers::IsValidLiveUObject(marble))
+            {
+                GetInternalTrackDistanceLeftMeters(marble, trackLeftM);
+            }
+
+            std::string extra;
+            if (contextLabel && *contextLabel)
+            {
+                extra += contextLabel;
+            }
+            if (rank > 0)
+            {
+                if (!extra.empty()) extra += ", ";
+                extra += "rank=#" + std::to_string(rank);
+            }
+            if (trackLeftM >= 0.0f)
+            {
+                char distBuf[32];
+                snprintf(distBuf, sizeof(distBuf), "%.0fm left", trackLeftM);
+                if (!extra.empty()) extra += ", ";
+                extra += distBuf;
+            }
+
+            if (!prevPlayer.empty() && !bSamePlayer)
+            {
+                if (!extra.empty())
+                {
+                    Logger::Printf("[Camera] Player switch: %s -> %s (%s)\n",
+                        prevPlayer.c_str(), newPlayerName.c_str(), extra.c_str());
+                }
+                else
+                {
+                    Logger::Printf("[Camera] Player switch: %s -> %s\n",
+                        prevPlayer.c_str(), newPlayerName.c_str());
+                }
+            }
+            else
+            {
+                if (!extra.empty())
+                {
+                    Logger::Printf("[Camera] Viewing player: %s (%s)\n",
+                        newPlayerName.c_str(), extra.c_str());
+                }
+                else
+                {
+                    Logger::Printf("[Camera] Viewing player: %s\n",
+                        newPlayerName.c_str());
+                }
+            }
+        }
+
+        // Determines which active marble is centered in the Broadcast Director camera's live view ray
+        // and logs whenever the camera switches to viewing a different player.
+        void UpdateBroadcastViewedPlayerLog(
+            SDK::ARaceAutoCameraDirector* director,
+            SDK::APlayerController* pc,
+            const std::vector<SDK::AMarble*>& aliveMarbles,
+            const char* modeLabel)
+        {
+            if (aliveMarbles.empty())
+                return;
+
+            SDK::FVector camLoc{};
+            SDK::FRotator camRot{};
+            bool bHasCam = false;
+
+            if (MemoryHelpers::IsValidLiveUObject(director))
+            {
+                SDK::UCameraComponent* camComp = director->GetDirectorCameraComponent();
+                if (MemoryHelpers::IsValidLiveUObject(camComp))
+                {
+                    camLoc = camComp->K2_GetComponentLocation();
+                    camRot = camComp->K2_GetComponentRotation();
+                    bHasCam = std::isfinite(camLoc.X) && std::isfinite(camLoc.Y) && std::isfinite(camLoc.Z);
+                }
+            }
+            if (!bHasCam && MemoryHelpers::IsValidLiveUObject(pc) && MemoryHelpers::IsValidLiveUObject(pc->PlayerCameraManager))
+            {
+                camLoc = pc->PlayerCameraManager->GetCameraLocation();
+                camRot = pc->PlayerCameraManager->GetCameraRotation();
+                bHasCam = std::isfinite(camLoc.X) && std::isfinite(camLoc.Y) && std::isfinite(camLoc.Z);
+            }
+            if (!bHasCam)
+                return;
+
+            constexpr double kDegToRad = 0.017453292519943295;
+            const double pRad = camRot.Pitch * kDegToRad;
+            const double yRad = camRot.Yaw * kDegToRad;
+            const double fwdX = std::cos(pRad) * std::cos(yRad);
+            const double fwdY = std::cos(pRad) * std::sin(yRad);
+            const double fwdZ = std::sin(pRad);
+
+            SDK::AMarble* bestMarble = nullptr;
+            double bestScore = 1e30;
+            for (SDK::AMarble* m : aliveMarbles)
+            {
+                if (!MemoryHelpers::IsValidLiveUObject(m))
+                    continue;
+                const SDK::FVector mLoc = GetMarbleWorldLocationSafe(m);
+                if (!std::isfinite(mLoc.X) || !std::isfinite(mLoc.Y) || !std::isfinite(mLoc.Z))
+                    continue;
+
+                const double dx = mLoc.X - camLoc.X;
+                const double dy = mLoc.Y - camLoc.Y;
+                const double dz = mLoc.Z - camLoc.Z;
+                const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (!std::isfinite(dist) || dist < 10.0)
+                    continue;
+
+                const double cosAng = (dx * fwdX + dy * fwdY + dz * fwdZ) / dist;
+                if (cosAng < 0.50)
+                    continue;
+
+                const double score = (1.0 - cosAng) * 2200.0 + dist * 0.12;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestMarble = m;
+                }
+            }
+
+            if (!bestMarble)
+                return;
+
+            const std::string candName = ExtractMarbleNameUtf8(bestMarble);
+            if (candName.empty())
+                return;
+
+            if (EqualsIgnoreCase(candName, g_CineCam.lastLoggedViewedPlayer))
+            {
+                g_CineCam.pendingViewedPlayer.clear();
+                g_CineCam.pendingViewedPlayerStreak = 0;
+                return;
+            }
+
+            if (EqualsIgnoreCase(candName, g_CineCam.pendingViewedPlayer))
+            {
+                g_CineCam.pendingViewedPlayerStreak++;
+            }
+            else
+            {
+                g_CineCam.pendingViewedPlayer = candName;
+                g_CineCam.pendingViewedPlayerStreak = 1;
+            }
+
+            // Require 2 consecutive 150ms samples (~300ms) so fast background pass-bys don't chatter.
+            if (g_CineCam.pendingViewedPlayerStreak >= 2 || g_CineCam.lastLoggedViewedPlayer.empty())
+            {
+                std::string label = "director";
+                if (modeLabel && *modeLabel)
+                {
+                    label += ":";
+                    label += modeLabel;
+                }
+                LogCameraPlayerSwitch(candName, bestMarble, label.c_str(), false);
+            }
+        }
+
         void SeedChaseFromMarbleOrController(SDK::APlayerController* pc, SDK::AMarble* marble)
         {
             SDK::FRotator seedRot = pc->GetControlRotation();
@@ -3348,14 +3712,26 @@ namespace Mode_Race
             }
 
             const auto now = std::chrono::steady_clock::now();
+            SDK::AMarble* prevMarble = g_CineCam.followedMarble.GetIfValid();
+            const std::string newName = ExtractMarbleNameUtf8(targetMarble);
+            const bool bChangedPlayer = (prevMarble != targetMarble) &&
+                (g_CineCam.followedMarbleName.empty() || !EqualsIgnoreCase(g_CineCam.followedMarbleName, newName));
+            if (bChangedPlayer || g_CineCam.lastPlayerSwitchTime == std::chrono::steady_clock::time_point{})
+            {
+                g_CineCam.lastPlayerSwitchTime = now;
+            }
+
             g_CineCam.followedMarble.Store(targetMarble);
-            g_CineCam.followedMarbleName = ExtractMarbleNameUtf8(targetMarble);
+            g_CineCam.followedMarbleName = newName;
             g_CineCam.bOcclusionOverrideActive = false;
             g_CineCam.occlusionDistanceScale = 1.0f;
             g_CineCam.lastOcclusionCheckTime = {};
             g_CineCam.occlusionHoldUntil = {};
             g_CineCam.chaseBlockedSince = {};
             g_CineCam.chaseClearSince = {};
+            g_CineCam.cameraCollisionSince = {};
+            g_CineCam.cameraCollisionClearSince = {};
+            g_CineCam.collisionRecoveryStreak = 0;
             g_CineCam.currentBoomLagSpeed = 6.5f;
             g_CineCam.currentBoomRotLagSpeed = 5.0f;
             g_CineCam.blendFinishTime = now + std::chrono::milliseconds(static_cast<int>(clampedBlend * 1000.0f) + 120);
@@ -3366,9 +3742,10 @@ namespace Mode_Race
                 SeedChaseFromMarbleOrController(pc, targetMarble);
             }
 
-            Logger::Printf("[Camera] Switched to %s (%s).\n",
-                g_CineCam.followedMarbleName.empty() ? targetMarble->GetName().c_str() : g_CineCam.followedMarbleName.c_str(),
-                reason ? reason : "switch");
+            const std::string displayName = g_CineCam.followedMarbleName.empty()
+                ? targetMarble->GetName()
+                : g_CineCam.followedMarbleName;
+            LogCameraPlayerSwitch(displayName, targetMarble, reason ? reason : "switch", true);
             return true;
         }
 
@@ -3554,8 +3931,16 @@ namespace Mode_Race
         g_CineCam.bFastCameraCallbackRegistered = bKeepFastCallback;
     }
 
-    bool FocusMarbleAtPositionSmooth(int position, float blendTime)
+    int64_t GetCameraPlayerSwitchDelayRemainingMs()
     {
+        return GetRemainingPlayerSwitchDelayMs(std::chrono::steady_clock::now());
+    }
+
+    bool FocusMarbleAtPositionSmooth(int position, float blendTime, std::string* outSummary)
+    {
+        if (outSummary)
+            outSummary->clear();
+
         if (position < 1)
             position = 1;
 
@@ -3576,6 +3961,21 @@ namespace Mode_Race
             return false;
         }
 
+        const auto now = std::chrono::steady_clock::now();
+        const bool bAlreadyFollowingTarget =
+            !g_CineCam.bUsingNativeDirector &&
+            (playerController->GetViewTarget() == static_cast<SDK::AActor*>(targetMarble));
+        if (!bAlreadyFollowingTarget)
+        {
+            const int64_t remainingMs = GetRemainingPlayerSwitchDelayMs(now);
+            if (remainingMs > 0)
+            {
+                if (outSummary)
+                    *outSummary = FormatPlayerSwitchWaitMessage(remainingMs);
+                return false;
+            }
+        }
+
         // Explicit marble focus hands control to our chase camera until race end (switching to a random alive player on finish/death).
         if (g_CineCam.bUsingNativeDirector)
         {
@@ -3590,6 +3990,15 @@ namespace Mode_Race
     {
         if (outSummary)
             outSummary->clear();
+
+        const auto now = std::chrono::steady_clock::now();
+        const int64_t remainingMs = GetRemainingPlayerSwitchDelayMs(now);
+        if (remainingMs > 0)
+        {
+            if (outSummary)
+                *outSummary = FormatPlayerSwitchWaitMessage(remainingMs);
+            return false;
+        }
 
         SDK::APlayerController* playerController = GetLocalPlayerController();
         SDK::AMarbleRaceGameMode* gameMode = GetMarbleGameMode();
@@ -3714,6 +4123,21 @@ namespace Mode_Race
             return false;
         }
 
+        const auto now = std::chrono::steady_clock::now();
+        const bool bAlreadyFollowingTarget =
+            !g_CineCam.bUsingNativeDirector &&
+            (playerController->GetViewTarget() == static_cast<SDK::AActor*>(targetMarble));
+        if (!bAlreadyFollowingTarget)
+        {
+            const int64_t remainingMs = GetRemainingPlayerSwitchDelayMs(now);
+            if (remainingMs > 0)
+            {
+                if (outSummary)
+                    *outSummary = FormatPlayerSwitchWaitMessage(remainingMs);
+                return false;
+            }
+        }
+
         if (g_CineCam.bUsingNativeDirector)
         {
             StopNativeDirector(playerController);
@@ -3776,6 +4200,17 @@ namespace Mode_Race
             g_CineCam.lastLoggedShot = -1;
             g_CineCam.followedMarble.Reset();
             g_CineCam.followedMarbleName.clear();
+            g_CineCam.lastLoggedViewedPlayer.clear();
+            g_CineCam.pendingViewedPlayer.clear();
+            g_CineCam.pendingViewedPlayerStreak = 0;
+            g_CineCam.lastPlayerSwitchTime = {};
+            g_CineCam.cameraCollisionSince = {};
+            g_CineCam.cameraCollisionClearSince = {};
+            g_CineCam.lastCollisionRecoveryTime = {};
+            g_CineCam.collisionRecoveryStreak = 0;
+            g_CineCam.prevDirectorTelemetryCollisionFrames = 0;
+            g_CineCam.bHasPrevDirectorTelemetry = false;
+            g_CineCam.lastCollisionHitName.clear();
             Logger::Printf("[Camera] Disabled.\n");
             return true;
         }
@@ -3995,6 +4430,16 @@ namespace Mode_Race
                         const DirectorSceneMetrics metrics = !aliveMarbles.empty()
                             ? ComputeDirectorSceneMetrics(aliveMarbles, gameMode, finishLine, now)
                             : DirectorSceneMetrics{};
+
+                        // A0. Track & log which player the Broadcast Director camera is currently viewing (when switching players).
+                        if (!aliveMarbles.empty() && !g_CineCam.bDirectorSpringActive)
+                        {
+                            UpdateBroadcastViewedPlayerLog(
+                                director,
+                                playerController,
+                                aliveMarbles,
+                                AutoCameraShotTypeToString(director->GetActiveShot()));
+                        }
 
                         // A. Transparent-aware opaque obstacle detection (Funnel/Hopper, Plinko, Tunnel).
                         //    Transparent glass/translucent elements are ignored automatically so no recovery triggers for them.
@@ -4249,6 +4694,112 @@ namespace Mode_Race
                                         }
                                     }
                                 }
+                                // B2b. Direct camera-body collision detection (> CameraCollisionRecoveryMs) for getting stuck on map pieces.
+                                if (!g_CineCam.bDirectorSpringActive)
+                                {
+                                    SDK::AMarble* colRefMarble = closestMarbles[0] ? closestMarbles[0] : primaryMarble;
+                                    std::string colHitName;
+                                    SDK::FVector colHitNormal{ 0.0, 0.0, 1.0 };
+                                    const bool bBodyColliding = colRefMarble &&
+                                        ProbeCameraBodyCollision(
+                                            colRefMarble,
+                                            dirCamLoc,
+                                            GetMarbleWorldLocationSafe(colRefMarble),
+                                            &colHitName,
+                                            &colHitNormal);
+
+                                    const SDK::FRaceAutoCameraTelemetry dirTelemetry = director->GetTelemetry();
+                                    const int curTelColFrames = dirTelemetry.CollisionHoldFrames + dirTelemetry.CollisionAdjustedFrames;
+                                    bool bTelemetryColliding = false;
+                                    if (g_CineCam.bHasPrevDirectorTelemetry && curTelColFrames > g_CineCam.prevDirectorTelemetryCollisionFrames)
+                                    {
+                                        bTelemetryColliding = true;
+                                        if (colHitName.empty())
+                                            colHitName = "director_collision_hold";
+                                    }
+                                    g_CineCam.prevDirectorTelemetryCollisionFrames = curTelColFrames;
+                                    g_CineCam.bHasPrevDirectorTelemetry = true;
+
+                                    if (bBodyColliding || bTelemetryColliding)
+                                    {
+                                        g_CineCam.cameraCollisionClearSince = {};
+                                        if (!colHitName.empty())
+                                            g_CineCam.lastCollisionHitName = colHitName;
+                                        if (g_CineCam.cameraCollisionSince == std::chrono::steady_clock::time_point{})
+                                        {
+                                            g_CineCam.cameraCollisionSince = now;
+                                        }
+
+                                        const auto collidingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            now - g_CineCam.cameraCollisionSince).count();
+                                        const int64_t thresholdMs = GetCameraCollisionRecoveryMs();
+                                        const bool bCooldownReady =
+                                            (g_CineCam.lastCollisionRecoveryTime == std::chrono::steady_clock::time_point{}) ||
+                                            ((now - g_CineCam.lastCollisionRecoveryTime) >= std::chrono::milliseconds(kCameraCollisionRecoveryCooldownMs));
+
+                                        if (collidingMs >= thresholdMs && bCooldownReady)
+                                        {
+                                            g_CineCam.lastCollisionRecoveryTime = now;
+                                            const char* hitLabel = g_CineCam.lastCollisionHitName.empty()
+                                                ? "map_piece"
+                                                : g_CineCam.lastCollisionHitName.c_str();
+
+                                            Logger::Printf("[Camera] Camera collision with map piece detected for %lldms (hit=%s, shot=%s); initiating recovery.\n",
+                                                static_cast<long long>(collidingMs),
+                                                hitLabel,
+                                                AutoCameraShotTypeToString(shot));
+
+                                            bool bSeededClear = false;
+                                            if (g_CineCam.collisionRecoveryStreak == 0 && colRefMarble)
+                                            {
+                                                bool bFoundFullyClear = false;
+                                                if (TrySeedUnblockedDirectorView(director, colRefMarble, dirCamLoc, customDistMult, bFoundFullyClear))
+                                                {
+                                                    if (g_CineCam.activeDirectorStyle != ECinematicDirectorStyle::ClearanceRecovery)
+                                                    {
+                                                        g_CineCam.prevDirectorStyle = g_CineCam.activeDirectorStyle;
+                                                        g_CineCam.activeDirectorStyle = ECinematicDirectorStyle::ClearanceRecovery;
+                                                        g_CineCam.directorStyleChangedAt = now;
+                                                    }
+                                                    g_CineCam.bDirectorInBlockedRecovery = true;
+                                                    ConfigureDirectorSettings(director, customDistMult, ECinematicDirectorStyle::ClearanceRecovery, true);
+                                                    director->PresentationSeed += 5;
+                                                    director->ForceReplan();
+                                                    bSeededClear = true;
+                                                }
+                                            }
+
+                                            g_CineCam.collisionRecoveryStreak++;
+                                            if (!bSeededClear)
+                                            {
+                                                EnterDirectorSpringOverride(
+                                                    director,
+                                                    playerController,
+                                                    colRefMarble,
+                                                    ETrackObstacleKind::BlockedSpring,
+                                                    customDistMult,
+                                                    now,
+                                                    "map-collision-recovery");
+                                                g_CineCam.cameraCollisionSince = {};
+                                                g_CineCam.collisionRecoveryStreak = 0;
+                                            }
+                                        }
+                                    }
+                                    else if (g_CineCam.cameraCollisionSince != std::chrono::steady_clock::time_point{})
+                                    {
+                                        if (g_CineCam.cameraCollisionClearSince == std::chrono::steady_clock::time_point{})
+                                        {
+                                            g_CineCam.cameraCollisionClearSince = now;
+                                        }
+                                        else if ((now - g_CineCam.cameraCollisionClearSince) >= std::chrono::milliseconds(kCameraCollisionClearGraceMs))
+                                        {
+                                            g_CineCam.cameraCollisionSince = {};
+                                            g_CineCam.cameraCollisionClearSince = {};
+                                            g_CineCam.collisionRecoveryStreak = 0;
+                                            g_CineCam.lastCollisionHitName.clear();
+                                        }
+                                    }
+                                }
                             }
 
                             // B3. Dynamic cinematic style controller (includes HighCrane, SkylineAerial, TopDownOverview, CornerSweep, DuelTight, etc.)
@@ -4350,9 +4901,102 @@ namespace Mode_Race
                         //    (ensures per-frame spring stepping does ZERO raycasts and ZERO heavy UObject scans).
                         if (g_CineCam.bDirectorSpringActive)
                         {
-                            if (primaryMarble)
+                            // Respect minimum player-switch delay while our current spring target marble is still valid & live.
+                            SDK::AMarble* currentSpringMarble = g_CineCam.springTargetMarble.GetIfValid();
+                            SDK::AMarble* chosenSpringMarble = primaryMarble;
+                            if (MemoryHelpers::IsValidLiveUObject(currentSpringMarble) &&
+                                !IsMarbleDeadOrInvalid(currentSpringMarble) &&
+                                currentSpringMarble != primaryMarble &&
+                                GetRemainingPlayerSwitchDelayMs(now) > 0)
                             {
-                                UpdateSpringSightlineCache(primaryMarble, obstacle, customDistMult, now);
+                                chosenSpringMarble = currentSpringMarble;
+                            }
+
+                            if (chosenSpringMarble)
+                            {
+                                if (currentSpringMarble != chosenSpringMarble)
+                                {
+                                    g_CineCam.lastPlayerSwitchTime = now;
+                                }
+                                const std::string springTargetName = ExtractMarbleNameUtf8(chosenSpringMarble);
+                                const std::string modeLabel = std::string("spring:") + TrackObstacleKindToString(g_CineCam.activeObstacleKind);
+                                LogCameraPlayerSwitch(springTargetName, chosenSpringMarble, modeLabel.c_str(), false);
+
+                                // Check if the spring camera lens itself is colliding with a map piece for > CameraCollisionRecoveryMs.
+                                std::string springColHit;
+                                SDK::FVector springColNormal{ 0.0, 0.0, 1.0 };
+                                const bool bSpringColliding = ProbeCameraBodyCollision(
+                                    chosenSpringMarble,
+                                    g_CineCam.springPos,
+                                    GetMarbleWorldLocationSafe(chosenSpringMarble),
+                                    &springColHit,
+                                    &springColNormal);
+
+                                if (bSpringColliding)
+                                {
+                                    g_CineCam.cameraCollisionClearSince = {};
+                                    if (!springColHit.empty())
+                                        g_CineCam.lastCollisionHitName = springColHit;
+                                    if (g_CineCam.cameraCollisionSince == std::chrono::steady_clock::time_point{})
+                                    {
+                                        g_CineCam.cameraCollisionSince = now;
+                                    }
+
+                                    const auto collidingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        now - g_CineCam.cameraCollisionSince).count();
+                                    const bool bCooldownReady =
+                                        (g_CineCam.lastCollisionRecoveryTime == std::chrono::steady_clock::time_point{}) ||
+                                        ((now - g_CineCam.lastCollisionRecoveryTime) >= std::chrono::milliseconds(kCameraCollisionRecoveryCooldownMs));
+
+                                    if (collidingMs >= GetCameraCollisionRecoveryMs() && bCooldownReady)
+                                    {
+                                        g_CineCam.lastCollisionRecoveryTime = now;
+                                        g_CineCam.cameraCollisionSince = {};
+                                        const char* hitLabel = g_CineCam.lastCollisionHitName.empty()
+                                            ? "map_piece"
+                                            : g_CineCam.lastCollisionHitName.c_str();
+                                        Logger::Printf("[Camera] Spring camera collision with map piece detected for %lldms (hit=%s, mode=%s); initiating recovery.\n",
+                                            static_cast<long long>(collidingMs),
+                                            hitLabel,
+                                            TrackObstacleKindToString(g_CineCam.activeObstacleKind));
+
+                                        // Gently depenetrate out of the map piece surface and force a fresh collision-free escape angle.
+                                        if (std::isfinite(springColNormal.X) && std::isfinite(springColNormal.Y) && std::isfinite(springColNormal.Z))
+                                        {
+                                            g_CineCam.springPos.X += springColNormal.X * 45.0;
+                                            g_CineCam.springPos.Y += springColNormal.Y * 45.0;
+                                            g_CineCam.springPos.Z += springColNormal.Z * 45.0 + 25.0;
+                                        }
+                                        g_CineCam.bHasSpringBlockedTarget = false;
+                                        g_CineCam.springLastBlockedSearchTime = {};
+                                        if (g_CineCam.activeObstacleKind != ETrackObstacleKind::BlockedSpring)
+                                        {
+                                            EnterDirectorSpringOverride(
+                                                director,
+                                                playerController,
+                                                chosenSpringMarble,
+                                                ETrackObstacleKind::BlockedSpring,
+                                                customDistMult,
+                                                now,
+                                                "map-collision-recovery");
+                                        }
+                                    }
+                                }
+                                else if (g_CineCam.cameraCollisionSince != std::chrono::steady_clock::time_point{})
+                                {
+                                    if (g_CineCam.cameraCollisionClearSince == std::chrono::steady_clock::time_point{})
+                                    {
+                                        g_CineCam.cameraCollisionClearSince = now;
+                                    }
+                                    else if ((now - g_CineCam.cameraCollisionClearSince) >= std::chrono::milliseconds(kCameraCollisionClearGraceMs))
+                                    {
+                                        g_CineCam.cameraCollisionSince = {};
+                                        g_CineCam.cameraCollisionClearSince = {};
+                                        g_CineCam.lastCollisionHitName.clear();
+                                    }
+                                }
+
+                                UpdateSpringSightlineCache(chosenSpringMarble, obstacle, customDistMult, now);
                             }
                             else
                             {
@@ -4429,9 +5073,11 @@ namespace Mode_Race
                 }
             }
 
-            const bool bRetryReady = bHadFollowedPlayer ||
-                g_CineCam.lastReacquireAttempt == std::chrono::steady_clock::time_point{} ||
-                (now - g_CineCam.lastReacquireAttempt) >= std::chrono::milliseconds(300);
+            const bool bSwitchDelayElapsed = (GetRemainingPlayerSwitchDelayMs(now) == 0);
+            const bool bRetryReady = bSwitchDelayElapsed &&
+                (bHadFollowedPlayer ||
+                 g_CineCam.lastReacquireAttempt == std::chrono::steady_clock::time_point{} ||
+                 (now - g_CineCam.lastReacquireAttempt) >= std::chrono::milliseconds(300));
 
             if (bRetryReady)
             {
@@ -4473,7 +5119,7 @@ namespace Mode_Race
         if (!g_CineCam.followedMarbleName.empty() && prevFollowed != marble)
         {
             const bool bPrevDied = (prevFollowed == nullptr) || IsMarbleDeadOrInvalid(prevFollowed);
-            if (bPrevDied)
+            if (bPrevDied && GetRemainingPlayerSwitchDelayMs(now) == 0)
             {
                 if (SDK::AMarble* randomAlive = PickRandomAliveMarble(gameMode, gameState, finishLine, prevFollowed))
                 {
@@ -4483,30 +5129,38 @@ namespace Mode_Race
             }
         }
 
-        // 3. If the currently followed player died / was eliminated, switch to a random alive player.
+        // 3. If the currently followed player died / was eliminated, switch to a random alive player (respecting minimum switch delay).
         if (IsMarbleDeadOrInvalid(marble))
         {
-            if (SDK::AMarble* randomAlive = PickRandomAliveMarble(gameMode, gameState, finishLine, marble))
+            if (GetRemainingPlayerSwitchDelayMs(now) == 0)
             {
-                SwitchToMarbleSmooth(playerController, randomAlive, 0.65f, "player died");
-                return;
+                if (SDK::AMarble* randomAlive = PickRandomAliveMarble(gameMode, gameState, finishLine, marble))
+                {
+                    SwitchToMarbleSmooth(playerController, randomAlive, 0.65f, "player died");
+                    return;
+                }
             }
         }
 
-        // 4. If the currently followed player has finished the race, switch to a random alive (unfinished) player.
+        // 4. If the currently followed player has finished the race, switch to a random alive (unfinished) player (respecting minimum switch delay).
         if (IsMarbleFinished(marble, gameMode, gameState, finishLine))
         {
-            if (SDK::AMarble* randomAlive = PickRandomAliveMarble(gameMode, gameState, finishLine, marble))
+            if (GetRemainingPlayerSwitchDelayMs(now) == 0)
             {
-                SwitchToMarbleSmooth(playerController, randomAlive, 0.75f, "player finished");
-                return;
+                if (SDK::AMarble* randomAlive = PickRandomAliveMarble(gameMode, gameState, finishLine, marble))
+                {
+                    SwitchToMarbleSmooth(playerController, randomAlive, 0.75f, "player finished");
+                    return;
+                }
             }
         }
 
         if (prevFollowed != marble)
         {
+            const std::string newName = ExtractMarbleNameUtf8(marble);
             g_CineCam.followedMarble.Store(marble);
-            g_CineCam.followedMarbleName = ExtractMarbleNameUtf8(marble);
+            g_CineCam.followedMarbleName = newName;
+            g_CineCam.lastPlayerSwitchTime = now;
             g_CineCam.bSuppressPlayerCard = false;
             g_CineCam.bDirectorRecoveryToChase = false;
             g_CineCam.bOcclusionOverrideActive = false;
@@ -4514,9 +5168,17 @@ namespace Mode_Race
             g_CineCam.lastOcclusionCheckTime = {};
             g_CineCam.chaseBlockedSince = {};
             g_CineCam.chaseClearSince = {};
+            g_CineCam.cameraCollisionSince = {};
+            g_CineCam.cameraCollisionClearSince = {};
+            g_CineCam.collisionRecoveryStreak = 0;
             g_CineCam.currentBoomLagSpeed = 6.5f;
             g_CineCam.currentBoomRotLagSpeed = 5.0f;
             SeedChaseFromMarbleOrController(playerController, marble);
+            LogCameraPlayerSwitch(
+                newName.empty() ? marble->GetName() : newName,
+                marble,
+                "chase target",
+                false);
         }
 
         if (g_CineCam.bSuppressPlayerCard && IsPlayerCardCurrentlyVisible(GetActiveMarbleHUD()))
@@ -4585,6 +5247,8 @@ namespace Mode_Race
             }
 
             bool bLiveCamBlocked = false;
+            bool bLiveCamColliding = false;
+            std::string chaseColHitName;
             if (now >= g_CineCam.blendFinishTime)
             {
                 SDK::FVector liveCamLoc{};
@@ -4603,6 +5267,76 @@ namespace Mode_Race
                 if (bHasLiveCamLoc)
                 {
                     bLiveCamBlocked = !ProbeCameraSightline(marble, marbleLoc, liveCamLoc, nullptr);
+                    bLiveCamColliding = ProbeCameraBodyCollision(marble, liveCamLoc, marbleLoc, &chaseColHitName, nullptr);
+                }
+            }
+
+            // Sustained camera collision detection (> CameraCollisionRecoveryMs) for chase mode.
+            if (bLiveCamColliding)
+            {
+                g_CineCam.cameraCollisionClearSince = {};
+                if (!chaseColHitName.empty())
+                    g_CineCam.lastCollisionHitName = chaseColHitName;
+                if (g_CineCam.cameraCollisionSince == std::chrono::steady_clock::time_point{})
+                {
+                    g_CineCam.cameraCollisionSince = now;
+                }
+                const auto collidingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - g_CineCam.cameraCollisionSince).count();
+                const bool bCooldownReady =
+                    (g_CineCam.lastCollisionRecoveryTime == std::chrono::steady_clock::time_point{}) ||
+                    ((now - g_CineCam.lastCollisionRecoveryTime) >= std::chrono::milliseconds(1000));
+
+                if (collidingMs >= GetCameraCollisionRecoveryMs() && bCooldownReady)
+                {
+                    g_CineCam.lastCollisionRecoveryTime = now;
+                    g_CineCam.cameraCollisionSince = {};
+                    float newYaw = g_CineCam.currentYaw;
+                    float newPitch = g_CineCam.currentPitch;
+                    float newScale = 1.0f;
+                    FindBestUnblockedCameraAngle(
+                        marble,
+                        marbleLoc,
+                        pivot,
+                        baseTargetDistance,
+                        chaseYaw,
+                        chasePitch,
+                        g_CineCam.currentYaw,
+                        g_CineCam.currentPitch,
+                        kCameraSocketOffsetZ,
+                        newYaw,
+                        newPitch,
+                        newScale);
+
+                    g_CineCam.bOcclusionOverrideActive = true;
+                    g_CineCam.occlusionTargetYaw = newYaw;
+                    g_CineCam.occlusionTargetPitch = newPitch;
+                    g_CineCam.occlusionDistanceScale = newScale;
+                    g_CineCam.occlusionHoldUntil = now + std::chrono::milliseconds(1500);
+
+                    const char* hitLabel = g_CineCam.lastCollisionHitName.empty()
+                        ? "map_piece"
+                        : g_CineCam.lastCollisionHitName.c_str();
+                    Logger::Printf("[Camera] Chase camera collision with map piece detected for %lldms (hit=%s, marble=%s); recovering to yaw=%.1f pitch=%.1f distScale=%.2f\n",
+                        static_cast<long long>(collidingMs),
+                        hitLabel,
+                        g_CineCam.followedMarbleName.empty() ? marble->GetName().c_str() : g_CineCam.followedMarbleName.c_str(),
+                        newYaw,
+                        newPitch,
+                        newScale);
+                }
+            }
+            else if (g_CineCam.cameraCollisionSince != std::chrono::steady_clock::time_point{})
+            {
+                if (g_CineCam.cameraCollisionClearSince == std::chrono::steady_clock::time_point{})
+                {
+                    g_CineCam.cameraCollisionClearSince = now;
+                }
+                else if ((now - g_CineCam.cameraCollisionClearSince) >= std::chrono::milliseconds(kCameraCollisionClearGraceMs))
+                {
+                    g_CineCam.cameraCollisionSince = {};
+                    g_CineCam.cameraCollisionClearSince = {};
+                    g_CineCam.lastCollisionHitName.clear();
                 }
             }
 

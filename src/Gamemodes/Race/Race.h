@@ -140,7 +140,8 @@ namespace Mode_Race
 	std::string GetFirstPlaceFinishedPlayer();
 
 	bool SetFocusCameraDistance(float distance, std::string* outFocusedMarbleName = nullptr);
-	bool FocusMarbleAtPositionSmooth(int position, float blendTime = 0.85f);
+	int64_t GetCameraPlayerSwitchDelayRemainingMs();
+	bool FocusMarbleAtPositionSmooth(int position, float blendTime = 0.85f, std::string* outSummary = nullptr);
 	bool FocusRandomMarbleSmooth(float blendTime = 0.85f, std::string* outSummary = nullptr);
 	bool FocusMarbleByNameSmooth(const std::string& playerName, float blendTime = 0.85f, std::string* outSummary = nullptr);
 	bool SetCinematicCameraEnabled(bool bEnable, std::string* outTargetName = nullptr);

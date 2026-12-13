@@ -41,6 +41,12 @@ KickCooldown = 1
 SizeCooldown = 15
 CameraDistanceCooldown = 0
 
+### Camera Settings (in milliseconds)
+# Minimum delay before the camera switches between players (default: 3000)
+CameraMinPlayerSwitchDelayMs = 3000
+# Duration of continuous map-piece collision before initiating camera recovery (default: 800)
+CameraCollisionRecoveryMs = 800
+
 ### Twitch configs for manual override from Twitch chat in case something happens
 
 # The username of the channel from which the bot will read the messages

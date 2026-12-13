@@ -572,17 +572,32 @@ namespace Mode_Race
 					focusPosition = 3;
 				}
 
-				if (!FocusMarbleAtPositionSmooth(focusPosition, 0.85f))
+				std::string focusSummary;
+				if (FocusMarbleAtPositionSmooth(focusPosition, 0.85f, &focusSummary))
+				{
+					if (bCustomCameraDistanceActive)
+					{
+						SetFocusCameraDistance(desiredRaceCameraDistance);
+					}
+					bSuccess = true;
+					resp = focusSummary.empty() ? GetPositionFocusSummary(focusPosition) : focusSummary;
+				}
+				else if (!focusSummary.empty())
+				{
+					// Blocked by minimum player-switch delay (do NOT fall back to PressKey).
+					bSuccess = false;
+					resp = focusSummary;
+				}
+				else
 				{
 					PressKey(focusKey);
+					if (bCustomCameraDistanceActive)
+					{
+						SetFocusCameraDistance(desiredRaceCameraDistance);
+					}
+					bSuccess = true;
+					resp = GetPositionFocusSummary(focusPosition);
 				}
-				if (bCustomCameraDistanceActive)
-				{
-					SetFocusCameraDistance(desiredRaceCameraDistance);
-				}
-
-				bSuccess = true;
-				resp = GetPositionFocusSummary(focusPosition);
 			}
 			else if (action.ActionName == "race_focus_random_player")
 			{
