@@ -540,7 +540,12 @@ namespace Mode_Race
 
             outActorPos = Marble->K2_GetActorLocation();
 
-            if (bHasFinishPos)
+            float trackDistMeters = -1.0f;
+            if (GetInternalTrackDistanceLeftMeters(Marble, trackDistMeters) && trackDistMeters >= 0.0f)
+            {
+                outInfo.DistanceToFinishMeters = trackDistMeters;
+            }
+            else if (bHasFinishPos)
             {
                 const double dx = outActorPos.X - finishPos.X;
                 const double dy = outActorPos.Y - finishPos.Y;
@@ -611,6 +616,7 @@ namespace Mode_Race
         g_ResultsScrollIndex = 0;
         ResetSurvivalGraceCache();
         ResetCachedWinnerSnapshot();
+        ResetTrackPlacementCache();
         ResetCinematicCameraState();
     }
 

@@ -1827,7 +1827,12 @@ namespace Mode_Race
             }
 
             SDK::FVector leaderLoc = GetMarbleWorldLocationSafe(leader);
-            if (bHasFinish && std::isfinite(leaderLoc.X) && std::isfinite(finishPos.X))
+            float leaderTrackDistM = -1.0f;
+            if (GetInternalTrackDistanceLeftMeters(leader, leaderTrackDistM) && leaderTrackDistM >= 0.0f)
+            {
+                m.leaderDistToFinishMeters = leaderTrackDistM;
+            }
+            else if (bHasFinish && std::isfinite(leaderLoc.X) && std::isfinite(finishPos.X))
             {
                 const double dx = leaderLoc.X - finishPos.X;
                 const double dy = leaderLoc.Y - finishPos.Y;
@@ -3561,7 +3566,11 @@ namespace Mode_Race
             return false;
         }
 
-        SDK::AMarble* targetMarble = gameMode->FindMarbleAtPosition(position);
+        SDK::AMarble* targetMarble = FindMarbleAtInternalPlacement(position);
+        if (!MemoryHelpers::IsValidLiveUObject(targetMarble))
+        {
+            targetMarble = gameMode->FindMarbleAtPosition(position);
+        }
         if (!MemoryHelpers::IsValidLiveUObject(targetMarble))
         {
             return false;
@@ -4854,30 +4863,38 @@ namespace Mode_Race
         }
 
         std::string playerName;
-        std::vector<RaceResult> scoreboard = ExtractLiveScoreboard(position);
-        for (const auto& entry : scoreboard)
+        SDK::AMarble* targetMarble = FindMarbleAtInternalPlacement(position);
+        if (MemoryHelpers::IsValidLiveUObject(targetMarble))
         {
-            if (entry.bIsValid && entry.Rank == position)
+            playerName = ExtractMarbleNameUtf8(targetMarble);
+        }
+
+        if (playerName.empty())
+        {
+            std::vector<RaceResult> scoreboard = ExtractLiveScoreboard(position);
+            for (const auto& entry : scoreboard)
             {
-                std::string clean = CleanPlayerNameUtf8(entry.PlayerName);
+                if (entry.bIsValid && entry.Rank == position)
+                {
+                    std::string clean = CleanPlayerNameUtf8(entry.PlayerName);
+                    if (!clean.empty() && clean != "Unknown")
+                    {
+                        playerName = clean;
+                        break;
+                    }
+                }
+            }
+            if (playerName.empty() && static_cast<int>(scoreboard.size()) >= position)
+            {
+                std::string clean = CleanPlayerNameUtf8(scoreboard[position - 1].PlayerName);
                 if (!clean.empty() && clean != "Unknown")
                 {
                     playerName = clean;
-                    break;
                 }
             }
         }
-        if (playerName.empty() && static_cast<int>(scoreboard.size()) >= position)
-        {
-            std::string clean = CleanPlayerNameUtf8(scoreboard[position - 1].PlayerName);
-            if (!clean.empty() && clean != "Unknown")
-            {
-                playerName = clean;
-            }
-        }
 
-        SDK::AMarble* targetMarble = nullptr;
-        if (GameMode)
+        if (!targetMarble && GameMode)
         {
             if (!playerName.empty())
             {

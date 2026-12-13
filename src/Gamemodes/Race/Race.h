@@ -34,6 +34,45 @@ namespace Mode_Race
 		float DistanceToFinishMeters = -1.0f;
 	};
 
+	enum class ETrackRouteSource : int
+	{
+		None = 0,
+		RouteProvider,
+		SplineActor,
+		MapPieceChain,
+		Checkpoints,
+		MapTiles,
+		DirectFallback
+	};
+
+	const char* TrackRouteSourceToString(ETrackRouteSource source);
+
+	struct TrackPlacementEntry
+	{
+		int Rank = 0;
+		std::string Name;
+		SDK::AMarble* Marble = nullptr;
+		bool bFinished = false;
+		bool bEliminated = false;
+		bool bIsLapsMarble = false;
+		int Lap = 0;
+		int Checkpoint = 0;
+		float TrackDistanceLeftMeters = -1.0f;
+		float TrackProgressNormalized = 0.0f;
+		float SpeedMetersPerSec = -1.0f;
+		float GapToAheadMeters = -1.0f;
+	};
+
+	struct InternalPlacementSnapshot
+	{
+		bool bValid = false;
+		ETrackRouteSource RouteSource = ETrackRouteSource::None;
+		float TotalTrackLengthMeters = 0.0f;
+		int FinishedCount = 0;
+		int ActiveCount = 0;
+		std::vector<TrackPlacementEntry> Entries;
+	};
+
 	struct LiveRaceSnapshot
 	{
 		bool bValid = false;
@@ -78,6 +117,7 @@ namespace Mode_Race
 		std::string WinnerTimeText;
 		std::string AutoCameraStory;
 		std::vector<std::string> FeedMessages;
+		InternalPlacementSnapshot InternalPlacement;
 	};
 
 	bool StartRaceMatch();
@@ -113,6 +153,11 @@ namespace Mode_Race
 	std::string GetRaceLobbyContextInfo();
 	std::string GetSpectatedPlayerName();
 	std::string GetPositionFocusSummary(int position);
+	bool UpdateInternalPlacementList(InternalPlacementSnapshot* outSnapshot = nullptr, bool bForceRebuildRoute = false);
+	const InternalPlacementSnapshot& GetInternalPlacementList();
+	bool GetInternalTrackDistanceLeftMeters(SDK::AMarble* marble, float& outDistanceMeters, float* outNormalizedProgress = nullptr);
+	SDK::AMarble* FindMarbleAtInternalPlacement(int position);
+	void ResetInternalPlacementCache();
 	bool CollectLiveRaceSnapshot(const std::string& selfCharacterName, LiveRaceSnapshot& outSnapshot);
 
 	bool ClickNextRandomTrack();

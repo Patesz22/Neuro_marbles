@@ -93,4 +93,5 @@ namespace Mode_Race::Internal
 
 	void ResetSurvivalGraceCache();
 	void ResetCachedWinnerSnapshot();
+	void ResetTrackPlacementCache();
 }
