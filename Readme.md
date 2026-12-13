@@ -1,25 +1,29 @@
-# Neuro Marbles On Stream game integration based on <u>[neuro-sdk](https://github.com/VedalAI/neuro-sdk)</u> with <u>[neuro-sdk-c++](https://github.com/chris-pie/neuro-sdk-websocketpp)</u>
+# Neuro Marbles On Stream
+ 
+Neuro-sama *Marbles On Stream* game integration based on <u>[neuro-sdk](https://github.com/VedalAI/neuro-sdk)</u> using <u>[neuro-sdk-c++](https://github.com/chris-pie/neuro-sdk-websocketpp)</u>
 
 ---
+
 ## Usage and Installation
-1. Download Marbles On Stream from Steam.
-2. Run and set the game up, log in with your twitch account.
+1. Download *Marbles On Stream* from Steam.
+2. Run and set the game up, log in with your Twitch account.
 3. Download the [latest release](https://github.com/Patesz22/Neuro_marbles/releases) from the releases page.
-4. Open the game's folder
+4. Open the game's folder:
    - *Right click the game -> Manage -> Browse local files*
    - **or** *Right click the game -> Properties -> Installed Files -> Browse*
-5. In the opened folder navigate to *MarblesOnStream/Binaries/Win64/*
-   - Create a **scripts** folder and a **config.txt** here
-   - Download **dxgi.dll** from [Ultimate-ASI-Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) and put it beside the two newly created folder and txt
-   - Navigate to the **scripts** folder and put the downloaded mod .asi file there
-6. Paste the config template into your **config.txt** and modify it to your needs <u>(names and values are case sensitive)</u><br>
-```
+5. Navigate to `MarblesOnStream/Binaries/Win64/`:
+   - Create a **`scripts`** folder and a **`config.txt`** file here.
+   - Download **`dxgi.dll`** from [Ultimate-ASI-Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader) (x64) and place it beside `scripts/` and `config.txt`.
+   - Copy the downloaded **`Neuro_marbles.asi`** file into **`scripts/`**.
+6. Paste the config template below into **`config.txt`** and adjust it to your setup <u>(keys and values are case-sensitive)</u>:
+
+```ini
 # ============================================
-# Nuero Marbles on Stream mod configuration
+# Neuro Marbles on Stream mod configuration
 # ============================================
 
 ### WebSocket Connection Settings
-# These settings are only used, if the "NEURO_SDK_WS_URL" env variable is equal to "" or does not exists.
+# These settings are only used if the "NEURO_SDK_WS_URL" env variable is empty or unset.
 # 0 is false, 1 is true
 WebSocketTLS1_2 = 0
 WebSocketIP = 127.0.0.1
@@ -35,37 +39,76 @@ GravityCooldown = 60
 MassCooldown = 15
 KickCooldown = 1
 SizeCooldown = 15
+CameraDistanceCooldown = 0
 
-### Twitch configs for manual override from twitch chat in case something happens
+### Twitch configs for manual override from Twitch chat in case something happens
 
 # The username of the channel from which the bot will read the messages
-# only lowercase
 TwitchChannelname = patesz_3
-# Who can trigger *any* of the manual actions
-# only lowercase
+
+# Comma-separated Twitch usernames allowed to trigger !#override_* commands (case-insensitive)
 AdminUsers = patesz_3,vedal987
+
+# Comma-separated usernames protected from kick_player in addition to the active character & channel owner
+ProtectedUsers = vedal987
+
+### Online Radio Settings
+# 1 = enabled (default), 0 = disabled
+RadioEnabled = 1
+# Playback volume for online radio streams (0.05 to 1.0)
+RadioVolume = 0.10
+# Cooldown in seconds between radio station switches (0 disables cooldown)
+RadioCooldown = 15
+# Comma-separated station presets in name|url format (direct HTTP/HTTPS audio streams such as MP3/AAC Icecast/Shoutcast; do not include '#' comments on URLs)
+# Example: RadioStations = lofi|https://example.com/lofi.mp3,synthwave|https://example.com/synthwave.aac
+RadioStations =
+
+### Map / Travel Loading Screen Image Pool
+# 1 = enabled (default), 0 = disabled
+LoadingScreenEnabled = 1
+# Comma-separated HTTPS direct image URLs (PNG/JPG/BMP/TGA)
+# Example: LoadingScreenImages = https://example.com/loading1.png,https://example.com/loading2.jpg
+LoadingScreenImages = https://static-cdn.jtvnw.net/jtv_user_pictures/7c8161dd-4ed9-45e3-8f59-08d9f33aa443-channel_offline_image-1920x1080.jpeg
+
+### Debug Options
+# 0 = disabled, bot starts active automatically (default); 1 = start paused with widget inspector on left-click (press NUM1 to toggle)
+DebugWidgetInspector = 0
 ```
+
+> **Note:** On startup, the mod checks `NEURO_SDK_WS_URL` first before reading `WebSocketTLS1_2`, `WebSocketIP`, and `WebSocketPort` from `config.txt`. All active console and file logs are written as `Log_<timestamp>.txt` inside `LogDirectory`.
+
+---
+
+## Twitch Override Commands
+See [`Documentations/Twitch.md`](./Documentations/Twitch.md) for the full list of `!#override_state`, `!#override_button`, and `!#override_action` commands, stage IDs, payloads, and examples.
+
 ---
 
 ## Building from Source
 
-This project requires a C++ compiler compatible with C++17 or higher.
+### Requirements
+- **Windows x64** and Windows SDK
+- **Dependencies:** 
+  - OpenSSL headers/static libs under `Dependencies/OpenSSL/`
+  - json.hpp in `json/json.hpp`
 
-1. Clone the repository.
-2. Ensure your build environment is configured for the target architecture (x64).
-3. Link the necessary dependencies (see Acknowledgements).
-4. Build the executable.
+### Build Steps
+1. Clone the repository and generate/place the game's `SDK/` dump files at the repository root.
+2. Open and build `Neuro_marbles.sln` 
+
+3. The compiled DLL (`x64\Release\Neuro_marbles.dll`) can be deployed directly as `scripts\Neuro_marbles.asi`.
 
 ---
+
 ## Acknowledgements
 
 * **[neuro-sdk](https://github.com/VedalAI/neuro-sdk) by Vedal987**, under MIT License
 * **A rewrite of [neuro-sdk-websocketpp](https://github.com/chris-pie/neuro-sdk-websocketpp) by chris-pie** under MIT License, using IXWebSocket for support of newer OpenSSL versions
 * **[IXWebSocket](https://github.com/machinezone/IXWebSocket) by machinezone**, under BSD 3-Clause License
 * **[nlohmann/json](https://github.com/nlohmann/json) by nlohmann**, under MIT License
-* **[Dumper-7](https://github.com/Encryqed/Dumper-7) by Encryqed** 
 
 ---
+
 ## License
 
 [MIT License](LICENSE)
@@ -76,28 +119,32 @@ This project requires a C++ compiler compatible with C++17 or higher.
 
 - [ ] more gamemodes
 - [x] ~~Organize project files~~
-- [ ] support for community maps
+- [x] ~~support for community maps~~ (and laps maps)
 - [x] ~~change "force action menu navigation" to normal action based~~
 - [x] ~~send neuro context on race results (finished, DNF) - without context flooding (top 10 sent)~~
 - [x] ~~make camera automatically rotate on race start~~ **manual action**
 - [x] ~~action for "exit to main menu" after results~~
 - [x] ~~action for "next random race" after results~~
 - [ ] make the code "neuro proof"
-- [x] ~~send context on what's happening in game, so neuro can sort of "commentate"~~ **improvements needed**
-- [x] ~~increase the frequency of neuro getting context on alive/dead/finished players (without context flooding)~~ **improvements needed**
+- [x] ~~send context on what's happening in game, so neuro can sort of "commentate"~~
+- [x] ~~increase the frequency of neuro getting context on alive/dead/finished players (without context flooding)~~
 - [ ] add modifier actions
   - [x] ~~I've seen a SetGravity function eg.~~
   - [x] ~~SetMassInKgs~~
   - [x] ~~SetMarbleSize~~
+  - [x] ~~Set camera distance (`set_camera_distance`)~~
   - [ ] Investigate UCheatManager class
   - [ ] GodMode
   - [ ] BoostMarble
   - [ ] DestroyMarble
 
-- [x] ~~action for kicking player(s) + ~~~~send neuro context on joined players (action)~~
+- [x] ~~action for kicking player(s) + send neuro context on joined players (action)~~
 - [x] ~~add config file support~~
+- [x] ~~online radio streaming (`set_radio_station`)~~
 - [ ] increase the lobby size
-  * there is a function for this, but the official max is 1000 players so increaseing it to 2k would be detected server side (ban probably)
+  * there is a function for this, but the official max is 1000 players so increasing it to 2k would be detected server side (ban probably)
   * maybe ask the devs to allow us to use lobbies with more players
 - [x] ~~Add twitch chat manual override for specific user~~
 - [x] ~~Add console and file logging~~
+- [x] ~~Add automated E2E testing harness (`Tests/`)~~
+

@@ -47,3 +47,5 @@ UtfN.hpp
 /json
 Neuro_marbles.vcxproj.user
 /Dependencies/OpenSSL
+/.idea
+Logs.md

@@ -29,26 +29,26 @@
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
-    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
     <WholeProgramOptimization>true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
-    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
     <ConfigurationType>DynamicLibrary</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
-    <PlatformToolset>v143</PlatformToolset>
+    <PlatformToolset>v145</PlatformToolset>
     <WholeProgramOptimization>true</WholeProgramOptimization>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
@@ -70,7 +70,7 @@
     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros" />
-  <PropertyGroup Label="Vcpkg" Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+  <PropertyGroup Label="Vcpkg" Condition="'$(Platform)'=='x64'">
     <VcpkgUseStatic>true</VcpkgUseStatic>
     <VcpkgTriplet>x64-windows-static</VcpkgTriplet>
   </PropertyGroup>
@@ -104,16 +104,18 @@
     <ClCompile>
       <WarningLevel>Level3</WarningLevel>
       <SDLCheck>true</SDLCheck>
-      <PreprocessorDefinitions>_DEBUG;_CONSOLE;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>_DEBUG;_CONSOLE;_WIN64;UE_BUILD_DEVELOPMENT;_CRT_SECURE_NO_WARNINGS;IS_PROGRAM=0;UE_PROJECT_NAME="Neuro_marbles";WITH_EDITOR=0;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
       <LanguageStandard_C>stdclatest</LanguageStandard_C>
-      <AdditionalIncludeDirectories>C:\local\boost_1_86_0;$(ProjectDir);$(ProjectDir)\SDK;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)src;$(ProjectDir)SDK;$(ProjectDir)Dependencies\OpenSSL\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalLibraryDirectories>C:\local\boost_1_86_0\lib64-msvc-14.3;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(ProjectDir)Dependencies\OpenSSL\lib\VC\x64\MTd;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>libssl.lib;libcrypto.lib;ws2_32.lib;crypt32.lib;bcrypt.lib;mfplat.lib;mfuuid.lib;ole32.lib;oleaut32.lib;winhttp.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -127,29 +129,39 @@
       <LanguageStandard>stdcpp20</LanguageStandard>
       <LanguageStandard_C>stdclatest</LanguageStandard_C>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
-      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)\SDK;$(ProjectDir)Dependencies\OpenSSL\include</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)src;$(ProjectDir)SDK;$(ProjectDir)Dependencies\OpenSSL\include</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalLibraryDirectories>$(ProjectDir)Dependencies\OpenSSL\lib\VC\x64\MD;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>libssl.lib;libcrypto.lib;ws2_32.lib;crypt32.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>libssl.lib;libcrypto.lib;ws2_32.lib;crypt32.lib;bcrypt.lib;mfplat.lib;mfuuid.lib;ole32.lib;oleaut32.lib;winhttp.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="Actions\Actions.cpp" />
-    <ClCompile Include="Actions\Actions_Complex.cpp" />
-    <ClCompile Include="Config\NeuroConfig.cpp" />
+    <ClCompile Include="src\Core\Main.cpp" />
+    <ClCompile Include="src\Core\Config.cpp" />
+    <ClCompile Include="src\Core\Logging.cpp" />
+    <ClCompile Include="src\Core\Utils.cpp" />
+    <ClCompile Include="src\Core\GameThreadHook.cpp" />
+    <ClCompile Include="src\Neuro\NeuroClient.cpp" />
+    <ClCompile Include="src\Neuro\ActionRegistry.cpp" />
+    <ClCompile Include="src\Neuro\ComplexActions.cpp" />
+    <ClCompile Include="src\Audio\RadioPlayer.cpp" />
+    <ClCompile Include="src\UI\LoadingScreenManager.cpp" />
+    <ClCompile Include="src\Integrations\TwitchChat.cpp" />
+    <ClCompile Include="src\Gamemodes\Menu\Menu.cpp" />
+    <ClCompile Include="src\Gamemodes\Menu\MenuNavigation.cpp" />
+    <ClCompile Include="src\Gamemodes\Menu\MenuMaps.cpp" />
+    <ClCompile Include="src\Gamemodes\Race\RaceCommon.cpp" />
+    <ClCompile Include="src\Gamemodes\Race\RaceCamera.cpp" />
+    <ClCompile Include="src\Gamemodes\Race\RaceControls.cpp" />
+    <ClCompile Include="src\Gamemodes\Race\RaceTelemetry.cpp" />
+    <ClCompile Include="src\Gamemodes\Race\RaceSession.cpp" />
+    <ClCompile Include="src\Gamemodes\Race\RaceActions.cpp" />
+    <ClCompile Include="src\Gamemodes\Race\RaceLoop.cpp" />
+    <ClCompile Include="src\Gamemodes\Royale\Royale.cpp" />
     <ClCompile Include="Dependencies\OpenSSL\include\openssl\applink.c" />
-    <ClCompile Include="Gamemodes\Menu_functions.cpp" />
-    <ClCompile Include="Gamemodes\Race_functions.cpp" />
-    <ClCompile Include="Gamemodes\Royale.cpp" />
-    <ClCompile Include="Logging\Logging.cpp" />
-    <ClCompile Include="main.cpp" />
-    <ClCompile Include="Gamemodes\Menu.cpp" />
-    <ClCompile Include="misc.cpp" />
-    <ClCompile Include="Client\NeuroMarblesClient.cpp" />
-    <ClCompile Include="Gamemodes\Race.cpp" />
     <ClCompile Include="SDK\Basic.cpp" />
     <ClCompile Include="SDK\CommonUI_functions.cpp" />
     <ClCompile Include="SDK\CoreUObject_functions.cpp" />
@@ -161,11 +173,27 @@
     <ClCompile Include="SDK\W_RaceUserFacingExperience_functions.cpp" />
     <ClCompile Include="SDK\W_UserFacingExperienceDescription_functions.cpp" />
     <ClCompile Include="SDK\W_UserFacingExperienceSelector_functions.cpp" />
-    <ClCompile Include="Twitch\Twitch.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="Actions\Actions_Complex.h" />
-    <ClInclude Include="Config\NeuroConfig.h" />
+    <ClInclude Include="src\Core\Common.h" />
+    <ClInclude Include="src\Core\GameState.h" />
+    <ClInclude Include="src\Core\Config.h" />
+    <ClInclude Include="src\Core\Logging.h" />
+    <ClInclude Include="src\Core\Utils.h" />
+    <ClInclude Include="src\Core\DynamicMemory.h" />
+    <ClInclude Include="src\Core\GameThreadHook.h" />
+    <ClInclude Include="src\Neuro\NeuroClient.h" />
+    <ClInclude Include="src\Neuro\ActionRegistry.h" />
+    <ClInclude Include="src\Neuro\ComplexActions.h" />
+    <ClInclude Include="src\Audio\RadioPlayer.h" />
+    <ClInclude Include="src\UI\LoadingScreenManager.h" />
+    <ClInclude Include="src\Integrations\TwitchChat.h" />
+    <ClInclude Include="src\Gamemodes\GameModes.h" />
+    <ClInclude Include="src\Gamemodes\Menu\Menu.h" />
+    <ClInclude Include="src\Gamemodes\Menu\MenuInternal.h" />
+    <ClInclude Include="src\Gamemodes\Race\Race.h" />
+    <ClInclude Include="src\Gamemodes\Race\RaceInternal.h" />
+    <ClInclude Include="src\Gamemodes\Race\RaceStateInternal.h" />
     <ClInclude Include="Dependencies\OpenSSL\include\openssl\aes.h" />
     <ClInclude Include="Dependencies\OpenSSL\include\openssl\asn1.h" />
     <ClInclude Include="Dependencies\OpenSSL\include\openssl\asn1err.h" />
@@ -312,18 +340,8 @@
     <ClInclude Include="Dependencies\OpenSSL\include\openssl\x509_vfy.h" />
     <ClInclude Include="Dependencies\OpenSSL\include\openssl\__DECC_INCLUDE_EPILOGUE.H" />
     <ClInclude Include="Dependencies\OpenSSL\include\openssl\__DECC_INCLUDE_PROLOGUE.H" />
-    <ClInclude Include="FunctionHelpers\DynamicMemory.h" />
-    <ClInclude Include="Gamemodes\GameModes.h" />
-    <ClInclude Include="Gamemodes\Menu.h" />
-    <ClInclude Include="Gamemodes\Race.h" />
-    <ClInclude Include="GameState.h" />
-    <ClInclude Include="json\json.hpp" />
-    <ClInclude Include="Logging\Logging.h" />
-    <ClInclude Include="main.h" />
-    <ClInclude Include="misc.h" />
     <ClInclude Include="Dependencies\NeuroGameSDKIXWebsocket.hpp" />
-    <ClInclude Include="Client\NeuroMarblesClient.h" />
-    <ClInclude Include="Twitch\Twitch.h" />
+    <ClInclude Include="json\json.hpp" />
   </ItemGroup>
   <ItemGroup>
     <None Include="Dependencies\OpenSSL\lib\VC\x64\MDd\libcrypto.def" />
