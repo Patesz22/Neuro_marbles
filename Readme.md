@@ -79,8 +79,9 @@ DebugWidgetInspector = 0
 
 ---
 
-## Twitch Override Commands
-See [`Documentations/Twitch.md`](./Documentations/Twitch.md) for the full list of `!#override_state`, `!#override_button`, and `!#override_action` commands, stage IDs, payloads, and examples.
+## Documentation & Twitch Override Commands
+- **Programmer's / Contributor's Guide:** See [`Documentations/DeveloperGuide.md`](./Documentations/DeveloperGuide.md) for architecture, threading & UE safety rules, subsystem deep dives, and step-by-step guides for adding actions or gamemodes.
+- **Twitch Override Commands:** See [`Documentations/Twitch.md`](./Documentations/Twitch.md) for the full list of `!#override_state`, `!#override_button`, and `!#override_action` commands, stage IDs, payloads, and examples.
 
 ---
 
@@ -97,6 +98,23 @@ See [`Documentations/Twitch.md`](./Documentations/Twitch.md) for the full list o
 2. Open and build `Neuro_marbles.sln` 
 
 3. The compiled DLL (`x64\Release\Neuro_marbles.dll`) can be deployed directly as `scripts\Neuro_marbles.asi`.
+
+---
+
+## Project Structure
+
+```text
+src/
+  Audio/          Online radio streaming and in-game music muting (RadioPlayer)
+  Core/           Entry point, config loader, logging, GameState, Win32 frame-synced GameThreadHook, utils
+  Gamemodes/
+    Menu/         Menu navigation, track category switching, community map search
+    Race/         Race actions, broadcast camera, controls, loop, session state, track-distance telemetry
+    Royale/       Royale mode scaffolding
+  Integrations/   Read-only Twitch IRC client for admin !#override_* commands
+  Neuro/          Neuro WebSocket client, action schemas (ComplexActions), stage ActionRegistry
+  UI/             Custom HTTPS loading screen image injection (LoadingScreenManager)
+```
 
 ---
 
@@ -118,16 +136,18 @@ See [`Documentations/Twitch.md`](./Documentations/Twitch.md) for the full list o
 ## Todo
 
 - [ ] more gamemodes
-- [x] ~~Organize project files~~
-- [x] ~~support for community maps~~ (and laps maps)
+- [x] ~~Organize project files~~ (`src/Core`, `src/Neuro`, `src/Gamemodes`, `src/Audio`, `src/Integrations`, `src/UI`)
+- [x] ~~support for community maps~~ (and laps maps + Procedural Pathway Survival)
 - [x] ~~change "force action menu navigation" to normal action based~~
 - [x] ~~send neuro context on race results (finished, DNF) - without context flooding (top 10 sent)~~
-- [x] ~~make camera automatically rotate on race start~~ **manual action**
+- [x] ~~make broadcast camera default on race start with dynamic rotation, transparent-aware occlusion recovery, and dedicated opaque obstacle angles~~
+- [x] ~~player focus actions (`race_focus_first_place`, `race_focus_second_place`, `race_focus_third_place`, `race_focus_random_player`, `race_focus_player`)~~
+- [x] ~~internal placement list ranked by remaining track distance (not straight-line in-air distance)~~
 - [x] ~~action for "exit to main menu" after results~~
 - [x] ~~action for "next random race" after results~~
 - [ ] make the code "neuro proof"
 - [x] ~~send context on what's happening in game, so neuro can sort of "commentate"~~
-- [x] ~~increase the frequency of neuro getting context on alive/dead/finished players (without context flooding)~~
+- [x] ~~increase the frequency of neuro getting context on alive/dead/finished players (with batched `>=10` silent elimination updates and anti-flood cooldowns)~~
 - [ ] add modifier actions
   - [x] ~~I've seen a SetGravity function eg.~~
   - [x] ~~SetMassInKgs~~
@@ -142,9 +162,9 @@ See [`Documentations/Twitch.md`](./Documentations/Twitch.md) for the full list o
 - [x] ~~add config file support~~
 - [x] ~~online radio streaming (`set_radio_station`)~~
 - [ ] increase the lobby size
-  * there is a function for this, but the official max is 1000 players so increasing it to 2k would be detected server side (ban probably)
+  * PlayFab `GameVars.MaxMarbles` caps online races at 1000, and `MOSAPI` sends `MaxPlayers` on `RegisterRace` plus all `PlayerResults` on `FinishRace`, so overriding it in memory would be detectable server-side (high ban risk)
   * maybe ask the devs to allow us to use lobbies with more players
 - [x] ~~Add twitch chat manual override for specific user~~
 - [x] ~~Add console and file logging~~
-- [x] ~~Add automated E2E testing harness (`Tests/`)~~
+- [x] ~~Add automated E2E testing harness~~
 
