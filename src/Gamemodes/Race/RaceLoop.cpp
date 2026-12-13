@@ -554,22 +554,18 @@ namespace Mode_Race
 				break;
 			}
 
-			// 1. Track elimination deltas over a 2.5s rolling window
+			// 1. Accumulate elimination deltas into batches so we emit fewer, larger silent elimination contexts (>=10 marbles)
 			const int prevEliminatedCount = telemetry.lastSampleEliminatedCount;
 			const bool bElimIncreasedThisTick = (snap.EliminatedCount > prevEliminatedCount);
 			if (bElimIncreasedThisTick)
 			{
 				const int delta = snap.EliminatedCount - prevEliminatedCount;
-				if (telemetry.elimBurstWindowStart == std::chrono::steady_clock::time_point{} ||
-					(now - telemetry.elimBurstWindowStart) > std::chrono::milliseconds(2500))
+				if (telemetry.elimBurstCount == 0 || telemetry.elimBurstWindowStart == std::chrono::steady_clock::time_point{})
 				{
 					telemetry.elimBurstWindowStart = now;
-					telemetry.elimBurstCount = delta;
 				}
-				else
-				{
-					telemetry.elimBurstCount += delta;
-				}
+				telemetry.elimBurstCount += delta;
+				telemetry.elimLastIncreaseTime = now;
 			}
 			telemetry.lastSampleEliminatedCount = snap.EliminatedCount;
 
@@ -624,9 +620,12 @@ namespace Mode_Race
 				return false;
 			};
 
+			const bool bRecentElimination = bElimIncreasedThisTick ||
+				(telemetry.elimLastIncreaseTime != std::chrono::steady_clock::time_point{} &&
+				 (now - telemetry.elimLastIncreaseTime) <= std::chrono::milliseconds(3000));
 			const bool bLeaderEliminated =
 				(snap.FinishedCount == 0) &&
-				(bElimIncreasedThisTick || telemetry.elimBurstCount > 0) &&
+				bRecentElimination &&
 				!telemetry.lastAnnouncedLeader.empty() &&
 				!TelemetryEqualsIgnoreCase(polledLeader, telemetry.lastAnnouncedLeader) &&
 				!isInTopRacers(telemetry.lastAnnouncedLeader);
@@ -684,11 +683,28 @@ namespace Mode_Race
 				}
 			}
 
-			// Priority 3: Mass elimination burst (>= 4 in 2.5s window)
-			if (!bSentEvent && telemetry.elimBurstCount >= 4)
+			// Priority 3: Batched silent mass elimination context (>= 10 marbles eliminated).
+			// Waits briefly for active wipeout waves to settle (or up to 6s max hold) + 10s cooldown
+			// so we send fewer, larger combined elimination numbers instead of small frequent pings.
+			constexpr int kMinEliminationContextCount = 10;
+			const bool bElimCooldownReady =
+				(telemetry.lastElimContextTime == std::chrono::steady_clock::time_point{}) ||
+				((now - telemetry.lastElimContextTime) >= std::chrono::seconds(10));
+			const bool bElimWaveSettled =
+				(telemetry.elimLastIncreaseTime != std::chrono::steady_clock::time_point{}) &&
+				((now - telemetry.elimLastIncreaseTime) >= std::chrono::milliseconds(2000));
+			const bool bElimMaxHoldReached =
+				(telemetry.elimBurstWindowStart != std::chrono::steady_clock::time_point{}) &&
+				((now - telemetry.elimBurstWindowStart) >= std::chrono::milliseconds(6000));
+			const bool bElimBatchReady = bElimWaveSettled || bElimMaxHoldReached || (snap.AliveCount == 0);
+
+			if (!bSentEvent &&
+				telemetry.elimBurstCount >= kMinEliminationContextCount &&
+				bElimCooldownReady &&
+				bElimBatchReady)
 			{
 				std::string msg = "Obstacle wipeout: " + std::to_string(telemetry.elimBurstCount) +
-					" marbles were just eliminated! " + std::to_string(snap.AliveCount) + " still racing";
+					" marbles were eliminated! " + std::to_string(snap.AliveCount) + " still racing";
 				if (bLeaderEliminated)
 				{
 					msg += " (former leader " + telemetry.lastAnnouncedLeader + " was knocked out!)";
@@ -699,8 +715,7 @@ namespace Mode_Race
 				}
 				msg += ".";
 
-				const bool bLoud = (telemetry.elimBurstCount >= 5) || bLeaderEliminated || bSelfJustEliminated;
-				if (EmitRaceContext(client, msg, !bLoud, false, now))
+				if (EmitRaceContext(client, msg, true, false, now))
 				{
 					if (bLeaderEliminated && !polledLeader.empty())
 					{
@@ -708,6 +723,8 @@ namespace Mode_Race
 						telemetry.lastLeadChangeTime = now;
 					}
 					telemetry.elimBurstCount = 0;
+					telemetry.elimBurstWindowStart = {};
+					telemetry.lastElimContextTime = now;
 					bSentEvent = true;
 				}
 			}
