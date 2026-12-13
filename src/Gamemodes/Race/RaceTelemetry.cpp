@@ -78,6 +78,12 @@ namespace Mode_Race
             bool bIsClosedLoop = false;
             float TotalLengthCm = 0.0f;
             float FinishDistCm = 0.0f;
+            SDK::FVector FallbackFinishPos{ 0.0, 0.0, 0.0 };
+            bool bHasFallbackFinishPos = false;
+            size_t SourcePieceCount = 0;
+            bool bHadRouteProvider = false;
+            bool bLoggedFallback = false;
+            int LastLapsCheckpointCount = 0;
             std::vector<RouteSamplePoint> Points;
             std::chrono::steady_clock::time_point BuiltAt{};
             std::chrono::steady_clock::time_point LastBuildAttempt{};
@@ -88,6 +94,41 @@ namespace Mode_Race
         };
 
         TrackRouteCache g_TrackRoute;
+
+        struct RouteProviderGetLengthParams
+        {
+            float ReturnValue = 0.0f;
+        };
+
+        struct RouteProviderSampleAtDistanceParams
+        {
+            float DistanceAlongRoute = 0.0f;
+            uint8_t Pad_4[4] = {};
+            SDK::FRaceAutoCameraRouteSample OutSample{};
+            bool ReturnValue = false;
+            uint8_t Pad_71[7] = {};
+        };
+        static_assert(sizeof(SDK::FRaceAutoCameraRouteSample) == 0x68, "FRaceAutoCameraRouteSample size mismatch");
+        static_assert(sizeof(RouteProviderSampleAtDistanceParams) == 0x78, "RouteProviderSampleAtDistanceParams size mismatch");
+
+        struct TrackWorldContext
+        {
+            SDK::UWorld* World = nullptr;
+            SDK::AFinishLine* FinishLineActor = nullptr;
+            SDK::FVector StartPos{ 0.0, 0.0, 0.0 };
+            bool bHasStartPos = false;
+            bool bStartPosIsExplicit = false;
+            SDK::FVector FinishPos{ 0.0, 0.0, 0.0 };
+            bool bHasFinishPos = false;
+            std::vector<SDK::ACheckpoint*> OrderedCheckpoints;
+            SDK::FVector FinishCheckpointPos{ 0.0, 0.0, 0.0 };
+            bool bHasFinishCheckpointPos = false;
+            std::vector<SDK::FVector> ActiveMarblePositions;
+            size_t MapPieceCount = 0;
+            size_t MBPieceCount = 0;
+            size_t MapTileCount = 0;
+            size_t SplineActorCount = 0;
+        };
 
         double DistSq3D(const SDK::FVector& a, const SDK::FVector& b)
         {
@@ -102,6 +143,105 @@ namespace Mode_Race
             return std::isfinite(v.X) && std::isfinite(v.Y) && std::isfinite(v.Z);
         }
 
+        bool IsNonZeroFiniteVec(const SDK::FVector& v)
+        {
+            return IsFiniteVec(v) && (std::abs(v.X) > 1e-3 || std::abs(v.Y) > 1e-3 || std::abs(v.Z) > 1e-3);
+        }
+
+        bool IsLiveNonArchetypeObject(const SDK::UObject* obj)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(obj))
+                return false;
+
+            const uint32_t flags = static_cast<uint32_t>(obj->Flags);
+            if ((flags & static_cast<uint32_t>(SDK::EObjectFlags::ArchetypeObject)) != 0)
+                return false;
+
+            return true;
+        }
+
+        bool IsActorInWorld(const SDK::AActor* actor, SDK::UWorld* world)
+        {
+            if (!IsLiveNonArchetypeObject(actor) || actor->IsActorBeingDestroyed())
+                return false;
+
+            if (!world)
+                return true;
+
+            SDK::UClass* levelClass = SDK::ULevel::StaticClass();
+            const SDK::UObject* outer = actor->Outer;
+            for (int depth = 0; depth < 6 && MemoryHelpers::IsValidLiveUObject(outer); ++depth)
+            {
+                if (outer == world)
+                    return true;
+                if (levelClass && outer->IsA(levelClass))
+                {
+                    auto* lvl = static_cast<const SDK::ULevel*>(outer);
+                    return lvl->OwningWorld == world;
+                }
+                outer = outer->Outer;
+            }
+            return false;
+        }
+
+        template <typename Fn>
+        void ForEachLiveWorldActor(SDK::UWorld* world, Fn&& fn)
+        {
+            bool bIteratedLevels = false;
+            if (MemoryHelpers::IsValidLiveUObject(world))
+            {
+                const int levelCount = world->Levels.Num();
+                if (levelCount > 0 && levelCount < 256)
+                {
+                    SDK::UClass* actorClass = SDK::AActor::StaticClass();
+                    for (int li = 0; li < levelCount; ++li)
+                    {
+                        SDK::ULevel* level = world->Levels[li];
+                        if (!MemoryHelpers::IsValidLiveUObject(level))
+                            continue;
+
+                        const int actorCount = level->Actors.Num();
+                        if (actorCount <= 0 || actorCount > 100000)
+                            continue;
+
+                        bIteratedLevels = true;
+                        for (int ai = 0; ai < actorCount; ++ai)
+                        {
+                            SDK::AActor* actor = level->Actors[ai];
+                            if (!IsLiveNonArchetypeObject(actor))
+                                continue;
+                            if (actorClass && !actor->IsA(actorClass))
+                                continue;
+                            if (actor->IsActorBeingDestroyed())
+                                continue;
+                            fn(actor);
+                        }
+                    }
+                }
+            }
+
+            if (bIteratedLevels || !SDK::UObject::GObjects)
+                return;
+
+            SDK::UClass* actorClass = SDK::AActor::StaticClass();
+            if (!actorClass)
+                return;
+
+            const int objCount = SDK::UObject::GObjects->Num();
+            for (int i = objCount - 1; i >= 0; --i)
+            {
+                if (i >= SDK::UObject::GObjects->Num())
+                    break;
+                SDK::UObject* obj = SDK::UObject::GObjects->GetByIndex(i);
+                if (!IsLiveNonArchetypeObject(obj) || !obj->IsA(actorClass))
+                    continue;
+                auto* actor = static_cast<SDK::AActor*>(obj);
+                if (!IsActorInWorld(actor, world))
+                    continue;
+                fn(actor);
+            }
+        }
+
         SDK::FVector GetMarblePosFast(SDK::AMarble* marble)
         {
             if (MemoryHelpers::IsValidLiveUObject(marble->PrimitiveRootComponent))
@@ -109,6 +249,194 @@ namespace Mode_Race
             if (MemoryHelpers::IsValidLiveUObject(marble->_MarbleMesh))
                 return marble->_MarbleMesh->K2_GetComponentLocation();
             return marble->K2_GetActorLocation();
+        }
+
+        SDK::FVector GetMarbleVelFast(SDK::AMarble* marble)
+        {
+            if (MemoryHelpers::IsValidLiveUObject(marble->PrimitiveRootComponent))
+            {
+                const SDK::FVector v = marble->PrimitiveRootComponent->GetComponentVelocity();
+                if (IsFiniteVec(v) && (v.X * v.X + v.Y * v.Y + v.Z * v.Z) > 1.0)
+                    return v;
+            }
+            if (MemoryHelpers::IsValidLiveUObject(marble->_MarbleMesh))
+            {
+                const SDK::FVector v = marble->_MarbleMesh->GetComponentVelocity();
+                if (IsFiniteVec(v) && (v.X * v.X + v.Y * v.Y + v.Z * v.Z) > 1.0)
+                    return v;
+            }
+            return marble->GetVelocity();
+        }
+
+        SDK::UFunction* FindFunctionInHierarchy(const SDK::UClass* cls, const char* funcName)
+        {
+            if (!cls || !funcName)
+                return nullptr;
+
+            for (const SDK::UStruct* cur = cls; MemoryHelpers::IsValidLiveUObject(cur); cur = cur->SuperStruct)
+            {
+                for (SDK::UField* field = cur->Children; MemoryHelpers::IsValidLiveUObject(field); field = field->Next)
+                {
+                    if (field->HasTypeFlag(SDK::EClassCastFlags::Function) && field->GetName() == funcName)
+                        return static_cast<SDK::UFunction*>(field);
+                }
+            }
+            return nullptr;
+        }
+
+        SDK::UFunction* FindRouteProviderFunction(SDK::UObject* providerObj, const char* funcName)
+        {
+            if (!IsLiveNonArchetypeObject(providerObj) || !providerObj->Class)
+                return nullptr;
+
+            if (SDK::UFunction* fn = FindFunctionInHierarchy(providerObj->Class, funcName))
+                return fn;
+
+            SDK::UClass* ifaceClass = SDK::IRaceAutoCameraRouteProvider::StaticClass();
+            if (MemoryHelpers::IsValidLiveUObject(ifaceClass))
+            {
+                if (SDK::UFunction* fn = FindFunctionInHierarchy(ifaceClass, funcName))
+                    return fn;
+            }
+            return nullptr;
+        }
+
+        bool InvokeRouteProviderGetLength(SDK::UObject* providerObj, float& outLength)
+        {
+            outLength = 0.0f;
+            SDK::UFunction* func = FindRouteProviderFunction(providerObj, "GetRouteLength");
+            if (!func)
+                return false;
+
+            RouteProviderGetLengthParams parms{};
+            const auto origFlags = func->FunctionFlags;
+            func->FunctionFlags |= 0x400;
+            providerObj->ProcessEvent(func, &parms);
+            func->FunctionFlags = origFlags;
+
+            if (!std::isfinite(parms.ReturnValue) || parms.ReturnValue < 150.0f || parms.ReturnValue > 5000000.0f)
+                return false;
+
+            outLength = parms.ReturnValue;
+            return true;
+        }
+
+        bool InvokeRouteProviderSampleAtDistance(
+            SDK::UObject* providerObj,
+            float distanceCm,
+            SDK::FRaceAutoCameraRouteSample& outSample)
+        {
+            outSample = {};
+            SDK::UFunction* func = FindRouteProviderFunction(providerObj, "SampleRouteAtDistance");
+            if (!func)
+                return false;
+
+            RouteProviderSampleAtDistanceParams parms{};
+            parms.DistanceAlongRoute = distanceCm;
+            const auto origFlags = func->FunctionFlags;
+            func->FunctionFlags |= 0x400;
+            providerObj->ProcessEvent(func, &parms);
+            func->FunctionFlags = origFlags;
+
+            if (!parms.ReturnValue || !parms.OutSample.bValid || !IsFiniteVec(parms.OutSample.Location))
+                return false;
+
+            outSample = parms.OutSample;
+            return true;
+        }
+
+        bool ContainsInsensitive(const std::string& haystack, const char* needle)
+        {
+            if (!needle || !*needle || haystack.empty())
+                return false;
+
+            std::string lowerH = haystack;
+            std::transform(lowerH.begin(), lowerH.end(), lowerH.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            std::string lowerN(needle);
+            std::transform(lowerN.begin(), lowerN.end(), lowerN.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return lowerH.find(lowerN) != std::string::npos;
+        }
+
+        bool IsLikelyDecorativeSplineOwner(SDK::AActor* owner)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(owner))
+                return true;
+
+            SDK::UClass* splineActorClass = SDK::ASplineActor::StaticClass();
+            SDK::UClass* tiltedSplineClass = SDK::ATiltedSplineActor::StaticClass();
+            if ((splineActorClass && owner->IsA(splineActorClass)) ||
+                (tiltedSplineClass && owner->IsA(tiltedSplineClass)))
+            {
+                return false;
+            }
+
+            const std::string clsName = owner->Class ? owner->Class->GetName() : "";
+            const std::string objName = owner->GetName();
+
+            static constexpr const char* kRejectTokens[] = {
+                "cinecamera", "camerarig", "rigrail", "water", "river", "ocean", "lake",
+                "stream", "cloud", "sky", "bird", "fish", "whale", "boat", "ship", "train",
+                "cable", "wire", "rope", "fence", "wall", "foliage", "tree", "vine",
+                "light", "lantern", "banner", "flag", "decor", "ambient", "fx", "vfx", "niagara",
+                "particle", "audio", "sound", "crowd", "spectator"
+            };
+
+            for (const char* tok : kRejectTokens)
+            {
+                if (ContainsInsensitive(clsName, tok) || ContainsInsensitive(objName, tok))
+                    return true;
+            }
+            return false;
+        }
+
+        void AppendPieceWaypointsClean(
+            std::vector<SDK::FVector>& outPts,
+            const SDK::FVector& entry,
+            bool bHasEntry,
+            const SDK::FVector& center,
+            bool bHasCenter,
+            const SDK::FVector& exit,
+            bool bHasExit)
+        {
+            if (bHasEntry)
+                outPts.push_back(entry);
+
+            if (bHasCenter)
+            {
+                bool bIncludeCenter = (!bHasEntry || !bHasExit);
+                if (bHasEntry && bHasExit)
+                {
+                    const double abX = exit.X - entry.X;
+                    const double abY = exit.Y - entry.Y;
+                    const double abZ = exit.Z - entry.Z;
+                    const double abLenSq = abX * abX + abY * abY + abZ * abZ;
+                    if (abLenSq > 2500.0)
+                    {
+                        const double t = ((center.X - entry.X) * abX +
+                                          (center.Y - entry.Y) * abY +
+                                          (center.Z - entry.Z) * abZ) / abLenSq;
+                        // Only insert piece pivot when it lies cleanly between entry and exit (avoids backtracking zigzags).
+                        if (t > 0.15 && t < 0.85)
+                        {
+                            const SDK::FVector proj{
+                                entry.X + abX * t,
+                                entry.Y + abY * t,
+                                entry.Z + abZ * t
+                            };
+                            const double offsetSq = DistSq3D(center, proj);
+                            if (offsetSq > 400.0 && offsetSq < abLenSq * 0.60)
+                                bIncludeCenter = true;
+                        }
+                    }
+                }
+                if (bIncludeCenter)
+                    outPts.push_back(center);
+            }
+
+            if (bHasExit)
+                outPts.push_back(exit);
         }
 
         bool IsMarbleInactiveOrGhost(SDK::AMarble* marble)
@@ -201,17 +529,15 @@ namespace Mode_Race
             std::vector<SDK::FVector>& rawPoints,
             ETrackRouteSource source,
             bool bIsClosedLoop,
-            const SDK::FVector& startPos,
-            bool bHasStartPos,
-            const SDK::FVector& finishPos,
-            bool bHasFinishPos)
+            const TrackWorldContext& ctx,
+            size_t sourcePieceCount = 0)
         {
             if (rawPoints.size() < 2)
                 return;
 
             // 1. Deduplicate near-identical consecutive points & drop non-finite coordinates.
             std::vector<SDK::FVector> cleaned;
-            cleaned.reserve(rawPoints.size());
+            cleaned.reserve(rawPoints.size() + 2);
             for (const auto& p : rawPoints)
             {
                 if (!IsFiniteVec(p))
@@ -223,25 +549,175 @@ namespace Mode_Race
             if (cleaned.size() < 2)
                 return;
 
-            // 2. Ensure polyline is oriented Start -> Finish (not Finish -> Start) for non-loop routes.
-            if (!bIsClosedLoop && bHasFinishPos)
+            auto buildTempSamples = [](const std::vector<SDK::FVector>& pts) -> std::vector<RouteSamplePoint>
             {
-                const double frontToFinish = DistSq3D(cleaned.front(), finishPos);
-                const double backToFinish = DistSq3D(cleaned.back(), finishPos);
-                bool bShouldReverse = (frontToFinish < backToFinish);
-                if (bHasStartPos)
+                std::vector<RouteSamplePoint> tmp;
+                tmp.reserve(pts.size());
+                float d = 0.0f;
+                tmp.push_back(RouteSamplePoint{ pts[0], 0.0f });
+                for (size_t i = 1; i < pts.size(); ++i)
                 {
-                    const double forwardScore = DistSq3D(cleaned.front(), startPos) + backToFinish;
-                    const double reverseScore = DistSq3D(cleaned.back(), startPos) + frontToFinish;
-                    bShouldReverse = (reverseScore < forwardScore);
+                    const double seg = std::sqrt(DistSq3D(pts[i - 1], pts[i]));
+                    if (!std::isfinite(seg) || seg < 1.0)
+                        continue;
+                    d += static_cast<float>(seg);
+                    tmp.push_back(RouteSamplePoint{ pts[i], d });
                 }
+                return tmp;
+            };
+
+            if (bIsClosedLoop)
+            {
+                // Strip duplicate closing vertex while manipulating cyclic order.
+                if (cleaned.size() >= 3 && DistSq3D(cleaned.front(), cleaned.back()) < 2500.0)
+                {
+                    cleaned.pop_back();
+                }
+                if (cleaned.size() < 3)
+                    return;
+
+                // 2a. Orient closed loop forward along ordered checkpoints (CP0 -> CP1 -> CP2 ...).
+                if (ctx.OrderedCheckpoints.size() >= 2)
+                {
+                    std::vector<SDK::FVector> closedTmp = cleaned;
+                    closedTmp.push_back(cleaned.front());
+                    std::vector<RouteSamplePoint> tmpSamples = buildTempSamples(closedTmp);
+                    const float loopLen = tmpSamples.empty() ? 0.0f : tmpSamples.back().CumDistCm;
+
+                    if (loopLen > 100.0f)
+                    {
+                        std::vector<float> cpAlong;
+                        cpAlong.reserve(ctx.OrderedCheckpoints.size());
+                        for (SDK::ACheckpoint* cp : ctx.OrderedCheckpoints)
+                        {
+                            if (!MemoryHelpers::IsValidLiveUObject(cp))
+                                continue;
+                            const SDK::FVector cpLoc = cp->K2_GetActorLocation();
+                            if (!IsFiniteVec(cpLoc))
+                                continue;
+                            float along = 0.0f;
+                            double pSq = 1e30;
+                            if (ProjectPointOntoPolyline(tmpSamples, cpLoc, false, 0.0f, loopLen, along, pSq))
+                                cpAlong.push_back(along);
+                        }
+
+                        if (cpAlong.size() >= 2)
+                        {
+                            double signedForwardSum = 0.0;
+                            for (size_t i = 0; i + 1 < cpAlong.size(); ++i)
+                            {
+                                double delta = static_cast<double>(cpAlong[i + 1] - cpAlong[i]);
+                                while (delta > loopLen * 0.5)
+                                    delta -= loopLen;
+                                while (delta <= -loopLen * 0.5)
+                                    delta += loopLen;
+                                signedForwardSum += delta;
+                            }
+                            if (signedForwardSum < -50.0)
+                            {
+                                std::reverse(cleaned.begin(), cleaned.end());
+                            }
+                        }
+                    }
+                }
+
+                // 2b. Rotate loop so index 0 sits at the Start/Finish line so alongCm=0..TotalLengthCm matches a full lap.
+                SDK::FVector anchorPos{};
+                bool bHasAnchor = false;
+                if (ctx.bHasFinishCheckpointPos)
+                {
+                    anchorPos = ctx.FinishCheckpointPos;
+                    bHasAnchor = true;
+                }
+                else if (ctx.bHasFinishPos)
+                {
+                    anchorPos = ctx.FinishPos;
+                    bHasAnchor = true;
+                }
+                else if (ctx.bHasStartPos)
+                {
+                    anchorPos = ctx.StartPos;
+                    bHasAnchor = true;
+                }
+
+                if (bHasAnchor)
+                {
+                    size_t bestIdx = 0;
+                    double bestSq = 1e30;
+                    for (size_t i = 0; i < cleaned.size(); ++i)
+                    {
+                        const double dSq = DistSq3D(cleaned[i], anchorPos);
+                        if (dSq < bestSq)
+                        {
+                            bestSq = dSq;
+                            bestIdx = i;
+                        }
+                    }
+                    if (bestIdx > 0 && bestSq <= (6000.0 * 6000.0))
+                    {
+                        std::rotate(cleaned.begin(), cleaned.begin() + static_cast<ptrdiff_t>(bestIdx), cleaned.end());
+                    }
+                }
+
+                // Re-close loop cleanly back to start/finish.
+                cleaned.push_back(cleaned.front());
+            }
+            else
+            {
+                // 2c. Ensure non-loop polyline is oriented Start -> Finish (not Finish -> Start).
+                bool bShouldReverse = false;
+                if (ctx.bHasFinishPos)
+                {
+                    const double frontToFinish = DistSq3D(cleaned.front(), ctx.FinishPos);
+                    const double backToFinish = DistSq3D(cleaned.back(), ctx.FinishPos);
+                    bShouldReverse = (frontToFinish < backToFinish);
+                    if (ctx.bHasStartPos)
+                    {
+                        const double forwardScore = DistSq3D(cleaned.front(), ctx.StartPos) + backToFinish;
+                        const double reverseScore = DistSq3D(cleaned.back(), ctx.StartPos) + frontToFinish;
+                        bShouldReverse = (reverseScore < forwardScore);
+                    }
+                }
+                else if (ctx.bHasStartPos)
+                {
+                    bShouldReverse = (DistSq3D(cleaned.back(), ctx.StartPos) < DistSq3D(cleaned.front(), ctx.StartPos));
+                }
+                else if (cleaned.front().Z + 200.0 < cleaned.back().Z)
+                {
+                    // Last-resort tiebreaker: marbles race downhill.
+                    bShouldReverse = true;
+                }
+
                 if (bShouldReverse)
                 {
                     std::reverse(cleaned.begin(), cleaned.end());
                 }
+
+                // If finishPos lies beyond the final route point (spline/pieces stopped short of finish cup), extend to finishPos.
+                if (ctx.bHasFinishPos)
+                {
+                    const double endToFinSq = DistSq3D(cleaned.back(), ctx.FinishPos);
+                    if (endToFinSq > (200.0 * 200.0) && endToFinSq < (15000.0 * 15000.0))
+                    {
+                        std::vector<RouteSamplePoint> tmpSamples = buildTempSamples(cleaned);
+                        const float tmpLen = tmpSamples.empty() ? 0.0f : tmpSamples.back().CumDistCm;
+                        float projFin = 0.0f;
+                        double projPerpSq = 1e30;
+                        const bool bAlreadyCoversFinish =
+                            tmpLen > 100.0f &&
+                            ProjectPointOntoPolyline(tmpSamples, ctx.FinishPos, false, 0.0f, tmpLen, projFin, projPerpSq) &&
+                            projFin >= tmpLen * 0.55f &&
+                            projPerpSq <= (1000.0 * 1000.0);
+
+                        if (!bAlreadyCoversFinish)
+                        {
+                            cleaned.push_back(ctx.FinishPos);
+                        }
+                    }
+                }
             }
 
-            // 3. Subdivide long segments (> 300cm) so windowed projection stays smooth around curves & drops.
+            // 3. Subdivide long segments (> 250cm) so windowed projection stays smooth around curves & drops.
             std::vector<RouteSamplePoint> samples;
             samples.reserve(cleaned.size() * 2);
             float cumDist = 0.0f;
@@ -254,7 +730,7 @@ namespace Mode_Race
                 if (!std::isfinite(segLen) || segLen < 1.0)
                     continue;
 
-                const int subSteps = std::clamp(static_cast<int>(std::ceil(segLen / 300.0)), 1, 16);
+                const int subSteps = std::clamp(static_cast<int>(std::ceil(segLen / 250.0)), 1, 24);
                 for (int s = 1; s <= subSteps; ++s)
                 {
                     const double frac = static_cast<double>(s) / static_cast<double>(subSteps);
@@ -273,11 +749,11 @@ namespace Mode_Race
                 return;
 
             float finishDistCm = cumDist;
-            if (!bIsClosedLoop && bHasFinishPos)
+            if (!bIsClosedLoop && ctx.bHasFinishPos)
             {
                 float projFinish = cumDist;
                 double perpSq = 1e30;
-                if (ProjectPointOntoPolyline(samples, finishPos, false, 0.0f, cumDist, projFinish, perpSq) &&
+                if (ProjectPointOntoPolyline(samples, ctx.FinishPos, false, 0.0f, cumDist, projFinish, perpSq) &&
                     projFinish >= cumDist * 0.55f &&
                     perpSq <= (2500.0 * 2500.0))
                 {
@@ -290,82 +766,86 @@ namespace Mode_Race
             g_TrackRoute.bIsClosedLoop = bIsClosedLoop;
             g_TrackRoute.TotalLengthCm = cumDist;
             g_TrackRoute.FinishDistCm = (finishDistCm > 50.0f) ? finishDistCm : cumDist;
+            g_TrackRoute.SourcePieceCount = sourcePieceCount;
             g_TrackRoute.bInitialized = true;
+            g_TrackRoute.bLoggedFallback = false;
             g_TrackRoute.BuiltAt = std::chrono::steady_clock::now();
         }
 
-        bool TryBuildFromRouteProvider(
+        SDK::UObject* FindActiveRouteProviderObject(
+            SDK::AMarbleRaceGameMode* gameMode,
             SDK::AMarbleRaceGameState* gameState,
-            bool bIsLapsMode,
-            const SDK::FVector& startPos,
-            bool bHasStartPos,
-            const SDK::FVector& finishPos,
-            bool bHasFinishPos)
+            SDK::UWorld* world)
         {
-            SDK::UObject* providerObj = nullptr;
-            bool bUseLapsGameStateDirect = false;
-
-            if (MemoryHelpers::IsValidLiveUObject(gameState) &&
+            if (IsLiveNonArchetypeObject(gameState) &&
                 gameState->IsA(SDK::ALapsGameState::StaticClass()))
             {
-                providerObj = gameState;
-                bUseLapsGameStateDirect = true;
+                return gameState;
             }
-            else
+
+            if (IsLiveNonArchetypeObject(gameMode) &&
+                gameMode->IsA(SDK::ATiltedGameMode::StaticClass()))
             {
-                SDK::APlayerController* pc = GetLocalPlayerController();
-                SDK::UClass* mosPcClass = SDK::AMOSPlayerController::StaticClass();
-                if (MemoryHelpers::IsValidLiveUObject(pc) && mosPcClass && pc->IsA(mosPcClass))
+                auto* tiltedGM = static_cast<SDK::ATiltedGameMode*>(gameMode);
+                if (IsLiveNonArchetypeObject(tiltedGM->TiltedSplineActor) &&
+                    !tiltedGM->TiltedSplineActor->IsActorBeingDestroyed())
                 {
-                    auto* mosPc = static_cast<SDK::AMOSPlayerController*>(pc);
-                    if (MemoryHelpers::IsValidLiveUObject(mosPc->ProceduralRaceCameraDirector))
+                    return tiltedGM->TiltedSplineActor;
+                }
+            }
+
+            SDK::APlayerController* pc = GetLocalPlayerController();
+            SDK::UClass* mosPcClass = SDK::AMOSPlayerController::StaticClass();
+            if (MemoryHelpers::IsValidLiveUObject(pc) && mosPcClass && pc->IsA(mosPcClass))
+            {
+                auto* mosPc = static_cast<SDK::AMOSPlayerController*>(pc);
+                if (MemoryHelpers::IsValidLiveUObject(mosPc->ProceduralRaceCameraDirector))
+                {
+                    SDK::UObject* rpObj = mosPc->ProceduralRaceCameraDirector->RouteProvider.GetObjectRef();
+                    if (IsLiveNonArchetypeObject(rpObj) &&
+                        FindRouteProviderFunction(rpObj, "GetRouteLength") != nullptr &&
+                        FindRouteProviderFunction(rpObj, "SampleRouteAtDistance") != nullptr)
                     {
-                        SDK::UObject* rpObj = mosPc->ProceduralRaceCameraDirector->RouteProvider.GetObjectRef();
-                        if (MemoryHelpers::IsValidLiveUObject(rpObj) &&
-                            rpObj->Class &&
-                            rpObj->Class->GetFunction("RaceAutoCameraRouteProvider", "GetRouteLength") != nullptr &&
-                            rpObj->Class->GetFunction("RaceAutoCameraRouteProvider", "SampleRouteAtDistance") != nullptr)
-                        {
-                            providerObj = rpObj;
-                        }
+                        return rpObj;
                     }
                 }
             }
 
+            SDK::ATiltedSplineActor* foundTilted = nullptr;
+            SDK::UClass* tiltedSplineClass = SDK::ATiltedSplineActor::StaticClass();
+            if (tiltedSplineClass)
+            {
+                ForEachLiveWorldActor(world, [&](SDK::AActor* actor)
+                {
+                    if (!foundTilted && actor->IsA(tiltedSplineClass))
+                        foundTilted = static_cast<SDK::ATiltedSplineActor*>(actor);
+                });
+            }
+            return foundTilted;
+        }
+
+        bool TryBuildFromRouteProvider(
+            SDK::AMarbleRaceGameMode* gameMode,
+            SDK::AMarbleRaceGameState* gameState,
+            bool bIsLapsMode,
+            const TrackWorldContext& ctx)
+        {
+            SDK::UObject* providerObj = FindActiveRouteProviderObject(gameMode, gameState, ctx.World);
             if (!providerObj)
                 return false;
 
             float routeLen = 0.0f;
-            if (bUseLapsGameStateDirect)
-            {
-                routeLen = static_cast<SDK::ALapsGameState*>(providerObj)->GetRouteLength();
-            }
-            else
-            {
-                // Dumper-7 interface wrappers invoke AsUObject()->ProcessEvent, so the UObject* is the expected `this`.
-                routeLen = reinterpret_cast<SDK::IRaceAutoCameraRouteProvider*>(providerObj)->GetRouteLength();
-            }
-
-            if (!std::isfinite(routeLen) || routeLen < 150.0f || routeLen > 5000000.0f)
+            if (!InvokeRouteProviderGetLength(providerObj, routeLen))
                 return false;
 
-            const int numSamples = std::clamp(static_cast<int>(std::ceil(routeLen / 200.0f)), 24, 600);
+            const int numSamples = std::clamp(static_cast<int>(std::ceil(routeLen / 150.0f)), 48, 1200);
             std::vector<SDK::FVector> rawPts;
             rawPts.reserve(static_cast<size_t>(numSamples) + 1);
             for (int i = 0; i <= numSamples; ++i)
             {
                 const float dist = (routeLen * static_cast<float>(i)) / static_cast<float>(numSamples);
                 SDK::FRaceAutoCameraRouteSample sample{};
-                bool bOk = false;
-                if (bUseLapsGameStateDirect)
-                {
-                    bOk = static_cast<SDK::ALapsGameState*>(providerObj)->SampleRouteAtDistance(dist, &sample);
-                }
-                else
-                {
-                    bOk = reinterpret_cast<SDK::IRaceAutoCameraRouteProvider*>(providerObj)->SampleRouteAtDistance(dist, &sample);
-                }
-                if (bOk && sample.bValid && IsFiniteVec(sample.Location))
+                if (InvokeRouteProviderSampleAtDistance(providerObj, dist, sample))
                 {
                     rawPts.push_back(sample.Location);
                 }
@@ -374,49 +854,115 @@ namespace Mode_Race
             if (rawPts.size() < 4)
                 return false;
 
-            FinalizeRoutePolyline(rawPts, ETrackRouteSource::RouteProvider, bIsLapsMode, startPos, bHasStartPos, finishPos, bHasFinishPos);
+            bool bClosedLoop = bIsLapsMode;
+            if (!bClosedLoop && rawPts.size() >= 8 &&
+                DistSq3D(rawPts.front(), rawPts.back()) < (400.0 * 400.0) &&
+                !ctx.bHasFinishPos)
+            {
+                bClosedLoop = true;
+            }
+
+            g_TrackRoute.bHadRouteProvider = true;
+            FinalizeRoutePolyline(rawPts, ETrackRouteSource::RouteProvider, bClosedLoop, ctx);
             return g_TrackRoute.bInitialized;
         }
 
         bool TryBuildFromSplineActor(
+            SDK::AMarbleRaceGameMode* gameMode,
             SDK::AMarbleRaceGameState* gameState,
             bool bIsLapsMode,
-            const SDK::FVector& startPos,
-            bool bHasStartPos,
-            const SDK::FVector& finishPos,
-            bool bHasFinishPos)
+            const TrackWorldContext& ctx)
         {
-            SDK::USplineComponent* bestSpline = nullptr;
-            float bestLen = 0.0f;
-
-            auto considerSpline = [&](SDK::USplineComponent* spline)
+            struct SplineCandidate
             {
-                if (!MemoryHelpers::IsValidLiveUObject(spline))
-                    return;
-                const float len = spline->GetSplineLength();
-                if (std::isfinite(len) && len > 150.0f && len < 5000000.0f && len > bestLen)
-                {
-                    bestLen = len;
-                    bestSpline = spline;
-                }
+                SDK::USplineComponent* Spline = nullptr;
+                int Priority = 0; // 3 = explicit track ref, 2 = ASplineActor/ATiltedSplineActor, 1 = generic world USplineComponent
+                float LengthCm = 0.0f;
+                bool bClosedLoop = false;
+                double Score = -1e30;
             };
 
-            // Prefer explicit RacePositionSplineActor on ALapsGameState first.
-            if (MemoryHelpers::IsValidLiveUObject(gameState) &&
+            std::vector<SplineCandidate> candidates;
+            std::unordered_set<SDK::USplineComponent*> seenSplines;
+
+            auto addCandidate = [&](SDK::USplineComponent* spline, int priority)
+            {
+                if (!IsLiveNonArchetypeObject(spline))
+                    return;
+                if (seenSplines.find(spline) != seenSplines.end())
+                    return;
+
+                const int numPts = spline->GetNumberOfSplinePoints();
+                if (numPts < 2)
+                    return;
+
+                const float len = spline->GetSplineLength();
+                if (!std::isfinite(len) || len < 150.0f || len > 5000000.0f)
+                    return;
+
+                seenSplines.insert(spline);
+                SplineCandidate cand{};
+                cand.Spline = spline;
+                cand.Priority = priority;
+                cand.LengthCm = len;
+                cand.bClosedLoop = spline->IsClosedLoop();
+                candidates.push_back(cand);
+            };
+
+            // Priority 3: Explicit known track spline references.
+            if (IsLiveNonArchetypeObject(gameState) &&
                 gameState->IsA(SDK::ALapsGameState::StaticClass()))
             {
                 auto* lapsGS = static_cast<SDK::ALapsGameState*>(gameState);
-                if (MemoryHelpers::IsValidLiveUObject(lapsGS->RacePositionSplineActor))
+                if (IsLiveNonArchetypeObject(lapsGS->RacePositionSplineActor) &&
+                    !lapsGS->RacePositionSplineActor->IsActorBeingDestroyed())
                 {
-                    considerSpline(lapsGS->RacePositionSplineActor->SplineComponent);
+                    addCandidate(lapsGS->RacePositionSplineActor->SplineComponent, 3);
                 }
             }
 
-            // Scan live ASplineActor instances in GObjects and pick the longest main track spline.
-            if (!bestSpline && SDK::UObject::GObjects)
+            if (IsLiveNonArchetypeObject(gameMode) &&
+                gameMode->IsA(SDK::ATiltedGameMode::StaticClass()))
             {
-                SDK::UClass* splineActorClass = SDK::ASplineActor::StaticClass();
-                if (splineActorClass)
+                auto* tiltedGM = static_cast<SDK::ATiltedGameMode*>(gameMode);
+                if (IsLiveNonArchetypeObject(tiltedGM->TiltedSplineActor) &&
+                    !tiltedGM->TiltedSplineActor->IsActorBeingDestroyed())
+                {
+                    addCandidate(tiltedGM->TiltedSplineActor->LevelPathSplineComponent, 3);
+                }
+            }
+
+            SDK::UClass* followCamClass = SDK::AFollowCamera::StaticClass();
+            SDK::UClass* splineActorClass = SDK::ASplineActor::StaticClass();
+            SDK::UClass* tiltedSplineClass = SDK::ATiltedSplineActor::StaticClass();
+
+            ForEachLiveWorldActor(ctx.World, [&](SDK::AActor* actor)
+            {
+                if (followCamClass && actor->IsA(followCamClass))
+                {
+                    auto* cam = static_cast<SDK::AFollowCamera*>(actor);
+                    if (IsLiveNonArchetypeObject(cam->Spline) && !cam->Spline->IsActorBeingDestroyed())
+                    {
+                        addCandidate(cam->Spline->SplineComponent, 3);
+                    }
+                }
+                if (splineActorClass && actor->IsA(splineActorClass))
+                {
+                    auto* sa = static_cast<SDK::ASplineActor*>(actor);
+                    addCandidate(sa->SplineComponent, 2);
+                }
+                if (tiltedSplineClass && actor->IsA(tiltedSplineClass))
+                {
+                    auto* tsa = static_cast<SDK::ATiltedSplineActor*>(actor);
+                    addCandidate(tsa->LevelPathSplineComponent, 2);
+                }
+            });
+
+            // Priority 1: Scan live USplineComponents belonging to actors in the current world (handles BP track splines!).
+            if (SDK::UObject::GObjects)
+            {
+                SDK::UClass* splineCompClass = SDK::USplineComponent::StaticClass();
+                if (splineCompClass)
                 {
                     const int objCount = SDK::UObject::GObjects->Num();
                     for (int i = objCount - 1; i >= 0; --i)
@@ -424,26 +970,144 @@ namespace Mode_Race
                         if (i >= SDK::UObject::GObjects->Num())
                             break;
                         SDK::UObject* obj = SDK::UObject::GObjects->GetByIndex(i);
-                        if (!MemoryHelpers::IsValidLiveUObject(obj) || !obj->IsA(splineActorClass))
+                        if (!IsLiveNonArchetypeObject(obj) || !obj->IsA(splineCompClass))
                             continue;
-                        auto* actor = static_cast<SDK::ASplineActor*>(obj);
-                        if (actor->IsActorBeingDestroyed())
+
+                        auto* splineComp = static_cast<SDK::USplineComponent*>(obj);
+                        if (seenSplines.find(splineComp) != seenSplines.end())
                             continue;
-                        considerSpline(actor->SplineComponent);
+
+                        SDK::AActor* owner = splineComp->GetOwner();
+                        if (!IsActorInWorld(owner, ctx.World))
+                            continue;
+                        if (IsLikelyDecorativeSplineOwner(owner))
+                            continue;
+
+                        addCandidate(splineComp, 1);
                     }
                 }
             }
 
-            if (!bestSpline || bestLen < 150.0f)
+            if (candidates.empty())
                 return false;
 
-            const int numSamples = std::clamp(static_cast<int>(std::ceil(bestLen / 200.0f)), 24, 600);
+            // Validate and score every candidate spline against start/finish/active marble positions so
+            // decorative sky/river/camera-rail splines are never mistaken for the race track!
+            SplineCandidate* bestCand = nullptr;
+            for (auto& cand : candidates)
+            {
+                constexpr int kProbeSamples = 40;
+                std::vector<SDK::FVector> probePts;
+                probePts.reserve(kProbeSamples + 1);
+                SDK::FVector minB{ 1e18, 1e18, 1e18 };
+                SDK::FVector maxB{ -1e18, -1e18, -1e18 };
+                for (int i = 0; i <= kProbeSamples; ++i)
+                {
+                    const float d = (cand.LengthCm * static_cast<float>(i)) / static_cast<float>(kProbeSamples);
+                    const SDK::FVector p = cand.Spline->GetLocationAtDistanceAlongSpline(d, SDK::ESplineCoordinateSpace::World);
+                    if (!IsFiniteVec(p))
+                        continue;
+                    probePts.push_back(p);
+                    minB.X = (std::min)(minB.X, p.X);
+                    minB.Y = (std::min)(minB.Y, p.Y);
+                    minB.Z = (std::min)(minB.Z, p.Z);
+                    maxB.X = (std::max)(maxB.X, p.X);
+                    maxB.Y = (std::max)(maxB.Y, p.Y);
+                    maxB.Z = (std::max)(maxB.Z, p.Z);
+                }
+
+                if (probePts.size() < 4)
+                    continue;
+
+                const double extentSq = DistSq3D(minB, maxB);
+                if (extentSq < (150.0 * 150.0))
+                    continue;
+
+                auto minDistCmToPts = [&](const SDK::FVector& target) -> double
+                {
+                    double bestSq = 1e30;
+                    for (const auto& p : probePts)
+                    {
+                        const double dSq = DistSq3D(p, target);
+                        if (dSq < bestSq)
+                            bestSq = dSq;
+                    }
+                    return std::sqrt(bestSq);
+                };
+
+                double score = static_cast<double>(cand.Priority) * 100000.0;
+
+                if (ctx.bHasFinishPos)
+                {
+                    const double finDist = minDistCmToPts(ctx.FinishPos);
+                    if (cand.Priority < 3 && finDist > 8500.0)
+                        continue;
+                    score -= finDist * 8.0;
+                    // Extra bonus when an endpoint sits near the finish line (non-loop).
+                    if (!cand.bClosedLoop && !bIsLapsMode)
+                    {
+                        const double endFinDist = (std::min)(
+                            std::sqrt(DistSq3D(probePts.front(), ctx.FinishPos)),
+                            std::sqrt(DistSq3D(probePts.back(), ctx.FinishPos)));
+                        if (endFinDist < 3500.0)
+                            score += (3500.0 - endFinDist) * 4.0;
+                    }
+                }
+
+                if (ctx.bHasStartPos)
+                {
+                    const double startDist = minDistCmToPts(ctx.StartPos);
+                    if (cand.Priority == 1 && !ctx.bHasFinishPos && startDist > 8500.0)
+                        continue;
+                    score -= startDist * 4.0;
+                }
+
+                if (!ctx.ActiveMarblePositions.empty())
+                {
+                    int nearMarbleCount = 0;
+                    double avgMarbleDist = 0.0;
+                    for (const auto& mp : ctx.ActiveMarblePositions)
+                    {
+                        const double md = minDistCmToPts(mp);
+                        avgMarbleDist += md;
+                        if (md <= 6500.0)
+                            nearMarbleCount++;
+                    }
+                    avgMarbleDist /= static_cast<double>(ctx.ActiveMarblePositions.size());
+                    const double nearRatio = static_cast<double>(nearMarbleCount) /
+                        static_cast<double>(ctx.ActiveMarblePositions.size());
+                    if (cand.Priority < 3 && nearRatio < 0.45 && avgMarbleDist > 9000.0)
+                        continue;
+                    score -= avgMarbleDist * 5.0;
+                    score += nearRatio * 20000.0;
+                }
+                else if (cand.Priority == 1 && !ctx.bHasFinishPos && !ctx.bHasStartPos)
+                {
+                    // Without any anchors yet, don't blindly lock onto an unknown generic USplineComponent.
+                    continue;
+                }
+
+                // Prefer longer track splines among validated candidates (capped so decor length never overrides fit).
+                score += (std::min)(static_cast<double>(cand.LengthCm), 500000.0) * 0.05;
+                cand.Score = score;
+
+                if (!bestCand || cand.Score > bestCand->Score)
+                {
+                    bestCand = &cand;
+                }
+            }
+
+            if (!bestCand || !bestCand->Spline)
+                return false;
+
+            const float bestLen = bestCand->LengthCm;
+            const int numSamples = std::clamp(static_cast<int>(std::ceil(bestLen / 150.0f)), 48, 1200);
             std::vector<SDK::FVector> rawPts;
             rawPts.reserve(static_cast<size_t>(numSamples) + 1);
             for (int i = 0; i <= numSamples; ++i)
             {
                 const float dist = (bestLen * static_cast<float>(i)) / static_cast<float>(numSamples);
-                const SDK::FVector loc = bestSpline->GetLocationAtDistanceAlongSpline(dist, SDK::ESplineCoordinateSpace::World);
+                const SDK::FVector loc = bestCand->Spline->GetLocationAtDistanceAlongSpline(dist, SDK::ESplineCoordinateSpace::World);
                 if (IsFiniteVec(loc))
                 {
                     rawPts.push_back(loc);
@@ -453,144 +1117,436 @@ namespace Mode_Race
             if (rawPts.size() < 4)
                 return false;
 
-            FinalizeRoutePolyline(rawPts, ETrackRouteSource::SplineActor, bIsLapsMode, startPos, bHasStartPos, finishPos, bHasFinishPos);
+            const bool bClosedLoop = bIsLapsMode || bestCand->bClosedLoop;
+            FinalizeRoutePolyline(rawPts, ETrackRouteSource::SplineActor, bClosedLoop, ctx);
+            return g_TrackRoute.bInitialized;
+        }
+
+        bool TryBuildFromMBPieces(
+            bool bIsLapsMode,
+            const TrackWorldContext& ctx)
+        {
+            SDK::UClass* mbPieceClass = SDK::AMBPiece::StaticClass();
+            if (!mbPieceClass)
+                return false;
+
+            struct MBNode
+            {
+                SDK::AMBPiece* Piece = nullptr;
+                int32_t RuntimeId = -1;
+                int32_t ParentRuntimeId = -1;
+                SDK::EMBPieceRole Role = SDK::EMBPieceRole::Middle;
+                bool bIsFinish = false;
+                SDK::FVector Center{ 0.0, 0.0, 0.0 };
+                SDK::FVector Entry{ 0.0, 0.0, 0.0 };
+                bool bHasEntry = false;
+                SDK::FVector Exit{ 0.0, 0.0, 0.0 };
+                bool bHasExit = false;
+            };
+
+            std::vector<MBNode> nodes;
+            std::unordered_map<int32_t, size_t> idToIndex;
+
+            ForEachLiveWorldActor(ctx.World, [&](SDK::AActor* actor)
+            {
+                if (!actor->IsA(mbPieceClass))
+                    return;
+                auto* piece = static_cast<SDK::AMBPiece*>(actor);
+                const SDK::EMBPieceRole role = piece->GetRole();
+                if (role == SDK::EMBPieceRole::Obstacle)
+                    return;
+
+                const SDK::FVector center = piece->K2_GetActorLocation();
+                if (!IsFiniteVec(center))
+                    return;
+
+                MBNode node{};
+                node.Piece = piece;
+                node.Role = role;
+                node.bIsFinish = piece->IsFinish() || (role == SDK::EMBPieceRole::Finish);
+                node.Center = center;
+
+                SDK::UMBPieceComponent* comp = piece->GetPieceComponent();
+                if (MemoryHelpers::IsValidLiveUObject(comp))
+                {
+                    node.RuntimeId = comp->GetRuntimeId();
+                    node.ParentRuntimeId = comp->GetParentRuntimeId();
+                }
+
+                SDK::TArray<SDK::FTransform> entryXf{};
+                piece->GetEntrySocketTransforms(&entryXf);
+                if (entryXf.Num() > 0 && IsFiniteVec(entryXf[0].Translation) &&
+                    DistSq3D(entryXf[0].Translation, center) < (8000.0 * 8000.0))
+                {
+                    node.Entry = entryXf[0].Translation;
+                    node.bHasEntry = true;
+                }
+
+                SDK::TArray<SDK::FTransform> exitXf{};
+                piece->GetExitSocketTransforms(&exitXf);
+                if (exitXf.Num() > 0 && IsFiniteVec(exitXf[0].Translation) &&
+                    DistSq3D(exitXf[0].Translation, center) < (8000.0 * 8000.0))
+                {
+                    node.Exit = exitXf[0].Translation;
+                    node.bHasExit = true;
+                }
+
+                const size_t idx = nodes.size();
+                if (node.RuntimeId >= 0)
+                    idToIndex[node.RuntimeId] = idx;
+                nodes.push_back(node);
+            });
+
+            if (nodes.size() < 2)
+                return false;
+
+            int startIdx = -1;
+            int endIdx = -1;
+            for (size_t i = 0; i < nodes.size(); ++i)
+            {
+                if (startIdx < 0 && nodes[i].Role == SDK::EMBPieceRole::Start)
+                    startIdx = static_cast<int>(i);
+                if (endIdx < 0 && nodes[i].bIsFinish)
+                    endIdx = static_cast<int>(i);
+            }
+
+            if (startIdx < 0 && ctx.bHasStartPos)
+            {
+                double bestSq = 1e30;
+                for (size_t i = 0; i < nodes.size(); ++i)
+                {
+                    const double dSq = DistSq3D(nodes[i].Center, ctx.StartPos);
+                    if (dSq < bestSq)
+                    {
+                        bestSq = dSq;
+                        startIdx = static_cast<int>(i);
+                    }
+                }
+            }
+            if (endIdx < 0 && ctx.bHasFinishPos)
+            {
+                double bestSq = 1e30;
+                for (size_t i = 0; i < nodes.size(); ++i)
+                {
+                    const double dSq = DistSq3D(nodes[i].Center, ctx.FinishPos);
+                    if (dSq < bestSq)
+                    {
+                        bestSq = dSq;
+                        endIdx = static_cast<int>(i);
+                    }
+                }
+            }
+
+            // Strategy A: Walk ParentRuntimeId chain backward from Finish -> Start.
+            std::vector<size_t> chain;
+            bool bReachedStart = false;
+            if (endIdx >= 0)
+            {
+                std::unordered_set<size_t> visited;
+                int cur = endIdx;
+                while (cur >= 0 && visited.find(static_cast<size_t>(cur)) == visited.end() && chain.size() < 1024)
+                {
+                    visited.insert(static_cast<size_t>(cur));
+                    chain.push_back(static_cast<size_t>(cur));
+                    if (cur == startIdx || nodes[static_cast<size_t>(cur)].Role == SDK::EMBPieceRole::Start)
+                    {
+                        bReachedStart = true;
+                        break;
+                    }
+                    const int32_t parentId = nodes[static_cast<size_t>(cur)].ParentRuntimeId;
+                    auto it = (parentId >= 0) ? idToIndex.find(parentId) : idToIndex.end();
+                    cur = (it != idToIndex.end()) ? static_cast<int>(it->second) : -1;
+                }
+                std::reverse(chain.begin(), chain.end());
+            }
+
+            // Strategy B: If parent chain broke at a jump/gap, greedily chain Exit -> Entry from Start with gap bridging.
+            const bool bParentChainTooShort =
+                (!bReachedStart && nodes.size() >= 6 && chain.size() * 2 < nodes.size()) ||
+                chain.size() < 2;
+
+            if (bParentChainTooShort && startIdx >= 0)
+            {
+                std::vector<size_t> greedyChain;
+                std::unordered_set<size_t> used;
+                int cur = startIdx;
+                while (cur >= 0 && used.find(static_cast<size_t>(cur)) == used.end() && greedyChain.size() < 1024)
+                {
+                    used.insert(static_cast<size_t>(cur));
+                    greedyChain.push_back(static_cast<size_t>(cur));
+                    if (cur == endIdx)
+                        break;
+
+                    const MBNode& curNode = nodes[static_cast<size_t>(cur)];
+                    const SDK::FVector anchor = curNode.bHasExit ? curNode.Exit : curNode.Center;
+
+                    int nextIdx = -1;
+                    double bestSq = (3500.0 * 3500.0);
+                    for (size_t i = 0; i < nodes.size(); ++i)
+                    {
+                        if (used.find(i) != used.end())
+                            continue;
+                        const SDK::FVector candPt = nodes[i].bHasEntry ? nodes[i].Entry : nodes[i].Center;
+                        const double dSq = DistSq3D(anchor, candPt);
+                        if (dSq < bestSq)
+                        {
+                            bestSq = dSq;
+                            nextIdx = static_cast<int>(i);
+                        }
+                    }
+
+                    // Gap-bridge fallback for drops / jumps / cannons (up to 140m).
+                    if (nextIdx < 0)
+                    {
+                        double bestGapScore = 14000.0;
+                        for (size_t i = 0; i < nodes.size(); ++i)
+                        {
+                            if (used.find(i) != used.end())
+                                continue;
+                            const SDK::FVector candPt = nodes[i].bHasEntry ? nodes[i].Entry : nodes[i].Center;
+                            const double dist = std::sqrt(DistSq3D(anchor, candPt));
+                            if (dist > 14000.0)
+                                continue;
+                            // Prefer pieces at or below the drop exit.
+                            const double dz = candPt.Z - anchor.Z;
+                            const double score = dist + ((dz > 300.0) ? dz * 1.5 : 0.0);
+                            if (score < bestGapScore)
+                            {
+                                bestGapScore = score;
+                                nextIdx = static_cast<int>(i);
+                            }
+                        }
+                    }
+
+                    cur = nextIdx;
+                }
+
+                if (greedyChain.size() > chain.size())
+                {
+                    chain = std::move(greedyChain);
+                }
+            }
+
+            if (chain.size() < 2)
+                return false;
+
+            std::vector<SDK::FVector> rawPts;
+            rawPts.reserve(chain.size() * 3 + 2);
+            for (size_t idx : chain)
+            {
+                const MBNode& n = nodes[idx];
+                AppendPieceWaypointsClean(rawPts, n.Entry, n.bHasEntry, n.Center, true, n.Exit, n.bHasExit);
+            }
+            if (ctx.bHasFinishPos)
+            {
+                rawPts.push_back(ctx.FinishPos);
+            }
+
+            if (rawPts.size() < 3)
+                return false;
+
+            FinalizeRoutePolyline(rawPts, ETrackRouteSource::MapPieceChain, bIsLapsMode, ctx, nodes.size());
             return g_TrackRoute.bInitialized;
         }
 
         bool TryBuildFromMapPieces(
             SDK::AMarbleRaceGameState* gameState,
             bool bIsLapsMode,
-            const SDK::FVector& startPos,
-            bool bHasStartPos,
-            const SDK::FVector& finishPos,
-            bool bHasFinishPos)
+            const TrackWorldContext& ctx)
         {
-            if (!SDK::UObject::GObjects)
-                return false;
+            // Try Map Builder 2.0 (AMBPiece) first if present in the world.
+            if (TryBuildFromMBPieces(bIsLapsMode, ctx))
+                return true;
 
             SDK::UClass* pieceClass = SDK::AMapPiece::StaticClass();
             if (!pieceClass)
                 return false;
 
-            std::vector<SDK::AMapPiece*> pieces;
-            const int objCount = SDK::UObject::GObjects->Num();
-            for (int i = objCount - 1; i >= 0; --i)
+            struct LegacyPieceInfo
             {
-                if (i >= SDK::UObject::GObjects->Num())
-                    break;
-                SDK::UObject* obj = SDK::UObject::GObjects->GetByIndex(i);
-                if (!MemoryHelpers::IsValidLiveUObject(obj) || !obj->IsA(pieceClass))
-                    continue;
-                auto* piece = static_cast<SDK::AMapPiece*>(obj);
-                if (piece->IsActorBeingDestroyed())
-                    continue;
-                pieces.push_back(piece);
-            }
+                SDK::AMapPiece* Piece = nullptr;
+                SDK::FVector Center{ 0.0, 0.0, 0.0 };
+                SDK::FVector Entry{ 0.0, 0.0, 0.0 };
+                bool bHasEntry = false;
+                SDK::FVector Exit{ 0.0, 0.0, 0.0 };
+                bool bHasExit = false;
+            };
+
+            std::vector<LegacyPieceInfo> pieces;
+            std::unordered_map<SDK::AMapPiece*, size_t> ptrToIdx;
+
+            ForEachLiveWorldActor(ctx.World, [&](SDK::AActor* actor)
+            {
+                if (!actor->IsA(pieceClass))
+                    return;
+                auto* piece = static_cast<SDK::AMapPiece*>(actor);
+                const SDK::FVector center = piece->K2_GetActorLocation();
+                if (!IsFiniteVec(center))
+                    return;
+
+                LegacyPieceInfo info{};
+                info.Piece = piece;
+                info.Center = center;
+
+                const SDK::FVector entry = piece->GetEntryPointSnapLocation();
+                if (IsNonZeroFiniteVec(entry) && DistSq3D(entry, center) < (8000.0 * 8000.0))
+                {
+                    info.Entry = entry;
+                    info.bHasEntry = true;
+                }
+
+                const SDK::FVector exit = piece->GetExitPointSnapLocation();
+                if (IsNonZeroFiniteVec(exit) && DistSq3D(exit, center) < (8000.0 * 8000.0))
+                {
+                    info.Exit = exit;
+                    info.bHasExit = true;
+                }
+
+                ptrToIdx[piece] = pieces.size();
+                pieces.push_back(info);
+            });
 
             if (pieces.size() < 2)
                 return false;
 
             // Find the terminal piece closest to FinishPiece / FinishLine.
             SDK::AMapPiece* endPiece = nullptr;
-            if (MemoryHelpers::IsValidLiveUObject(gameState) &&
-                MemoryHelpers::IsValidLiveUObject(gameState->FinishPiece) &&
+            if (IsLiveNonArchetypeObject(gameState) &&
+                IsLiveNonArchetypeObject(gameState->FinishPiece) &&
                 gameState->FinishPiece->IsA(pieceClass))
             {
                 endPiece = static_cast<SDK::AMapPiece*>(gameState->FinishPiece);
             }
-            if (!endPiece && bHasFinishPos)
+            if (!endPiece && ctx.bHasFinishPos)
             {
                 double bestSq = 1e30;
-                for (SDK::AMapPiece* p : pieces)
+                for (const auto& p : pieces)
                 {
-                    const SDK::FVector loc = p->K2_GetActorLocation();
-                    if (!IsFiniteVec(loc))
-                        continue;
-                    const double dSq = DistSq3D(loc, finishPos);
+                    const double dSq = DistSq3D(p.Center, ctx.FinishPos);
                     if (dSq < bestSq)
                     {
                         bestSq = dSq;
-                        endPiece = p;
+                        endPiece = p.Piece;
                     }
                 }
             }
 
             // Walk _ParentMapPiece chain backward from Finish -> Start.
-            std::vector<SDK::AMapPiece*> chain;
+            std::vector<size_t> chain;
+            bool bReachedStarter = false;
             if (endPiece)
             {
                 std::unordered_set<SDK::AMapPiece*> visited;
                 SDK::AMapPiece* cur = endPiece;
-                while (MemoryHelpers::IsValidLiveUObject(cur) &&
+                while (IsLiveNonArchetypeObject(cur) &&
                        cur->IsA(pieceClass) &&
                        visited.find(cur) == visited.end() &&
-                       chain.size() < 512)
+                       chain.size() < 1024)
                 {
-                    visited.insert(cur);
-                    chain.push_back(cur);
-                    if (cur->_bisStarterPiece)
+                    auto it = ptrToIdx.find(cur);
+                    if (it == ptrToIdx.end())
                         break;
+                    visited.insert(cur);
+                    chain.push_back(it->second);
+                    if (cur->_bisStarterPiece)
+                    {
+                        bReachedStarter = true;
+                        break;
+                    }
                     cur = cur->_ParentMapPiece;
                 }
                 std::reverse(chain.begin(), chain.end());
             }
 
-            // If _ParentMapPiece chain was short/incomplete, order pieces via entry->exit snap chaining from starter piece.
-            if (chain.size() < 3 && pieces.size() >= 3)
+            // If _ParentMapPiece chain broke at a gap/jump (didn't reach starter & covers < 50%),
+            // chain pieces via entry->exit snap points with jump/drop gap bridging.
+            const bool bParentChainIncomplete =
+                (!bReachedStarter && pieces.size() >= 6 && chain.size() * 2 < pieces.size()) ||
+                chain.size() < 2;
+
+            if (bParentChainIncomplete)
             {
-                SDK::AMapPiece* startPiece = nullptr;
-                for (SDK::AMapPiece* p : pieces)
+                int startIdx = -1;
+                for (size_t i = 0; i < pieces.size(); ++i)
                 {
-                    if (p->_bisStarterPiece)
+                    if (pieces[i].Piece->_bisStarterPiece)
                     {
-                        startPiece = p;
+                        startIdx = static_cast<int>(i);
                         break;
                     }
                 }
-                if (!startPiece && bHasStartPos)
+                if (startIdx < 0 && ctx.bHasStartPos)
                 {
                     double bestSq = 1e30;
-                    for (SDK::AMapPiece* p : pieces)
+                    for (size_t i = 0; i < pieces.size(); ++i)
                     {
-                        const double dSq = DistSq3D(p->K2_GetActorLocation(), startPos);
+                        const double dSq = DistSq3D(pieces[i].Center, ctx.StartPos);
                         if (dSq < bestSq)
                         {
                             bestSq = dSq;
-                            startPiece = p;
+                            startIdx = static_cast<int>(i);
                         }
                     }
                 }
 
-                if (startPiece)
+                if (startIdx >= 0)
                 {
-                    chain.clear();
-                    std::unordered_set<SDK::AMapPiece*> used;
-                    SDK::AMapPiece* cur = startPiece;
-                    while (cur && used.find(cur) == used.end() && chain.size() < 512)
+                    std::vector<size_t> greedyChain;
+                    std::unordered_set<size_t> used;
+                    int curIdx = startIdx;
+                    while (curIdx >= 0 && used.find(static_cast<size_t>(curIdx)) == used.end() && greedyChain.size() < 1024)
                     {
-                        used.insert(cur);
-                        chain.push_back(cur);
-                        if (cur == endPiece)
+                        used.insert(static_cast<size_t>(curIdx));
+                        greedyChain.push_back(static_cast<size_t>(curIdx));
+                        if (pieces[static_cast<size_t>(curIdx)].Piece == endPiece)
                             break;
 
-                        const SDK::FVector curExit = cur->GetExitPointSnapLocation();
-                        const SDK::FVector anchor = IsFiniteVec(curExit) ? curExit : cur->K2_GetActorLocation();
-                        SDK::AMapPiece* nextPiece = nullptr;
+                        const LegacyPieceInfo& curInfo = pieces[static_cast<size_t>(curIdx)];
+                        const SDK::FVector anchor = curInfo.bHasExit ? curInfo.Exit : curInfo.Center;
+
+                        int nextIdx = -1;
                         double bestSq = (3500.0 * 3500.0);
-                        for (SDK::AMapPiece* cand : pieces)
+                        for (size_t i = 0; i < pieces.size(); ++i)
                         {
-                            if (used.find(cand) != used.end())
+                            if (used.find(i) != used.end())
                                 continue;
-                            const SDK::FVector candEntry = cand->GetEntryPointSnapLocation();
-                            const SDK::FVector candPt = IsFiniteVec(candEntry) ? candEntry : cand->K2_GetActorLocation();
+                            const SDK::FVector candPt = pieces[i].bHasEntry ? pieces[i].Entry : pieces[i].Center;
                             const double dSq = DistSq3D(anchor, candPt);
                             if (dSq < bestSq)
                             {
                                 bestSq = dSq;
-                                nextPiece = cand;
+                                nextIdx = static_cast<int>(i);
                             }
                         }
-                        cur = nextPiece;
+
+                        // Gap-bridge fallback for drops / cannons / disconnected jumps (up to 140m).
+                        if (nextIdx < 0)
+                        {
+                            double bestGapScore = 14000.0;
+                            for (size_t i = 0; i < pieces.size(); ++i)
+                            {
+                                if (used.find(i) != used.end())
+                                    continue;
+                                const SDK::FVector candPt = pieces[i].bHasEntry ? pieces[i].Entry : pieces[i].Center;
+                                const double dist = std::sqrt(DistSq3D(anchor, candPt));
+                                if (dist > 14000.0)
+                                    continue;
+                                const double dz = candPt.Z - anchor.Z;
+                                const double score = dist + ((dz > 300.0) ? dz * 1.5 : 0.0);
+                                if (score < bestGapScore)
+                                {
+                                    bestGapScore = score;
+                                    nextIdx = static_cast<int>(i);
+                                }
+                            }
+                        }
+
+                        curIdx = nextIdx;
+                    }
+
+                    if (greedyChain.size() > chain.size())
+                    {
+                        chain = std::move(greedyChain);
                     }
                 }
             }
@@ -600,128 +1556,67 @@ namespace Mode_Race
 
             std::vector<SDK::FVector> rawPts;
             rawPts.reserve(chain.size() * 3 + 2);
-            for (SDK::AMapPiece* p : chain)
+            for (size_t idx : chain)
             {
-                const SDK::FVector entry = p->GetEntryPointSnapLocation();
-                const SDK::FVector center = p->K2_GetActorLocation();
-                const SDK::FVector exit = p->GetExitPointSnapLocation();
-                if (IsFiniteVec(entry) && (entry.X != 0.0 || entry.Y != 0.0 || entry.Z != 0.0))
-                    rawPts.push_back(entry);
-                if (IsFiniteVec(center))
-                    rawPts.push_back(center);
-                if (IsFiniteVec(exit) && (exit.X != 0.0 || exit.Y != 0.0 || exit.Z != 0.0))
-                    rawPts.push_back(exit);
+                const LegacyPieceInfo& p = pieces[idx];
+                AppendPieceWaypointsClean(rawPts, p.Entry, p.bHasEntry, p.Center, true, p.Exit, p.bHasExit);
             }
-            if (bHasFinishPos)
+            if (ctx.bHasFinishPos)
             {
-                rawPts.push_back(finishPos);
+                rawPts.push_back(ctx.FinishPos);
             }
 
             if (rawPts.size() < 3)
                 return false;
 
-            FinalizeRoutePolyline(rawPts, ETrackRouteSource::MapPieceChain, bIsLapsMode, startPos, bHasStartPos, finishPos, bHasFinishPos);
+            FinalizeRoutePolyline(rawPts, ETrackRouteSource::MapPieceChain, bIsLapsMode, ctx, pieces.size());
             return g_TrackRoute.bInitialized;
         }
 
         bool TryBuildFromCheckpoints(
-            SDK::AMarbleRaceGameState* gameState,
             bool bIsLapsMode,
-            const SDK::FVector& startPos,
-            bool bHasStartPos,
-            const SDK::FVector& finishPos,
-            bool bHasFinishPos)
+            const TrackWorldContext& ctx)
         {
-            std::vector<SDK::ACheckpoint*> cps;
-            if (MemoryHelpers::IsValidLiveUObject(gameState) &&
-                gameState->IsA(SDK::ALapsGameState::StaticClass()))
-            {
-                auto* lapsGS = static_cast<SDK::ALapsGameState*>(gameState);
-                const int n = lapsGS->Checkpoints.Num();
-                for (int i = 0; i < n; ++i)
-                {
-                    SDK::ACheckpoint* cp = lapsGS->Checkpoints[i];
-                    if (MemoryHelpers::IsValidLiveUObject(cp) && !cp->IsActorBeingDestroyed())
-                        cps.push_back(cp);
-                }
-            }
-
-            if (cps.empty() && SDK::UObject::GObjects)
-            {
-                SDK::UClass* cpClass = SDK::ACheckpoint::StaticClass();
-                if (cpClass)
-                {
-                    const int objCount = SDK::UObject::GObjects->Num();
-                    for (int i = objCount - 1; i >= 0; --i)
-                    {
-                        if (i >= SDK::UObject::GObjects->Num())
-                            break;
-                        SDK::UObject* obj = SDK::UObject::GObjects->GetByIndex(i);
-                        if (!MemoryHelpers::IsValidLiveUObject(obj) || !obj->IsA(cpClass))
-                            continue;
-                        auto* cp = static_cast<SDK::ACheckpoint*>(obj);
-                        if (!cp->IsActorBeingDestroyed())
-                            cps.push_back(cp);
-                    }
-                }
-            }
-
-            if (cps.size() < 2)
+            if (ctx.OrderedCheckpoints.size() < 2)
                 return false;
 
-            std::sort(cps.begin(), cps.end(), [](SDK::ACheckpoint* a, SDK::ACheckpoint* b)
-            {
-                if (a->bIsFinishLine != b->bIsFinishLine)
-                    return !a->bIsFinishLine;
-                return a->CheckpointNumber < b->CheckpointNumber;
-            });
-
             std::vector<SDK::FVector> rawPts;
-            rawPts.reserve(cps.size() + 2);
-            if (bHasStartPos && !bIsLapsMode)
-                rawPts.push_back(startPos);
-            for (SDK::ACheckpoint* cp : cps)
+            rawPts.reserve(ctx.OrderedCheckpoints.size() + 2);
+            if (ctx.bHasStartPos && !bIsLapsMode)
+                rawPts.push_back(ctx.StartPos);
+            for (SDK::ACheckpoint* cp : ctx.OrderedCheckpoints)
             {
+                if (!IsLiveNonArchetypeObject(cp))
+                    continue;
                 const SDK::FVector loc = cp->K2_GetActorLocation();
                 if (IsFiniteVec(loc))
                     rawPts.push_back(loc);
             }
             if (bIsLapsMode && !rawPts.empty())
                 rawPts.push_back(rawPts.front());
-            else if (bHasFinishPos)
-                rawPts.push_back(finishPos);
+            else if (ctx.bHasFinishPos)
+                rawPts.push_back(ctx.FinishPos);
 
-            FinalizeRoutePolyline(rawPts, ETrackRouteSource::Checkpoints, bIsLapsMode, startPos, bHasStartPos, finishPos, bHasFinishPos);
+            FinalizeRoutePolyline(rawPts, ETrackRouteSource::Checkpoints, bIsLapsMode, ctx);
             return g_TrackRoute.bInitialized;
         }
 
-        bool TryBuildFromMapTiles(
-            const SDK::FVector& startPos,
-            bool bHasStartPos,
-            const SDK::FVector& finishPos,
-            bool bHasFinishPos)
+        bool TryBuildFromMapTiles(const TrackWorldContext& ctx)
         {
-            if (!SDK::UObject::GObjects)
-                return false;
-
             SDK::UClass* tileClass = SDK::AMapTile::StaticClass();
             if (!tileClass)
                 return false;
 
             std::vector<SDK::AMapTile*> tiles;
-            const int objCount = SDK::UObject::GObjects->Num();
-            for (int i = objCount - 1; i >= 0; --i)
+            ForEachLiveWorldActor(ctx.World, [&](SDK::AActor* actor)
             {
-                if (i >= SDK::UObject::GObjects->Num())
-                    break;
-                SDK::UObject* obj = SDK::UObject::GObjects->GetByIndex(i);
-                if (!MemoryHelpers::IsValidLiveUObject(obj) || !obj->IsA(tileClass))
-                    continue;
-                auto* tile = static_cast<SDK::AMapTile*>(obj);
-                if (tile->IsActorBeingDestroyed() || tile->bQueuedForDespawn || tile->bIsShortcut)
-                    continue;
+                if (!actor->IsA(tileClass))
+                    return;
+                auto* tile = static_cast<SDK::AMapTile*>(actor);
+                if (tile->bQueuedForDespawn || tile->bIsShortcut)
+                    return;
                 tiles.push_back(tile);
-            }
+            });
 
             if (tiles.size() < 2)
                 return false;
@@ -739,11 +1634,230 @@ namespace Mode_Race
                 if (IsFiniteVec(loc))
                     rawPts.push_back(loc);
             }
-            if (bHasFinishPos)
-                rawPts.push_back(finishPos);
+            if (ctx.bHasFinishPos)
+                rawPts.push_back(ctx.FinishPos);
 
-            FinalizeRoutePolyline(rawPts, ETrackRouteSource::MapTiles, false, startPos, bHasStartPos, finishPos, bHasFinishPos);
+            FinalizeRoutePolyline(rawPts, ETrackRouteSource::MapTiles, false, ctx, tiles.size());
             return g_TrackRoute.bInitialized;
+        }
+
+        TrackWorldContext CollectTrackWorldContext(
+            SDK::AMarbleRaceGameMode* gameMode,
+            SDK::AMarbleRaceGameState* gameState,
+            SDK::AFinishLine* finishLine)
+        {
+            TrackWorldContext ctx{};
+            ctx.World = SDK::UWorld::GetWorld();
+            if (IsLiveNonArchetypeObject(finishLine) && !finishLine->IsActorBeingDestroyed())
+            {
+                ctx.FinishLineActor = finishLine;
+                ctx.FinishPos = finishLine->K2_GetActorLocation();
+                ctx.bHasFinishPos = IsFiniteVec(ctx.FinishPos);
+            }
+
+            if (IsLiveNonArchetypeObject(gameState) &&
+                IsLiveNonArchetypeObject(gameState->StartPiece) &&
+                !gameState->StartPiece->IsActorBeingDestroyed())
+            {
+                ctx.StartPos = gameState->StartPiece->K2_GetActorLocation();
+                ctx.bHasStartPos = IsFiniteVec(ctx.StartPos);
+                ctx.bStartPosIsExplicit = ctx.bHasStartPos;
+            }
+
+            if (!ctx.bHasFinishPos &&
+                IsLiveNonArchetypeObject(gameState) &&
+                IsLiveNonArchetypeObject(gameState->FinishPiece) &&
+                !gameState->FinishPiece->IsActorBeingDestroyed())
+            {
+                ctx.FinishPos = gameState->FinishPiece->K2_GetActorLocation();
+                ctx.bHasFinishPos = IsFiniteVec(ctx.FinishPos);
+            }
+
+            // Collect ordered checkpoints from ALapsGameState / AMarbleLapsRaceGameMode first if available.
+            std::unordered_set<SDK::ACheckpoint*> seenCheckpoints;
+            auto pushCheckpoint = [&](SDK::ACheckpoint* cp)
+            {
+                if (!IsLiveNonArchetypeObject(cp) || cp->IsActorBeingDestroyed())
+                    return;
+                if (seenCheckpoints.find(cp) != seenCheckpoints.end())
+                    return;
+                seenCheckpoints.insert(cp);
+                ctx.OrderedCheckpoints.push_back(cp);
+                if (cp->bIsFinishLine && !ctx.bHasFinishCheckpointPos)
+                {
+                    const SDK::FVector loc = cp->K2_GetActorLocation();
+                    if (IsFiniteVec(loc))
+                    {
+                        ctx.FinishCheckpointPos = loc;
+                        ctx.bHasFinishCheckpointPos = true;
+                    }
+                }
+            };
+
+            if (IsLiveNonArchetypeObject(gameState) &&
+                gameState->IsA(SDK::ALapsGameState::StaticClass()))
+            {
+                auto* lapsGS = static_cast<SDK::ALapsGameState*>(gameState);
+                for (int i = 0; i < lapsGS->Checkpoints.Num(); ++i)
+                    pushCheckpoint(lapsGS->Checkpoints[i]);
+            }
+            if (ctx.OrderedCheckpoints.empty() &&
+                IsLiveNonArchetypeObject(gameMode) &&
+                gameMode->IsA(SDK::AMarbleLapsRaceGameMode::StaticClass()))
+            {
+                auto* lapsGM = static_cast<SDK::AMarbleLapsRaceGameMode*>(gameMode);
+                for (int i = 0; i < lapsGM->Checkpoints.Num(); ++i)
+                    pushCheckpoint(lapsGM->Checkpoints[i]);
+            }
+
+            SDK::UClass* finishClass = SDK::AFinishLine::StaticClass();
+            SDK::UClass* cpClass = SDK::ACheckpoint::StaticClass();
+            SDK::UClass* mapPieceClass = SDK::AMapPiece::StaticClass();
+            SDK::UClass* mapStartClass = SDK::AMapStartPiece::StaticClass();
+            SDK::UClass* mbPieceClass = SDK::AMBPiece::StaticClass();
+            SDK::UClass* mapTileClass = SDK::AMapTile::StaticClass();
+            SDK::UClass* splineActorClass = SDK::ASplineActor::StaticClass();
+            SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
+            SDK::UClass* playerStartClass = SDK::AMOSPlayerStart::StaticClass();
+
+            SDK::FVector playerStartPos{};
+            bool bHasPlayerStartPos = false;
+            SDK::FVector marbleSum{ 0.0, 0.0, 0.0 };
+
+            ForEachLiveWorldActor(ctx.World, [&](SDK::AActor* actor)
+            {
+                if (finishClass && actor->IsA(finishClass))
+                {
+                    if (!ctx.FinishLineActor)
+                    {
+                        ctx.FinishLineActor = static_cast<SDK::AFinishLine*>(actor);
+                        if (!ctx.bHasFinishPos)
+                        {
+                            const SDK::FVector loc = actor->K2_GetActorLocation();
+                            if (IsFiniteVec(loc))
+                            {
+                                ctx.FinishPos = loc;
+                                ctx.bHasFinishPos = true;
+                            }
+                        }
+                    }
+                }
+                else if (cpClass && actor->IsA(cpClass))
+                {
+                    pushCheckpoint(static_cast<SDK::ACheckpoint*>(actor));
+                }
+                else if (mapPieceClass && actor->IsA(mapPieceClass))
+                {
+                    ctx.MapPieceCount++;
+                    auto* mp = static_cast<SDK::AMapPiece*>(actor);
+                    if (!ctx.bStartPosIsExplicit && (mp->_bisStarterPiece || (mapStartClass && actor->IsA(mapStartClass))))
+                    {
+                        const SDK::FVector loc = mp->K2_GetActorLocation();
+                        if (IsFiniteVec(loc))
+                        {
+                            ctx.StartPos = loc;
+                            ctx.bHasStartPos = true;
+                            ctx.bStartPosIsExplicit = true;
+                        }
+                    }
+                }
+                else if (mbPieceClass && actor->IsA(mbPieceClass))
+                {
+                    auto* mb = static_cast<SDK::AMBPiece*>(actor);
+                    const SDK::EMBPieceRole role = mb->GetRole();
+                    if (role != SDK::EMBPieceRole::Obstacle)
+                    {
+                        ctx.MBPieceCount++;
+                        if (!ctx.bStartPosIsExplicit && role == SDK::EMBPieceRole::Start)
+                        {
+                            const SDK::FVector loc = mb->K2_GetActorLocation();
+                            if (IsFiniteVec(loc))
+                            {
+                                ctx.StartPos = loc;
+                                ctx.bHasStartPos = true;
+                                ctx.bStartPosIsExplicit = true;
+                            }
+                        }
+                        if (!ctx.bHasFinishPos && (mb->IsFinish() || role == SDK::EMBPieceRole::Finish))
+                        {
+                            const SDK::FVector loc = mb->K2_GetActorLocation();
+                            if (IsFiniteVec(loc))
+                            {
+                                ctx.FinishPos = loc;
+                                ctx.bHasFinishPos = true;
+                            }
+                        }
+                    }
+                }
+                else if (mapTileClass && actor->IsA(mapTileClass))
+                {
+                    auto* tile = static_cast<SDK::AMapTile*>(actor);
+                    if (!tile->bQueuedForDespawn && !tile->bIsShortcut)
+                        ctx.MapTileCount++;
+                }
+                else if (splineActorClass && actor->IsA(splineActorClass))
+                {
+                    ctx.SplineActorCount++;
+                }
+                else if (marbleClass && actor->IsA(marbleClass))
+                {
+                    auto* marble = static_cast<SDK::AMarble*>(actor);
+                    if (!IsMarbleInactiveOrGhost(marble) && ctx.ActiveMarblePositions.size() < 32)
+                    {
+                        const SDK::FVector pos = GetMarblePosFast(marble);
+                        if (IsFiniteVec(pos))
+                        {
+                            ctx.ActiveMarblePositions.push_back(pos);
+                            marbleSum.X += pos.X;
+                            marbleSum.Y += pos.Y;
+                            marbleSum.Z += pos.Z;
+                        }
+                    }
+                }
+                else if (!bHasPlayerStartPos && playerStartClass && actor->IsA(playerStartClass))
+                {
+                    const SDK::FVector loc = actor->K2_GetActorLocation();
+                    if (IsFiniteVec(loc))
+                    {
+                        playerStartPos = loc;
+                        bHasPlayerStartPos = true;
+                    }
+                }
+            });
+
+            if (!ctx.bHasFinishPos && ctx.bHasFinishCheckpointPos)
+            {
+                ctx.FinishPos = ctx.FinishCheckpointPos;
+                ctx.bHasFinishPos = true;
+            }
+
+            if (!ctx.bHasStartPos)
+            {
+                if (bHasPlayerStartPos)
+                {
+                    ctx.StartPos = playerStartPos;
+                    ctx.bHasStartPos = true;
+                }
+                else if (!ctx.ActiveMarblePositions.empty())
+                {
+                    const double inv = 1.0 / static_cast<double>(ctx.ActiveMarblePositions.size());
+                    ctx.StartPos = SDK::FVector{ marbleSum.X * inv, marbleSum.Y * inv, marbleSum.Z * inv };
+                    ctx.bHasStartPos = IsFiniteVec(ctx.StartPos);
+                }
+            }
+
+            if (ctx.OrderedCheckpoints.size() >= 2)
+            {
+                std::sort(ctx.OrderedCheckpoints.begin(), ctx.OrderedCheckpoints.end(),
+                    [](SDK::ACheckpoint* a, SDK::ACheckpoint* b)
+                    {
+                        if (a->bIsFinishLine != b->bIsFinishLine)
+                            return !a->bIsFinishLine;
+                        return a->CheckpointNumber < b->CheckpointNumber;
+                    });
+            }
+
+            return ctx;
         }
 
         void EnsureTrackRouteBuilt(
@@ -754,24 +1868,93 @@ namespace Mode_Race
         {
             const auto now = std::chrono::steady_clock::now();
             const bool bGameModeChanged = (g_TrackRoute.BuiltForGameMode.GetIfValid() != gameMode);
-            const bool bMapTilesNeedRefresh =
-                g_TrackRoute.bInitialized &&
-                g_TrackRoute.Source == ETrackRouteSource::MapTiles &&
-                (now - g_TrackRoute.BuiltAt) >= std::chrono::milliseconds(1500);
+            const auto sinceLastAttempt = (g_TrackRoute.LastBuildAttempt != std::chrono::steady_clock::time_point{})
+                ? (now - g_TrackRoute.LastBuildAttempt)
+                : std::chrono::milliseconds(10000);
 
-            if (!bForceRebuild && !bGameModeChanged && g_TrackRoute.bInitialized && !bMapTilesNeedRefresh)
-                return;
+            bool bWantUpgradeCheck = false;
+            if (!bForceRebuild && !bGameModeChanged && g_TrackRoute.bInitialized)
+            {
+                if (g_TrackRoute.Source == ETrackRouteSource::MapTiles &&
+                    (now - g_TrackRoute.BuiltAt) >= std::chrono::milliseconds(1500))
+                {
+                    bWantUpgradeCheck = true;
+                }
+                else if (g_TrackRoute.Source != ETrackRouteSource::RouteProvider &&
+                         !g_TrackRoute.bHadRouteProvider &&
+                         sinceLastAttempt >= std::chrono::milliseconds(1500))
+                {
+                    // Check cheaply if director->RouteProvider appeared after race start.
+                    if (FindActiveRouteProviderObject(gameMode, gameState, SDK::UWorld::GetWorld()) != nullptr)
+                        bWantUpgradeCheck = true;
+                    else
+                        g_TrackRoute.LastBuildAttempt = now;
+                }
+                else if (g_TrackRoute.Source == ETrackRouteSource::MapPieceChain &&
+                         (now - g_TrackRoute.BuiltAt) < std::chrono::seconds(15) &&
+                         sinceLastAttempt >= std::chrono::milliseconds(2000))
+                {
+                    // Community maps can stream/spawn pieces over a few frames; check if piece count grew.
+                    bWantUpgradeCheck = true;
+                }
 
-            if (!bForceRebuild && !bGameModeChanged && !bMapTilesNeedRefresh &&
-                g_TrackRoute.LastBuildAttempt != std::chrono::steady_clock::time_point{} &&
-                (now - g_TrackRoute.LastBuildAttempt) < std::chrono::milliseconds(1000))
+                if (!bWantUpgradeCheck)
+                    return;
+            }
+
+            if (!bForceRebuild && !bGameModeChanged && !bWantUpgradeCheck &&
+                sinceLastAttempt < std::chrono::milliseconds(1200))
             {
                 return;
             }
 
+            const TrackWorldContext ctx = CollectTrackWorldContext(gameMode, gameState, finishLine);
+
+            // If we only triggered an upgrade check for MapPieceChain, skip rebuild unless piece count actually increased.
+            if (bWantUpgradeCheck &&
+                g_TrackRoute.bInitialized &&
+                g_TrackRoute.Source == ETrackRouteSource::MapPieceChain)
+            {
+                const size_t currentPieces = (ctx.MBPieceCount > 0) ? ctx.MBPieceCount : ctx.MapPieceCount;
+                if (currentPieces <= g_TrackRoute.SourcePieceCount)
+                {
+                    g_TrackRoute.LastBuildAttempt = now;
+                    return;
+                }
+            }
+
+            const ETrackRouteSource prevSource = g_TrackRoute.Source;
+            const bool bWasMapTilesRefresh =
+                g_TrackRoute.bInitialized &&
+                prevSource == ETrackRouteSource::MapTiles &&
+                !bForceRebuild && !bGameModeChanged;
+
             if (bGameModeChanged || bForceRebuild)
             {
                 g_TrackRoute.MarbleHints.clear();
+                g_TrackRoute.bLoggedFallback = false;
+                g_TrackRoute.bHadRouteProvider = false;
+            }
+
+            g_TrackRoute.LastBuildAttempt = now;
+            g_TrackRoute.BuiltForGameMode.Store(gameMode);
+            g_TrackRoute.FallbackFinishPos = ctx.FinishPos;
+            g_TrackRoute.bHasFallbackFinishPos = ctx.bHasFinishPos;
+            g_TrackRoute.LastLapsCheckpointCount = static_cast<int>(ctx.OrderedCheckpoints.size());
+
+            // Preserve existing valid route in case an upgrade attempt unexpectedly finds nothing.
+            const bool bHadValidRoute = g_TrackRoute.bInitialized;
+            TrackRouteCache backup{};
+            if (bHadValidRoute && bWantUpgradeCheck)
+            {
+                backup.bInitialized = g_TrackRoute.bInitialized;
+                backup.Source = g_TrackRoute.Source;
+                backup.bIsClosedLoop = g_TrackRoute.bIsClosedLoop;
+                backup.TotalLengthCm = g_TrackRoute.TotalLengthCm;
+                backup.FinishDistCm = g_TrackRoute.FinishDistCm;
+                backup.SourcePieceCount = g_TrackRoute.SourcePieceCount;
+                backup.Points = g_TrackRoute.Points;
+                backup.BuiltAt = g_TrackRoute.BuiltAt;
             }
 
             g_TrackRoute.bInitialized = false;
@@ -779,48 +1962,28 @@ namespace Mode_Race
             g_TrackRoute.Source = ETrackRouteSource::None;
             g_TrackRoute.TotalLengthCm = 0.0f;
             g_TrackRoute.FinishDistCm = 0.0f;
-            g_TrackRoute.LastBuildAttempt = now;
-            g_TrackRoute.BuiltForGameMode.Store(gameMode);
 
             const bool bIsLapsMode = MemoryHelpers::IsValidLiveUObject(gameMode) &&
                 gameMode->IsA(SDK::AMarbleLapsRaceGameMode::StaticClass());
 
-            SDK::FVector startPos{};
-            bool bHasStartPos = false;
-            if (MemoryHelpers::IsValidLiveUObject(gameState) &&
-                MemoryHelpers::IsValidLiveUObject(gameState->StartPiece))
-            {
-                startPos = gameState->StartPiece->K2_GetActorLocation();
-                bHasStartPos = IsFiniteVec(startPos);
-            }
-
-            SDK::FVector finishPos{};
-            bool bHasFinishPos = false;
-            if (MemoryHelpers::IsValidLiveUObject(finishLine))
-            {
-                finishPos = finishLine->K2_GetActorLocation();
-                bHasFinishPos = IsFiniteVec(finishPos);
-            }
-            else if (MemoryHelpers::IsValidLiveUObject(gameState) &&
-                     MemoryHelpers::IsValidLiveUObject(gameState->FinishPiece))
-            {
-                finishPos = gameState->FinishPiece->K2_GetActorLocation();
-                bHasFinishPos = IsFiniteVec(finishPos);
-            }
-
-            bool bBuilt = TryBuildFromRouteProvider(gameState, bIsLapsMode, startPos, bHasStartPos, finishPos, bHasFinishPos);
+            bool bBuilt = TryBuildFromRouteProvider(gameMode, gameState, bIsLapsMode, ctx);
             if (!bBuilt)
-                bBuilt = TryBuildFromSplineActor(gameState, bIsLapsMode, startPos, bHasStartPos, finishPos, bHasFinishPos);
+                bBuilt = TryBuildFromSplineActor(gameMode, gameState, bIsLapsMode, ctx);
             if (!bBuilt)
-                bBuilt = TryBuildFromMapPieces(gameState, bIsLapsMode, startPos, bHasStartPos, finishPos, bHasFinishPos);
+                bBuilt = TryBuildFromMapPieces(gameState, bIsLapsMode, ctx);
             if (!bBuilt)
-                bBuilt = TryBuildFromCheckpoints(gameState, bIsLapsMode, startPos, bHasStartPos, finishPos, bHasFinishPos);
+                bBuilt = TryBuildFromCheckpoints(bIsLapsMode, ctx);
             if (!bBuilt)
-                bBuilt = TryBuildFromMapTiles(startPos, bHasStartPos, finishPos, bHasFinishPos);
+                bBuilt = TryBuildFromMapTiles(ctx);
 
             if (bBuilt)
             {
-                if (!bMapTilesNeedRefresh)
+                if (prevSource != g_TrackRoute.Source)
+                {
+                    g_TrackRoute.MarbleHints.clear();
+                }
+
+                if (!bWasMapTilesRefresh)
                 {
                     Logger::Printf("[TrackPlacement] Built track route (source=%s, samples=%zu, length=%.1fm, finishAt=%.1fm, loop=%d)\n",
                         TrackRouteSourceToString(g_TrackRoute.Source),
@@ -830,10 +1993,32 @@ namespace Mode_Race
                         g_TrackRoute.bIsClosedLoop ? 1 : 0);
                 }
             }
-            else if (bHasFinishPos)
+            else if (bHadValidRoute && bWantUpgradeCheck)
+            {
+                g_TrackRoute.bInitialized = backup.bInitialized;
+                g_TrackRoute.Source = backup.Source;
+                g_TrackRoute.bIsClosedLoop = backup.bIsClosedLoop;
+                g_TrackRoute.TotalLengthCm = backup.TotalLengthCm;
+                g_TrackRoute.FinishDistCm = backup.FinishDistCm;
+                g_TrackRoute.SourcePieceCount = backup.SourcePieceCount;
+                g_TrackRoute.Points = std::move(backup.Points);
+                g_TrackRoute.BuiltAt = backup.BuiltAt;
+            }
+            else if (ctx.bHasFinishPos)
             {
                 g_TrackRoute.Source = ETrackRouteSource::DirectFallback;
                 g_TrackRoute.BuiltAt = now;
+                if (!g_TrackRoute.bLoggedFallback)
+                {
+                    g_TrackRoute.bLoggedFallback = true;
+                    Logger::Printf("[TrackPlacement] Using DirectFallback (splines=%zu, mapPieces=%zu, mbPieces=%zu, checkpoints=%zu, tiles=%zu, hasFinish=%d)\n",
+                        ctx.SplineActorCount,
+                        ctx.MapPieceCount,
+                        ctx.MBPieceCount,
+                        ctx.OrderedCheckpoints.size(),
+                        ctx.MapTileCount,
+                        ctx.bHasFinishPos ? 1 : 0);
+                }
             }
         }
 
@@ -871,25 +2056,85 @@ namespace Mode_Race
                 if (bHasFreshHint)
                 {
                     const float prevDist = hintIt->second.LastDistCm;
-                    // Local search window along track prevents snapping across vertically stacked spiral turns!
-                    const float winMin = (std::max)(0.0f, prevDist - 650.0f);
-                    const float winMax = (std::min)(g_TrackRoute.TotalLengthCm, prevDist + 3200.0f);
+                    const float dtSec = std::clamp(
+                        std::chrono::duration<float>(now - hintIt->second.LastUpdated).count(),
+                        0.05f, 4.0f);
+
+                    const SDK::FVector vel = GetMarbleVelFast(marble);
+                    const double speedSq = vel.X * vel.X + vel.Y * vel.Y + vel.Z * vel.Z;
+                    const float speedCmPerSec = (speedSq > 0.0 && std::isfinite(speedSq))
+                        ? static_cast<float>(std::sqrt(speedSq))
+                        : 1200.0f;
+
+                    const float backWindow = std::clamp(speedCmPerSec * dtSec * 1.0f + 800.0f, 800.0f, 3000.0f);
+                    const float forwardWindow = std::clamp(speedCmPerSec * dtSec * 2.5f + 3000.0f, 3500.0f, 18000.0f);
+
+                    const float winMin = (std::max)(0.0f, prevDist - backWindow);
+                    const float winMax = (std::min)(g_TrackRoute.TotalLengthCm, prevDist + forwardWindow);
+
                     if (ProjectPointOntoPolyline(g_TrackRoute.Points, marbleLoc, true, winMin, winMax, alongCm, perpSq) &&
-                        perpSq <= (1500.0 * 1500.0))
+                        perpSq <= (1800.0 * 1800.0))
                     {
                         bProjected = true;
                     }
-                    else if (g_TrackRoute.bIsClosedLoop && prevDist >= g_TrackRoute.TotalLengthCm - 2400.0f)
+
+                    // Handle closed-loop wrap-around in both directions across the Start/Finish seam.
+                    if (g_TrackRoute.bIsClosedLoop)
                     {
-                        // Handle lap wrap-around from end of loop back to start of loop.
-                        float wrapAlong = 0.0f;
-                        double wrapPerpSq = 1e30;
-                        if (ProjectPointOntoPolyline(g_TrackRoute.Points, marbleLoc, true, 0.0f, 2400.0f, wrapAlong, wrapPerpSq) &&
-                            wrapPerpSq < perpSq && wrapPerpSq <= (1500.0 * 1500.0))
+                        if (prevDist + forwardWindow > g_TrackRoute.TotalLengthCm)
                         {
-                            alongCm = wrapAlong;
-                            perpSq = wrapPerpSq;
-                            bProjected = true;
+                            const float wrapMax = (std::min)(g_TrackRoute.TotalLengthCm, (prevDist + forwardWindow) - g_TrackRoute.TotalLengthCm + 600.0f);
+                            float wrapAlong = 0.0f;
+                            double wrapPerpSq = 1e30;
+                            if (ProjectPointOntoPolyline(g_TrackRoute.Points, marbleLoc, true, 0.0f, wrapMax, wrapAlong, wrapPerpSq) &&
+                                wrapPerpSq < perpSq && wrapPerpSq <= (1800.0 * 1800.0))
+                            {
+                                alongCm = wrapAlong;
+                                perpSq = wrapPerpSq;
+                                bProjected = true;
+                            }
+                        }
+                        if (prevDist - backWindow < 0.0f)
+                        {
+                            const float wrapMin = (std::max)(0.0f, g_TrackRoute.TotalLengthCm + (prevDist - backWindow) - 600.0f);
+                            float wrapAlong = 0.0f;
+                            double wrapPerpSq = 1e30;
+                            if (ProjectPointOntoPolyline(g_TrackRoute.Points, marbleLoc, true, wrapMin, g_TrackRoute.TotalLengthCm, wrapAlong, wrapPerpSq) &&
+                                wrapPerpSq < perpSq && wrapPerpSq <= (1800.0 * 1800.0))
+                            {
+                                alongCm = wrapAlong;
+                                perpSq = wrapPerpSq;
+                                bProjected = true;
+                            }
+                        }
+                    }
+
+                    // Boundary-clamp & high-error escape: if a boost pad, cannon, drop, or shortcut carried the marble
+                    // to the edge of the local window (or far off-center), check global projection so it never gets stuck!
+                    if (bProjected)
+                    {
+                        const bool bClampedMax = (winMax < g_TrackRoute.TotalLengthCm - 10.0f) && (alongCm >= winMax - 75.0f);
+                        const bool bClampedMin = (winMin > 10.0f) && (alongCm <= winMin + 75.0f);
+                        if (bClampedMax || bClampedMin || perpSq > (650.0 * 650.0))
+                        {
+                            float globalAlong = 0.0f;
+                            double globalPerpSq = 1e30;
+                            if (ProjectPointOntoPolyline(
+                                    g_TrackRoute.Points,
+                                    marbleLoc,
+                                    false,
+                                    0.0f,
+                                    g_TrackRoute.TotalLengthCm,
+                                    globalAlong,
+                                    globalPerpSq))
+                            {
+                                const double improveFactor = (bClampedMax || bClampedMin) ? 0.90 : 0.60;
+                                if (globalPerpSq < perpSq * improveFactor)
+                                {
+                                    alongCm = globalAlong;
+                                    perpSq = globalPerpSq;
+                                }
+                            }
                         }
                     }
                 }
@@ -924,11 +2169,26 @@ namespace Mode_Race
                         const int curLap = std::clamp(lapsMarble->Lap > 0 ? lapsMarble->Lap : 1, 1, reqLaps);
                         const float lapLen = g_TrackRoute.TotalLengthCm;
 
+                        int lastCp = g_TrackRoute.LastLapsCheckpointCount;
+                        SDK::AMarbleRaceGameState* baseGS = GetActiveRaceGameState(gameMode);
+                        if (MemoryHelpers::IsValidLiveUObject(baseGS) &&
+                            baseGS->IsA(SDK::ALapsGameState::StaticClass()))
+                        {
+                            const int gsLastCp = static_cast<SDK::ALapsGameState*>(baseGS)->LastCheckpoint;
+                            if (gsLastCp > 0)
+                                lastCp = gsLastCp;
+                        }
+
                         float clampedAlongLap = alongCm;
-                        // Avoid false 0m remaining if marble is still near start line on early checkpoint.
+                        // Near start line on early checkpoint -> hasn't completed the lap yet.
                         if (lapsMarble->Checkpoint <= 1 && clampedAlongLap > lapLen * 0.80f)
                         {
                             clampedAlongLap = 0.0f;
+                        }
+                        // Crossing start/finish on final checkpoint right before Lap increments -> almost 0m left on this lap.
+                        else if (lastCp >= 2 && lapsMarble->Checkpoint >= lastCp - 1 && clampedAlongLap < lapLen * 0.15f)
+                        {
+                            clampedAlongLap = lapLen;
                         }
 
                         const int remainingFullLaps = (std::max)(0, reqLaps - curLap);
@@ -945,18 +2205,27 @@ namespace Mode_Race
             }
 
             // Fallback to direct 3D distance ONLY when no track spline/pieces/checkpoints exist.
+            SDK::FVector finPos{};
+            bool bHaveFin = false;
             if (MemoryHelpers::IsValidLiveUObject(finishLine))
             {
-                const SDK::FVector finPos = finishLine->K2_GetActorLocation();
-                if (IsFiniteVec(finPos))
+                finPos = finishLine->K2_GetActorLocation();
+                bHaveFin = IsFiniteVec(finPos);
+            }
+            if (!bHaveFin && g_TrackRoute.bHasFallbackFinishPos)
+            {
+                finPos = g_TrackRoute.FallbackFinishPos;
+                bHaveFin = IsFiniteVec(finPos);
+            }
+
+            if (bHaveFin)
+            {
+                const double distCm = std::sqrt(DistSq3D(marbleLoc, finPos));
+                if (std::isfinite(distCm))
                 {
-                    const double distCm = std::sqrt(DistSq3D(marbleLoc, finPos));
-                    if (std::isfinite(distCm))
-                    {
-                        outDistanceMeters = static_cast<float>(distCm / 100.0);
-                        outNormalizedProgress = 0.0f;
-                        return true;
-                    }
+                    outDistanceMeters = static_cast<float>(distCm / 100.0);
+                    outNormalizedProgress = 0.0f;
+                    return true;
                 }
             }
 
@@ -1115,6 +2384,12 @@ namespace Mode_Race
             g_TrackRoute.bIsClosedLoop = false;
             g_TrackRoute.TotalLengthCm = 0.0f;
             g_TrackRoute.FinishDistCm = 0.0f;
+            g_TrackRoute.FallbackFinishPos = SDK::FVector{ 0.0, 0.0, 0.0 };
+            g_TrackRoute.bHasFallbackFinishPos = false;
+            g_TrackRoute.SourcePieceCount = 0;
+            g_TrackRoute.bHadRouteProvider = false;
+            g_TrackRoute.bLoggedFallback = false;
+            g_TrackRoute.LastLapsCheckpointCount = 0;
             g_TrackRoute.Points.clear();
             g_TrackRoute.BuiltAt = {};
             g_TrackRoute.LastBuildAttempt = {};
@@ -1248,41 +2523,37 @@ namespace Mode_Race
         std::vector<TrackPlacementEntry> activeEntries;
         std::unordered_set<SDK::AMarble*> seenMarbles;
 
-        if (marbleClass && SDK::UObject::GObjects)
+        if (marbleClass)
         {
-            const int objCount = SDK::UObject::GObjects->Num();
-            for (int i = objCount - 1; i >= 0; --i)
+            SDK::UWorld* currentWorld = SDK::UWorld::GetWorld();
+            ForEachLiveWorldActor(currentWorld, [&](SDK::AActor* actor)
             {
-                if (i >= SDK::UObject::GObjects->Num())
-                    break;
+                if (!actor->IsA(marbleClass))
+                    return;
 
-                SDK::UObject* obj = SDK::UObject::GObjects->GetByIndex(i);
-                if (!MemoryHelpers::IsValidLiveUObject(obj) || !obj->IsA(marbleClass))
-                    continue;
-
-                auto* marble = static_cast<SDK::AMarble*>(obj);
+                auto* marble = static_cast<SDK::AMarble*>(actor);
                 if (seenMarbles.find(marble) != seenMarbles.end())
-                    continue;
+                    return;
                 seenMarbles.insert(marble);
 
                 if (IsMarbleInactiveOrGhost(marble))
-                    continue;
+                    return;
 
                 if (finishedPtrs.find(marble) != finishedPtrs.end() || HasFinishedTag(marble))
-                    continue;
+                    return;
 
                 std::string name = ExtractMarbleNameUtf8(marble);
                 if (name.empty())
-                    continue;
+                    return;
                 if (isNameAlreadyFinished(name))
-                    continue;
+                    return;
 
                 TrackPlacementEntry e{};
                 e.Name = std::move(name);
                 e.Marble = marble;
                 e.bFinished = false;
 
-                const SDK::FVector vel = marble->GetVelocity();
+                const SDK::FVector vel = GetMarbleVelFast(marble);
                 const double speedSq = vel.X * vel.X + vel.Y * vel.Y + vel.Z * vel.Z;
                 if (speedSq >= 0.0 && std::isfinite(speedSq))
                 {
@@ -1306,7 +2577,7 @@ namespace Mode_Race
                 }
 
                 activeEntries.push_back(std::move(e));
-            }
+            });
         }
 
         // 3. Sort active marbles by remaining track distance (smallest remaining distance = closest to finish = 1st!).
