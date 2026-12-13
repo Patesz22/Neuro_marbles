@@ -304,10 +304,35 @@ void NeuroMarbles::handleMessage(const NeuroIXWebsocket::NeuroResponse& response
 			resp = "The data format is incorrect. Please provide a string 'username'.";
 		}
 	}
-	else if ((actionName == "race_focus_first_place" || actionName == "race_focus_second_place" || actionName == "race_focus_third_place") &&
+	else if ((actionName == "race_focus_first_place" ||
+		actionName == "race_focus_second_place" ||
+		actionName == "race_focus_third_place" ||
+		actionName == "race_focus_random_player") &&
 		currentState == STAGE_Race_Game_Started)
 	{
 		bQueueAction = true;
+	}
+	else if (actionName == "race_focus_player" && currentState == STAGE_Race_Game_Started)
+	{
+		nlohmann::json parsedData;
+		if (parseObjectData(parsedData) &&
+			parsedData.contains("username") && parsedData["username"].is_string())
+		{
+			const std::string requestedUsername = parsedData["username"].get<std::string>();
+			const size_t firstNonWs = requestedUsername.find_first_not_of(" \t\r\n");
+			if (firstNonWs == std::string::npos)
+			{
+				resp = "Username cannot be empty.";
+			}
+			else
+			{
+				bQueueAction = true;
+			}
+		}
+		else
+		{
+			resp = "The data format is incorrect. Please provide a string 'username'.";
+		}
 	}
 	else if (actionName == "set_global_gravity" && currentState == STAGE_Race_Game_Started)
 	{

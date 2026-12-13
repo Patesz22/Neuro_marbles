@@ -19,6 +19,7 @@ namespace Mode_Race
 	NeuroIXWebsocket::Action* actKickPlayer = nullptr;
 	NeuroIXWebsocket::Action* actSetMarbleSize = nullptr;
 	NeuroIXWebsocket::Action* actSetCameraDistance = nullptr;
+	NeuroIXWebsocket::Action* actRaceFocusPlayer = nullptr;
 
 	void InitComplexActions()
 	{
@@ -265,6 +266,26 @@ namespace Mode_Race
 			);
 		}
 
+		if (!actRaceFocusPlayer)
+		{
+			actRaceFocusPlayer = new NeuroIXWebsocket::Action(
+				"race_focus_player",
+				"Focus a specific player's marble in view by their username if they are found in the race.",
+				nlohmann::json::parse(R"(
+                {
+                    "type": "object",
+                    "properties": {
+                        "username": {
+                            "type": "string",
+                            "description": "The Twitch username or display name of the player to focus."
+                        }
+                    },
+                    "required": ["username"]
+                }
+                )")
+			);
+		}
+
 		Audio_Radio::Initialize();
 		if (!Audio_Radio::actSetRadioStation && Audio_Radio::IsRadioFeatureEnabled())
 		{
@@ -369,6 +390,12 @@ namespace Mode_Race
 		{
 			delete actSetCameraDistance;
 			actSetCameraDistance = nullptr;
+		}
+
+		if (actRaceFocusPlayer)
+		{
+			delete actRaceFocusPlayer;
+			actRaceFocusPlayer = nullptr;
 		}
 
 		if (Audio_Radio::actSetRadioStation)
