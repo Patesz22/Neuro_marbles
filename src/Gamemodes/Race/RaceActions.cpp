@@ -1,4 +1,4 @@
-﻿#include "Gamemodes/Race/RaceStateInternal.h"
+#include "Gamemodes/Race/RaceStateInternal.h"
 #include <cctype>
 #include <cmath>
 
@@ -407,6 +407,7 @@ namespace Mode_Race
 		case STAGE_Race_Game_Waiting:
 			if (action.ActionName == "race_start_game")
 			{
+				ConfigureProceduralSurvivalSoloGrace(true);
 				if (PressInGameButton("StartButton"))
 				{
 					const auto now = std::chrono::steady_clock::now();
@@ -582,6 +583,80 @@ namespace Mode_Race
 
 				bSuccess = true;
 				resp = GetPositionFocusSummary(focusPosition);
+			}
+			else if (action.ActionName == "race_focus_random_player")
+			{
+				if (!raceStartedActionsRegistered)
+				{
+					resp = formatRaceStartWaitMsg("focusing a random player");
+					break;
+				}
+
+				std::string summary;
+				if (FocusRandomMarbleSmooth(0.85f, &summary))
+				{
+					if (bCustomCameraDistanceActive)
+					{
+						SetFocusCameraDistance(desiredRaceCameraDistance);
+					}
+					bSuccess = true;
+					resp = summary.empty() ? "Focused a random active player." : summary;
+					Logger::Printf("[Action]: %s\n", resp.c_str());
+				}
+				else
+				{
+					resp = summary.empty() ? "Could not find any active players to focus right now." : summary;
+					Logger::Printf("[Action]: race_focus_random_player failed: %s\n", resp.c_str());
+				}
+			}
+			else if (action.ActionName == "race_focus_player")
+			{
+				if (!raceStartedActionsRegistered)
+				{
+					resp = formatRaceStartWaitMsg("focusing a player");
+					break;
+				}
+
+				try
+				{
+					nlohmann::json parsedData = nlohmann::json::parse(action.RawData);
+					if (parsedData.is_string())
+					{
+						parsedData = nlohmann::json::parse(parsedData.get<std::string>());
+					}
+
+					if (!parsedData.is_object() || !parsedData.contains("username") || !parsedData["username"].is_string())
+					{
+						resp = "The data format is incorrect. Please provide a string 'username'.";
+						break;
+					}
+
+					const std::string requestedUsername = parsedData["username"].get<std::string>();
+					std::string summary;
+					if (FocusMarbleByNameSmooth(requestedUsername, 0.85f, &summary))
+					{
+						if (bCustomCameraDistanceActive)
+						{
+							SetFocusCameraDistance(desiredRaceCameraDistance);
+						}
+						bSuccess = true;
+						resp = summary.empty() ? ("Now focusing " + requestedUsername + ".") : summary;
+						Logger::Printf("[Action]: %s\n", resp.c_str());
+					}
+					else
+					{
+						resp = summary.empty()
+							? ("Could not find an active player named '" + requestedUsername + "' in the race.")
+							: summary;
+						Logger::Printf("[Action]: race_focus_player('%s') failed: %s\n",
+							requestedUsername.c_str(), resp.c_str());
+					}
+				}
+				catch (const std::exception& e)
+				{
+					Logger::Printf("[DEBUG] JSON Parse Error in race_focus_player execution: %s\n", e.what());
+					resp = "Failed to parse race_focus_player arguments.";
+				}
 			}
 			else if (action.ActionName == "set_camera_distance")
 			{

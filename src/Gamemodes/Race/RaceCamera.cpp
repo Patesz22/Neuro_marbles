@@ -1,4 +1,5 @@
-﻿#include "Gamemodes/Race/RaceInternal.h"
+#include "Gamemodes/Race/RaceInternal.h"
+#include "Core/GameThreadHook.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -122,30 +123,193 @@ namespace Mode_Race
 
     namespace
     {
+        enum class ECinematicDirectorStyle : int
+        {
+            WideBroadcast = 0,
+            HighCrane,
+            SkylineAerial,
+            TopDownOverview,
+            HeroLowChase,
+            CornerSweep,
+            DropDive,
+            DuelTight,
+            PackHeli,
+            FinalSprint,
+            ClearanceRecovery
+        };
+
+        const char* DirectorStyleToString(ECinematicDirectorStyle style)
+        {
+            switch (style)
+            {
+            case ECinematicDirectorStyle::WideBroadcast: return "WideBroadcast";
+            case ECinematicDirectorStyle::HighCrane: return "HighCrane";
+            case ECinematicDirectorStyle::SkylineAerial: return "SkylineAerial";
+            case ECinematicDirectorStyle::TopDownOverview: return "TopDownOverview";
+            case ECinematicDirectorStyle::HeroLowChase: return "HeroLowChase";
+            case ECinematicDirectorStyle::CornerSweep: return "CornerSweep";
+            case ECinematicDirectorStyle::DropDive: return "DropDive";
+            case ECinematicDirectorStyle::DuelTight: return "DuelTight";
+            case ECinematicDirectorStyle::PackHeli: return "PackHeli";
+            case ECinematicDirectorStyle::FinalSprint: return "FinalSprint";
+            case ECinematicDirectorStyle::ClearanceRecovery: return "ClearanceRecovery";
+            default: return "Unknown";
+            }
+        }
+
+        enum class ETrackObstacleKind : int
+        {
+            None = 0,
+            FunnelHopper,
+            Plinko,
+            TunnelInterior,
+            TunnelExit,
+            DynamicOrbit,
+            BlockedSpring
+        };
+
+        const char* TrackObstacleKindToString(ETrackObstacleKind kind)
+        {
+            switch (kind)
+            {
+            case ETrackObstacleKind::None: return "None";
+            case ETrackObstacleKind::FunnelHopper: return "FunnelHopper";
+            case ETrackObstacleKind::Plinko: return "Plinko";
+            case ETrackObstacleKind::TunnelInterior: return "TunnelInterior";
+            case ETrackObstacleKind::TunnelExit: return "TunnelExit";
+            case ETrackObstacleKind::DynamicOrbit: return "DynamicOrbit";
+            case ETrackObstacleKind::BlockedSpring: return "BlockedSpring";
+            default: return "Unknown";
+            }
+        }
+
+        struct LocalObstacleInfo
+        {
+            ETrackObstacleKind kind = ETrackObstacleKind::None;
+            bool bHasOpaqueCeiling = false;
+            float ceilingDist = 9999.0f;
+            int opaqueSideHits = 0;
+            SDK::FVector focusCenter{ 0.0, 0.0, 0.0 };
+            SDK::FVector packOffset{ 0.0, 0.0, 0.0 };
+            SDK::FVector openFaceDir{ 0.0, 0.0, 0.0 };
+            bool bHasOpenFaceDir = false;
+            SDK::FVector tunnelExitPos{ 0.0, 0.0, 0.0 };
+            bool bHasTunnelExit = false;
+            std::string debugTag;
+        };
+
+        struct DirectorSceneMetrics
+        {
+            int aliveCount = 0;
+            float leaderSpeedMps = 0.0f;
+            float packAvgSpeedMps = 0.0f;
+            float minVelZ = 0.0f;
+            float leaderYawRateDegPerSec = 0.0f;
+            float leadGapMeters = -1.0f;
+            float packSpreadMeters = -1.0f;
+            float leaderDistToFinishMeters = -1.0f;
+            bool bIsDropping = false;
+            bool bIsTurningHard = false;
+            bool bIsCloseBattle = false;
+            bool bIsDensePack = false;
+            bool bIsHighSpeed = false;
+            bool bIsFinalStretch = false;
+        };
+
         struct CinematicCameraState
         {
             bool bActive = false;
             bool bUsingNativeDirector = false;
             bool bDirectorRecoveryToChase = false;
+            bool bSuppressPlayerCard = false;
             bool bAppliedCinePreset = false;
             std::chrono::steady_clock::time_point lastTickTime{};
             std::chrono::steady_clock::time_point lastReacquireAttempt{};
             std::chrono::steady_clock::time_point lastDebugLogTime{};
             std::chrono::steady_clock::time_point lastOcclusionCheckTime{};
             std::chrono::steady_clock::time_point occlusionHoldUntil{};
+            std::chrono::steady_clock::time_point chaseBlockedSince{};
+            std::chrono::steady_clock::time_point chaseClearSince{};
             std::chrono::steady_clock::time_point lastOcclusionLogTime{};
             std::chrono::steady_clock::time_point blendFinishTime{};
             std::chrono::steady_clock::time_point directorWatchdogLastCheck{};
             std::chrono::steady_clock::time_point directorBlockedSince{};
+            std::chrono::steady_clock::time_point directorClearSince{};
             std::chrono::steady_clock::time_point directorLastReplanTime{};
             std::chrono::steady_clock::time_point directorFinishShotSince{};
             std::chrono::steady_clock::time_point directorRecoveryResumeAt{};
+            std::chrono::steady_clock::time_point directorStyleChangedAt{};
+            std::chrono::steady_clock::time_point directorLastStyleEval{};
+            std::chrono::steady_clock::time_point directorLastLeaderYawTime{};
+            std::chrono::steady_clock::time_point directorLastObstacleEval{};
+            std::chrono::steady_clock::time_point directorSpringEnteredAt{};
+            std::chrono::steady_clock::time_point directorSpringClearSince{};
+            std::chrono::steady_clock::time_point springLastStepTime{};
+            std::chrono::steady_clock::time_point springLastExitTime{};
+            std::chrono::steady_clock::time_point springLastBlockedSearchTime{};
             float elapsedSec = 0.0f;
             float currentYaw = -113.0f;
             float currentPitch = -26.0f;
             float currentDistance = 1550.0f;
+            float currentBoomLagSpeed = 6.5f;
+            float currentBoomRotLagSpeed = 5.0f;
             int lastLoggedShot = -1;
             int reacquireFailures = 0;
+
+            ECinematicDirectorStyle activeDirectorStyle = ECinematicDirectorStyle::HighCrane;
+            ECinematicDirectorStyle prevDirectorStyle = ECinematicDirectorStyle::WideBroadcast;
+            ECinematicDirectorStyle appliedDirectorStyle = ECinematicDirectorStyle::HighCrane;
+            bool bDirectorInBlockedRecovery = false;
+            int directorBlockedReplanCount = 0;
+            bool bHasPrevLeaderMoveYaw = false;
+            double prevLeaderMoveYawDeg = 0.0;
+            float smoothedLeaderYawRate = 0.0f;
+
+            // Dynamic spring camera override (keeps viewTarget on ARaceAutoCameraDirector -> zero viewer card popup, zero collision snagging)
+            bool bDirectorSpringActive = false;
+            bool bFastCameraCallbackRegistered = false;
+            ETrackObstacleKind activeObstacleKind = ETrackObstacleKind::None;
+            ETrackObstacleKind pendingObstacleKind = ETrackObstacleKind::None;
+            ETrackObstacleKind lastExitedObstacleKind = ETrackObstacleKind::None;
+            int pendingObstacleStreak = 0;
+            CachedUObject<SDK::AMarble> springTargetMarble;
+            float springCustomDistMult = 1.0f;
+            SDK::FVector springPos{ 0.0, 0.0, 0.0 };
+            SDK::FVector springVel{ 0.0, 0.0, 0.0 };
+            SDK::FVector springTargetPos{ 0.0, 0.0, 0.0 };
+            SDK::FVector springLookTarget{ 0.0, 0.0, 0.0 };
+            SDK::FVector springSmoothedLookTarget{ 0.0, 0.0, 0.0 };
+            SDK::FVector springPackOffset{ 0.0, 0.0, 0.0 };
+            SDK::FVector springPackOffsetTarget{ 0.0, 0.0, 0.0 };
+            double springSmoothedFwdX = 1.0;
+            double springSmoothedFwdY = 0.0;
+            bool bHasSpringSmoothedFwd = false;
+            double springYaw = 0.0;
+            double springYawVel = 0.0;
+            double springPitch = -35.0;
+            double springPitchVel = 0.0;
+            double springFov = 74.0;
+            double springFovVel = 0.0;
+            double springTargetFov = 74.0;
+            float springOrbitYawDeg = 0.0f;
+            float springOrbitDirection = 1.0f;
+            float springOrbitSpeedDegPerSec = 22.0f;
+            float springOrbitPhaseSec = 0.0f;
+            float springOrbitPitchTarget = -44.0f;
+            float springOrbitPitchCurrent = -44.0f;
+            int directorStyleSwitchesSinceOrbit = 0;
+            int directorSeedCycle = 0;
+            float springDynamicArmScale = 1.0f;
+            float springTargetArmScale = 1.0f;
+            float springPlinkoLockedYawDeg = 0.0f;
+            bool bHasPlinkoLockedYaw = false;
+            SDK::FVector springTunnelExitPos{ 0.0, 0.0, 0.0 };
+            bool bHasSpringTunnelExit = false;
+            float springBlockedTargetYaw = 0.0f;
+            float springBlockedTargetPitch = -48.0f;
+            float springBlockedTargetScale = 1.0f;
+            bool bHasSpringBlockedTarget = false;
+            LocalObstacleInfo lastObstacleInfo{};
 
             bool bOcclusionOverrideActive = false;
             float occlusionTargetYaw = -113.0f;
@@ -186,9 +350,13 @@ namespace Mode_Race
 
         constexpr double kCameraSocketOffsetZ = 85.0;
         constexpr double kCameraTargetOffsetZ = 30.0;
-        constexpr float kBaseDirectorDistanceScale = 1.45f;
+        constexpr float kBaseDirectorDistanceScale = 1.40f;
         constexpr float kDefaultChaseMinDistance = 1350.0f;
         constexpr float kDefaultChaseSpeedBonus = 750.0f;
+        constexpr int64_t kDirectorBlockedReplanMs = 750;
+        constexpr int64_t kDirectorBlockedSeedRecoveryMs = 1750;
+        constexpr int64_t kDirectorReplanCooldownMs = 950;
+        constexpr int64_t kDirectorEnclosedReplanCooldownMs = 3000;
 
         const char* AutoCameraShotTypeToString(SDK::ERaceAutoCameraShotType shot)
         {
@@ -276,28 +444,51 @@ namespace Mode_Race
 
         void RestoreDirectorSettings()
         {
+            GameThreadHook::SetFastCameraTickActive(false);
             if (g_CineCam.bSavedDirectorSettings)
             {
                 SDK::ARaceAutoCameraDirector* prevDirector = g_CineCam.lastDirector.GetIfValid();
                 if (prevDirector)
                 {
+                    prevDirector->SetActorTickEnabled(true);
                     prevDirector->Settings = g_CineCam.origDirectorSettings;
                     prevDirector->SetActorEnableCollision(true);
                 }
             }
+            g_CineCam.bDirectorSpringActive = false;
+            g_CineCam.activeObstacleKind = ETrackObstacleKind::None;
+            g_CineCam.pendingObstacleKind = ETrackObstacleKind::None;
+            g_CineCam.lastExitedObstacleKind = ETrackObstacleKind::None;
+            g_CineCam.pendingObstacleStreak = 0;
+            g_CineCam.springTargetMarble.Reset();
+            g_CineCam.springLastStepTime = {};
+            g_CineCam.springLastExitTime = {};
+            g_CineCam.springLastBlockedSearchTime = {};
+            g_CineCam.bHasSpringSmoothedFwd = false;
+            g_CineCam.bHasSpringBlockedTarget = false;
+            g_CineCam.directorStyleSwitchesSinceOrbit = 0;
+            g_CineCam.directorSeedCycle = 0;
+            g_CineCam.bHasPlinkoLockedYaw = false;
+            g_CineCam.bHasSpringTunnelExit = false;
             g_CineCam.lastDirector.Reset();
             g_CineCam.bSavedDirectorSettings = false;
             g_CineCam.appliedDirectorDistMult = -1.0f;
         }
 
-        void ConfigureDirectorSettings(SDK::ARaceAutoCameraDirector* director, float customDistanceMult)
+        void ConfigureDirectorSettings(
+            SDK::ARaceAutoCameraDirector* director,
+            float customDistanceMult,
+            ECinematicDirectorStyle style = ECinematicDirectorStyle::WideBroadcast,
+            bool bForceReapply = false)
         {
             if (!MemoryHelpers::IsValidLiveUObject(director))
                 return;
 
             const float clampedCustomMult = std::clamp(customDistanceMult, 0.45f, 2.5f);
-            if (g_CineCam.bSavedDirectorSettings &&
+            if (!bForceReapply &&
+                g_CineCam.bSavedDirectorSettings &&
                 g_CineCam.lastDirector.GetIfValid() == director &&
+                g_CineCam.appliedDirectorStyle == style &&
                 std::abs(g_CineCam.appliedDirectorDistMult - clampedCustomMult) < 0.01f)
             {
                 return;
@@ -312,6 +503,7 @@ namespace Mode_Race
             }
 
             g_CineCam.appliedDirectorDistMult = clampedCustomMult;
+            g_CineCam.appliedDirectorStyle = style;
 
             const auto& orig = g_CineCam.origDirectorSettings;
             auto& s = director->Settings;
@@ -320,75 +512,344 @@ namespace Mode_Race
             // Keep the director actor itself collision-free so it never physically snags on track geometry.
             director->SetActorEnableCollision(false);
 
-            // Push camera further back in general when unobstructed, with slightly higher vantage for drops.
-            const float distMult = kBaseDirectorDistanceScale * clampedCustomMult;
-            s.Framing.MinimumDistance = (std::max)(orig.Framing.MinimumDistance * distMult, 950.0f * clampedCustomMult);
-            s.Framing.MaximumDistance = (std::max)(orig.Framing.MaximumDistance * (distMult * 1.08f), 3600.0f * clampedCustomMult);
+            // Style-specific cinematic framing & shot-selection parameters.
+            float styleDistScale = 1.0f;
+            float styleHeightScale = 1.18f;
+            float styleFov = (orig.Framing.FieldOfView > 10.0f) ? orig.Framing.FieldOfView : 72.0f;
+            float styleOccupancyScale = 0.80f;
+            float minDistFloor = 460.0f;
+            float prefMinDistFloor = 980.0f;
+            float closeFollowFloor = 420.0f;
+            float leadRoomStrength = (orig.Framing.LeadRoomThirdsStrength > 0.0f) ? orig.Framing.LeadRoomThirdsStrength : 0.25f;
+            float anchoredPenalty = 0.0f;
+            float closeFollowPenalty = 0.15f;
+            float groupCoverageBoost = (orig.RaceCoverage.GroupCoverageScoreBoost > 0.0f) ? orig.RaceCoverage.GroupCoverageScoreBoost : 0.25f;
+            float repeatShotPenalty = (std::max)(orig.Scoring.RepeatShotPenalty, 0.35f);
+            float sameSidePenalty = (std::max)(orig.Scoring.SameSidePenalty, 0.28f);
+            float continuityBonus = (orig.Scoring.CurrentPresentationContinuityBonus > 0.0f)
+                ? orig.Scoring.CurrentPresentationContinuityBonus * 0.65f
+                : 0.15f;
+            float maxShotDwellSec = 7.5f;
+            float minShotDwellSec = 2.6f;
+            float blendSec = (std::max)(orig.Motion.ShotTransitionBlendSeconds, 1.05f);
+            float catchUpBoost = 1.20f;
+            float passByLeadMult = 1.05f;
+            float bendLookAheadMult = 1.10f;
+            float leaderBattleBoost = (std::max)(orig.Story.LeaderBattleScoreBoost, 0.45f);
+            float congestionBoost = (std::max)(orig.Story.CongestionScoreBoost, 0.35f);
+
+            switch (style)
+            {
+            case ECinematicDirectorStyle::WideBroadcast:
+                styleDistScale = 1.15f;
+                styleHeightScale = 1.55f;
+                styleFov = 78.0f;
+                styleOccupancyScale = 0.72f;
+                minDistFloor = 640.0f;
+                prefMinDistFloor = 1200.0f;
+                groupCoverageBoost = (std::max)(orig.RaceCoverage.GroupCoverageScoreBoost * 1.45f, 0.55f);
+                anchoredPenalty = 0.05f;
+                closeFollowPenalty = 0.45f;
+                blendSec = (std::max)(orig.Motion.ShotTransitionBlendSeconds, 1.20f);
+                break;
+
+            case ECinematicDirectorStyle::HighCrane:
+                // High broadcast crane vantage - clears side rails, ramps, and undulating terrain.
+                styleDistScale = 1.18f;
+                styleHeightScale = 2.00f;
+                styleFov = 74.0f;
+                styleOccupancyScale = 0.72f;
+                minDistFloor = 660.0f;
+                prefMinDistFloor = 1220.0f;
+                groupCoverageBoost = (std::max)(orig.RaceCoverage.GroupCoverageScoreBoost * 1.55f, 0.62f);
+                anchoredPenalty = 0.02f;
+                closeFollowPenalty = 0.45f;
+                blendSec = (std::max)(orig.Motion.ShotTransitionBlendSeconds, 1.18f);
+                break;
+
+            case ECinematicDirectorStyle::SkylineAerial:
+                // High-altitude sweeping aerial panorama showing wide sections of the course ahead.
+                styleDistScale = 1.32f;
+                styleHeightScale = 2.40f;
+                styleFov = 80.0f;
+                styleOccupancyScale = 0.66f;
+                minDistFloor = 780.0f;
+                prefMinDistFloor = 1420.0f;
+                groupCoverageBoost = (std::max)(orig.RaceCoverage.GroupCoverageScoreBoost * 1.75f, 0.75f);
+                anchoredPenalty = 0.06f;
+                closeFollowPenalty = 0.60f;
+                blendSec = (std::max)(orig.Motion.ShotTransitionBlendSeconds, 1.25f);
+                break;
+
+            case ECinematicDirectorStyle::TopDownOverview:
+                // Steep near-bird's-eye overview for obstacle clusters, forks, spirals, and multi-lane drops.
+                styleDistScale = 1.08f;
+                styleHeightScale = 2.75f;
+                styleFov = 76.0f;
+                styleOccupancyScale = 0.74f;
+                minDistFloor = 600.0f;
+                prefMinDistFloor = 1150.0f;
+                groupCoverageBoost = (std::max)(orig.RaceCoverage.GroupCoverageScoreBoost * 1.60f, 0.68f);
+                anchoredPenalty = 0.0f;
+                closeFollowPenalty = 0.35f;
+                blendSec = (std::max)(orig.Motion.ShotTransitionBlendSeconds, 1.15f);
+                break;
+
+            case ECinematicDirectorStyle::HeroLowChase:
+                styleDistScale = 0.96f;
+                styleHeightScale = 0.85f;
+                styleFov = 66.0f;
+                styleOccupancyScale = 0.86f;
+                minDistFloor = 460.0f;
+                prefMinDistFloor = 920.0f;
+                leadRoomStrength = (std::max)(orig.Framing.LeadRoomThirdsStrength, 0.42f);
+                anchoredPenalty = 0.12f;
+                closeFollowPenalty = 0.10f;
+                repeatShotPenalty = (std::max)(orig.Scoring.RepeatShotPenalty, 0.42f);
+                break;
+
+            case ECinematicDirectorStyle::CornerSweep:
+                // Actively encourages Bend and PassBy anchored sweeping camera angles around turns.
+                styleDistScale = 1.04f;
+                styleHeightScale = 1.32f;
+                styleFov = 70.0f;
+                styleOccupancyScale = 0.82f;
+                minDistFloor = 440.0f;
+                prefMinDistFloor = 960.0f;
+                anchoredPenalty = 0.0f;
+                closeFollowPenalty = 0.25f;
+                passByLeadMult = 1.35f;
+                bendLookAheadMult = 1.45f;
+                repeatShotPenalty = (std::max)(orig.Scoring.RepeatShotPenalty, 0.55f);
+                sameSidePenalty = (std::max)(orig.Scoring.SameSidePenalty, 0.45f);
+                continuityBonus = 0.05f;
+                maxShotDwellSec = 6.0f;
+                break;
+
+            case ECinematicDirectorStyle::DropDive:
+                // High vantage + rapid smooth catch-up so sudden vertical height drops stay framed and clear.
+                styleDistScale = 1.08f;
+                styleHeightScale = 1.95f;
+                styleFov = 76.0f;
+                styleOccupancyScale = 0.76f;
+                minDistFloor = 440.0f;
+                prefMinDistFloor = 1040.0f;
+                anchoredPenalty = 0.0f;
+                closeFollowPenalty = 0.05f;
+                catchUpBoost = 1.55f;
+                blendSec = (std::max)(orig.Motion.ShotTransitionBlendSeconds, 0.90f);
+                break;
+
+            case ECinematicDirectorStyle::DuelTight:
+                // Telephoto close-up pursuit for battles and solo dramatic hero framing (unlocks CloseFollow & Leader).
+                styleDistScale = 0.86f;
+                styleHeightScale = 1.10f;
+                styleFov = 60.0f;
+                styleOccupancyScale = 0.95f;
+                minDistFloor = 360.0f;
+                prefMinDistFloor = 780.0f;
+                closeFollowFloor = 360.0f;
+                anchoredPenalty = 0.08f;
+                closeFollowPenalty = 0.0f;
+                leaderBattleBoost = (std::max)(orig.Story.LeaderBattleScoreBoost * 1.65f, 0.85f);
+                repeatShotPenalty = (std::max)(orig.Scoring.RepeatShotPenalty, 0.45f);
+                continuityBonus = 0.08f;
+                maxShotDwellSec = 6.2f;
+                break;
+
+            case ECinematicDirectorStyle::PackHeli:
+                // Sweeping overhead chopper vantage framing multi-marble packs and hazards.
+                styleDistScale = 1.12f;
+                styleHeightScale = 1.75f;
+                styleFov = 75.0f;
+                styleOccupancyScale = 0.74f;
+                minDistFloor = 580.0f;
+                prefMinDistFloor = 1140.0f;
+                groupCoverageBoost = (std::max)(orig.RaceCoverage.GroupCoverageScoreBoost * 1.70f, 0.75f);
+                congestionBoost = (std::max)(orig.Story.CongestionScoreBoost * 1.65f, 0.70f);
+                anchoredPenalty = 0.04f;
+                closeFollowPenalty = 0.40f;
+                break;
+
+            case ECinematicDirectorStyle::FinalSprint:
+                // Dramatic closing stretch with wider side-switching and pass-by energy.
+                styleDistScale = 0.96f;
+                styleHeightScale = 1.18f;
+                styleFov = 65.0f;
+                styleOccupancyScale = 0.88f;
+                minDistFloor = 420.0f;
+                prefMinDistFloor = 900.0f;
+                anchoredPenalty = 0.0f;
+                closeFollowPenalty = 0.05f;
+                passByLeadMult = 1.25f;
+                leaderBattleBoost = (std::max)(orig.Story.LeaderBattleScoreBoost * 1.50f, 0.75f);
+                break;
+
+            case ECinematicDirectorStyle::ClearanceRecovery:
+                // Anti-occlusion profile: permits tighter indoor/under-roof distances and high/side escape angles.
+                styleDistScale = 0.72f;
+                styleHeightScale = 1.85f;
+                styleFov = 74.0f;
+                styleOccupancyScale = 0.90f;
+                minDistFloor = 240.0f;
+                prefMinDistFloor = 460.0f;
+                closeFollowFloor = 260.0f;
+                anchoredPenalty = 0.0f;
+                closeFollowPenalty = 0.0f;
+                repeatShotPenalty = 0.75f;
+                sameSidePenalty = 0.65f;
+                continuityBonus = 0.0f;
+                maxShotDwellSec = 4.5f;
+                minShotDwellSec = 1.4f;
+                catchUpBoost = 1.40f;
+                blendSec = (std::max)(orig.Motion.ShotTransitionBlendSeconds, 0.95f);
+                break;
+            }
+
+            // Distance & framing driven by base preference, user distance override, and active cinematic style.
+            const float distMult = kBaseDirectorDistanceScale * styleDistScale * clampedCustomMult;
+            s.Framing.FieldOfView = styleFov;
+            s.Framing.MinimumDistance = (style == ECinematicDirectorStyle::ClearanceRecovery)
+                ? minDistFloor * clampedCustomMult
+                : (std::max)(orig.Framing.MinimumDistance * (0.85f * styleDistScale * clampedCustomMult), minDistFloor * clampedCustomMult);
+            s.Framing.MaximumDistance = (std::max)(orig.Framing.MaximumDistance * (distMult * 1.10f), 3800.0f * clampedCustomMult);
+            s.Framing.LeadRoomThirdsStrength = leadRoomStrength;
             if (orig.Framing.FrameOccupancy > 0.0f)
             {
-                s.Framing.FrameOccupancy = std::clamp(orig.Framing.FrameOccupancy * 0.78f, 0.22f, 0.85f);
+                s.Framing.FrameOccupancy = std::clamp(orig.Framing.FrameOccupancy * styleOccupancyScale, 0.22f, 0.88f);
             }
 
             if (orig.Geometry.EstablishingDistanceScale > 0.0f) s.Geometry.EstablishingDistanceScale = orig.Geometry.EstablishingDistanceScale * distMult;
             if (orig.Geometry.PackDistanceScale > 0.0f) s.Geometry.PackDistanceScale = orig.Geometry.PackDistanceScale * distMult;
             if (orig.Geometry.LeaderDistanceScale > 0.0f) s.Geometry.LeaderDistanceScale = orig.Geometry.LeaderDistanceScale * distMult;
             if (orig.Geometry.ChaseDistanceScale > 0.0f) s.Geometry.ChaseDistanceScale = orig.Geometry.ChaseDistanceScale * distMult;
-            s.Geometry.CloseFollowDistance = (std::max)(orig.Geometry.CloseFollowDistance * distMult, 900.0f * clampedCustomMult);
+            s.Geometry.CloseFollowDistance = (style == ECinematicDirectorStyle::ClearanceRecovery)
+                ? closeFollowFloor * clampedCustomMult
+                : (std::max)(orig.Geometry.CloseFollowDistance * (styleDistScale * clampedCustomMult), closeFollowFloor * clampedCustomMult);
 
-            if (orig.Geometry.EstablishingHeightScale > 0.0f) s.Geometry.EstablishingHeightScale = orig.Geometry.EstablishingHeightScale * 1.20f;
-            if (orig.Geometry.PackHeightScale > 0.0f) s.Geometry.PackHeightScale = orig.Geometry.PackHeightScale * 1.20f;
-            if (orig.Geometry.LeaderHeightScale > 0.0f) s.Geometry.LeaderHeightScale = orig.Geometry.LeaderHeightScale * 1.25f;
-            if (orig.Geometry.ChaseHeightScale > 0.0f) s.Geometry.ChaseHeightScale = orig.Geometry.ChaseHeightScale * 1.25f;
-            if (orig.Geometry.CloseFollowHeight > 0.0f) s.Geometry.CloseFollowHeight = orig.Geometry.CloseFollowHeight * 1.20f;
+            if (orig.Geometry.EstablishingHeightScale > 0.0f) s.Geometry.EstablishingHeightScale = orig.Geometry.EstablishingHeightScale * styleHeightScale;
+            if (orig.Geometry.PackHeightScale > 0.0f) s.Geometry.PackHeightScale = orig.Geometry.PackHeightScale * styleHeightScale;
+            if (orig.Geometry.LeaderHeightScale > 0.0f) s.Geometry.LeaderHeightScale = orig.Geometry.LeaderHeightScale * (styleHeightScale * 1.04f);
+            if (orig.Geometry.ChaseHeightScale > 0.0f) s.Geometry.ChaseHeightScale = orig.Geometry.ChaseHeightScale * (styleHeightScale * 1.04f);
+            if (orig.Geometry.CloseFollowHeight > 0.0f) s.Geometry.CloseFollowHeight = orig.Geometry.CloseFollowHeight * styleHeightScale;
+            if (orig.Geometry.PassByLeadDistance > 0.0f) s.Geometry.PassByLeadDistance = orig.Geometry.PassByLeadDistance * passByLeadMult;
+            if (orig.Geometry.BendRouteLookAheadDistance > 0.0f) s.Geometry.BendRouteLookAheadDistance = orig.Geometry.BendRouteLookAheadDistance * bendLookAheadMult;
 
-            s.RaceCoverage.PreferredMinimumDistance = (std::max)(orig.RaceCoverage.PreferredMinimumDistance * distMult, 1100.0f * clampedCustomMult);
-            if (orig.RaceCoverage.PreferredHeightScale > 0.0f) s.RaceCoverage.PreferredHeightScale = orig.RaceCoverage.PreferredHeightScale * 1.20f;
+            s.RaceCoverage.PreferredMinimumDistance = (style == ECinematicDirectorStyle::ClearanceRecovery)
+                ? prefMinDistFloor * clampedCustomMult
+                : (std::max)(orig.RaceCoverage.PreferredMinimumDistance * distMult, prefMinDistFloor * clampedCustomMult);
+            if (orig.RaceCoverage.PreferredHeightScale > 0.0f) s.RaceCoverage.PreferredHeightScale = orig.RaceCoverage.PreferredHeightScale * styleHeightScale;
+            s.RaceCoverage.FieldOfView = styleFov;
+            s.RaceCoverage.GroupCoverageScoreBoost = groupCoverageBoost;
+            s.RaceCoverage.AnchoredActionScorePenalty = anchoredPenalty;
             if (orig.RaceCoverage.FrameOccupancy > 0.0f)
             {
-                s.RaceCoverage.FrameOccupancy = std::clamp(orig.RaceCoverage.FrameOccupancy * 0.78f, 0.22f, 0.85f);
+                s.RaceCoverage.FrameOccupancy = std::clamp(orig.RaceCoverage.FrameOccupancy * styleOccupancyScale, 0.22f, 0.88f);
             }
 
-            s.Laps.PreferredMinimumDistance = (std::max)(orig.Laps.PreferredMinimumDistance * distMult, 1100.0f * clampedCustomMult);
-            if (orig.Laps.PreferredHeightScale > 0.0f) s.Laps.PreferredHeightScale = orig.Laps.PreferredHeightScale * 1.20f;
+            s.Laps.PreferredMinimumDistance = (style == ECinematicDirectorStyle::ClearanceRecovery)
+                ? prefMinDistFloor * clampedCustomMult
+                : (std::max)(orig.Laps.PreferredMinimumDistance * distMult, prefMinDistFloor * clampedCustomMult);
+            if (orig.Laps.PreferredHeightScale > 0.0f) s.Laps.PreferredHeightScale = orig.Laps.PreferredHeightScale * styleHeightScale;
 
             if (orig.FinishCoverage.MinimumRadius > 0.0f) s.FinishCoverage.MinimumRadius = orig.FinishCoverage.MinimumRadius * distMult;
             if (orig.FinishCoverage.MaximumRadius > 0.0f) s.FinishCoverage.MaximumRadius = orig.FinishCoverage.MaximumRadius * distMult;
             s.FinishCoverage.IdleHoldSeconds = (orig.FinishCoverage.IdleHoldSeconds > 0.0f)
-                ? (std::min)(orig.FinishCoverage.IdleHoldSeconds, 1.5f)
-                : 1.5f;
+                ? (std::min)(orig.FinishCoverage.IdleHoldSeconds, 1.2f)
+                : 1.2f;
             s.Story.FinishHoldSeconds = (orig.Story.FinishHoldSeconds > 0.0f)
-                ? (std::min)(orig.Story.FinishHoldSeconds, 1.5f)
-                : 1.5f;
+                ? (std::min)(orig.Story.FinishHoldSeconds, 1.2f)
+                : 1.2f;
+            s.Story.LeaderBattleScoreBoost = leaderBattleBoost;
+            s.Story.CongestionScoreBoost = congestionBoost;
+            s.Story.OvertakeScoreBoost = (std::max)(orig.Story.OvertakeScoreBoost, 0.55f);
+            s.Story.FinalStretchScoreBoost = (std::max)(orig.Story.FinalStretchScoreBoost, 0.65f);
 
-            // Keep line-of-sight visibility enabled so the director avoids blocked views on sudden drops,
-            // while removing path-blocking penalties so transitions never get stuck on geometry.
-            s.Collision.CameraProbeRadius = (orig.Collision.CameraProbeRadius > 0.0f)
-                ? std::clamp(orig.Collision.CameraProbeRadius, 4.0f, 12.0f)
-                : 10.0f;
-            s.Collision.CollisionClearance = (orig.Collision.CollisionClearance > 0.0f)
-                ? std::clamp(orig.Collision.CollisionClearance, 8.0f, 24.0f)
-                : 18.0f;
+            // Fully disable physical camera collision retraction/snagging on the native director by routing its
+            // collision channel to an unused trace channel + zeroing probe/clearance/retraction.
+            // Our transparent-aware sightline probe + dynamic spring controller handles opaque obstacles smoothly.
+            s.Collision.CameraCollisionChannel = SDK::ECollisionChannel::ECC_GameTraceChannel18;
+            s.Collision.CameraProbeRadius = 0.0f;
+            s.Collision.CollisionClearance = 0.0f;
             s.Collision.MinimumCameraPathClearFraction = 0.0f;
-            s.Collision.MinimumVisibleSubjectFraction = (std::max)(orig.Collision.MinimumVisibleSubjectFraction, 0.65f);
+            s.Collision.MinimumVisibleSubjectFraction = (style == ECinematicDirectorStyle::ClearanceRecovery)
+                ? 0.55f
+                : (std::max)(orig.Collision.MinimumVisibleSubjectFraction, 0.65f);
             s.Collision.MaximumOcclusionFraction = (orig.Collision.MaximumOcclusionFraction > 0.0f)
                 ? (std::min)(orig.Collision.MaximumOcclusionFraction, 0.25f)
                 : 0.25f;
-            s.Collision.VisibilityLookAheadSeconds = (std::max)(orig.Collision.VisibilityLookAheadSeconds, 0.60f);
+            s.Collision.MaximumCandidatesWithLineOfSight = (std::max)(orig.Collision.MaximumCandidatesWithLineOfSight, 36);
+            s.Collision.MaximumRecoveryCandidatesWithLineOfSight = (std::max)(orig.Collision.MaximumRecoveryCandidatesWithLineOfSight, 36);
+            s.Collision.VisibilityLookAheadSeconds = (style == ECinematicDirectorStyle::DropDive)
+                ? (std::max)(orig.Collision.VisibilityLookAheadSeconds, 1.05f)
+                : (std::max)(orig.Collision.VisibilityLookAheadSeconds, 0.75f);
             s.Collision.PredictedObstructionGraceSeconds = (orig.Collision.PredictedObstructionGraceSeconds > 0.0f)
-                ? (std::min)(orig.Collision.PredictedObstructionGraceSeconds, 0.20f)
-                : 0.20f;
+                ? std::clamp(orig.Collision.PredictedObstructionGraceSeconds, 0.30f, 0.55f)
+                : 0.40f;
 
+            // Shot selection & scoring parameters to encourage rich variety (Establishing, Pack, Leader, Chase, PassBy, Bend, CloseFollow).
+            s.ShotSelection.MinimumShotDwellSeconds = (orig.ShotSelection.MinimumShotDwellSeconds > 0.0f)
+                ? (std::min)(orig.ShotSelection.MinimumShotDwellSeconds, minShotDwellSec)
+                : minShotDwellSec;
+            s.ShotSelection.MaximumShotDwellSeconds = (orig.ShotSelection.MaximumShotDwellSeconds > 0.0f)
+                ? (std::min)(orig.ShotSelection.MaximumShotDwellSeconds, maxShotDwellSec)
+                : maxShotDwellSec;
             s.ShotSelection.CurrentShotFailureGraceSeconds = (orig.ShotSelection.CurrentShotFailureGraceSeconds > 0.0f)
-                ? (std::min)(orig.ShotSelection.CurrentShotFailureGraceSeconds, 0.20f)
-                : 0.20f;
-            s.Scoring.BlockedTransitionPenalty = 0.0f;
+                ? std::clamp(orig.ShotSelection.CurrentShotFailureGraceSeconds, 0.35f, 0.65f)
+                : 0.45f;
+            s.ShotSelection.ShotCooldownSeconds = (orig.ShotSelection.ShotCooldownSeconds > 0.0f)
+                ? (std::min)(orig.ShotSelection.ShotCooldownSeconds, 0.55f)
+                : 0.55f;
+            s.ShotSelection.ScoreHysteresis = (orig.ShotSelection.ScoreHysteresis > 0.0f)
+                ? orig.ShotSelection.ScoreHysteresis * 0.72f
+                : 0.12f;
+            s.ShotSelection.MaximumAnchoredPanDegrees = (std::max)(orig.ShotSelection.MaximumAnchoredPanDegrees, 135.0f);
+            s.ShotSelection.MaximumAnchoredShotDwellSeconds = (std::max)(orig.ShotSelection.MaximumAnchoredShotDwellSeconds, 5.5f);
 
-            // Speed up tracking/catch-up so the director keeps pace on sudden height drops.
-            if (orig.Motion.PositionInterpolationSpeed > 0.0f) s.Motion.PositionInterpolationSpeed = orig.Motion.PositionInterpolationSpeed * 1.35f;
-            s.Motion.CatchUpPositionInterpolationSpeed = (std::max)(orig.Motion.CatchUpPositionInterpolationSpeed * 1.65f, 10.0f);
-            if (orig.Motion.MaximumMovementSpeed > 0.0f) s.Motion.MaximumMovementSpeed = orig.Motion.MaximumMovementSpeed * 1.50f;
-            if (orig.Motion.MaximumCatchUpMovementSpeed > 0.0f) s.Motion.MaximumCatchUpMovementSpeed = orig.Motion.MaximumCatchUpMovementSpeed * 1.75f;
-            if (orig.Motion.CollisionRetractionSpeed > 0.0f) s.Motion.CollisionRetractionSpeed = orig.Motion.CollisionRetractionSpeed * 1.50f;
+            s.Scoring.RotationPenaltyPer90Degrees = (orig.Scoring.RotationPenaltyPer90Degrees > 0.0f)
+                ? orig.Scoring.RotationPenaltyPer90Degrees * 0.20f
+                : 0.04f;
+            s.Scoring.MovementPenaltyPer1000Units = (orig.Scoring.MovementPenaltyPer1000Units > 0.0f)
+                ? orig.Scoring.MovementPenaltyPer1000Units * 0.35f
+                : 0.05f;
+            s.Scoring.RepeatShotPenalty = (std::max)(repeatShotPenalty, 0.45f);
+            s.Scoring.SameSidePenalty = (std::max)(sameSidePenalty, 0.58f);
+            s.Scoring.BlockedTransitionPenalty = 0.0f;
+            s.Scoring.CloseFollowFallbackPenalty = closeFollowPenalty;
+            s.Scoring.CurrentPresentationContinuityBonus = (std::min)(continuityBonus, 0.08f);
+            s.Scoring.FutureClearanceWeight = (std::max)(orig.Scoring.FutureClearanceWeight, 0.35f);
+
+            // Allow free dynamic heading sweeps & orbital arcs instead of locking to one fixed rotation per shot.
+            s.FinishCoverage.OrbitArcDegrees = (std::max)(orig.FinishCoverage.OrbitArcDegrees, 135.0f);
+            s.FinishCoverage.MaximumOrbitSpeedDegreesPerSecond = (std::max)(orig.FinishCoverage.MaximumOrbitSpeedDegreesPerSecond, 32.0f);
+            s.Motion.RouteFreeHeadingInterpolationSpeed = (std::max)(orig.Motion.RouteFreeHeadingInterpolationSpeed * 1.45f, 3.2f);
+            s.Motion.MaximumRouteFreeHeadingSpeedDegreesPerSecond = (std::max)(orig.Motion.MaximumRouteFreeHeadingSpeedDegreesPerSecond * 1.45f, 75.0f);
+
+            // Smooth cinematic blends over hard cuts when switching angles or recovering from occlusion.
+            s.Motion.ShotTransitionBlendSeconds = blendSec;
+            s.Motion.MaximumBlendCameraDistance = (std::max)(orig.Motion.MaximumBlendCameraDistance * 3.5f, 9000.0f);
+            s.Motion.MaximumBlendAngleDegrees = (std::max)(orig.Motion.MaximumBlendAngleDegrees, 180.0f);
+            s.Motion.MaximumBlendFocusDistance = (std::max)(orig.Motion.MaximumBlendFocusDistance * 3.5f, 7000.0f);
+            s.Motion.MaximumBlendFieldOfViewChangeDegrees = (std::max)(orig.Motion.MaximumBlendFieldOfViewChangeDegrees, 55.0f);
+            s.Motion.FieldOfViewInterpolationSpeed = (orig.Motion.FieldOfViewInterpolationSpeed > 0.0f)
+                ? std::clamp(orig.Motion.FieldOfViewInterpolationSpeed, 2.5f, 4.5f)
+                : 3.4f;
+            if (orig.Motion.MaximumFieldOfViewSpeedDegreesPerSecond > 0.0f)
+            {
+                s.Motion.MaximumFieldOfViewSpeedDegreesPerSecond = (std::min)(orig.Motion.MaximumFieldOfViewSpeedDegreesPerSecond, 38.0f);
+            }
+
+            // Smooth tracking and drop catch-up without twitchy/snappy retraction.
+            if (orig.Motion.PositionInterpolationSpeed > 0.0f) s.Motion.PositionInterpolationSpeed = orig.Motion.PositionInterpolationSpeed;
+            s.Motion.CatchUpPositionInterpolationSpeed = (std::max)(orig.Motion.CatchUpPositionInterpolationSpeed * catchUpBoost, 6.5f);
+            if (orig.Motion.RotationInterpolationSpeed > 0.0f) s.Motion.RotationInterpolationSpeed = orig.Motion.RotationInterpolationSpeed * 0.90f;
+            if (orig.Motion.MaximumRotationSpeedDegreesPerSecond > 0.0f)
+            {
+                s.Motion.MaximumRotationSpeedDegreesPerSecond = (std::min)(orig.Motion.MaximumRotationSpeedDegreesPerSecond, 145.0f);
+            }
+            if (orig.Motion.MaximumMovementSpeed > 0.0f) s.Motion.MaximumMovementSpeed = orig.Motion.MaximumMovementSpeed * 1.25f;
+            if (orig.Motion.MaximumCatchUpMovementSpeed > 0.0f) s.Motion.MaximumCatchUpMovementSpeed = orig.Motion.MaximumCatchUpMovementSpeed * (catchUpBoost * 1.20f);
+            s.Motion.CollisionRetractionSpeed = 0.0f;
         }
 
         void StopNativeDirector(SDK::APlayerController* pc)
@@ -407,6 +868,31 @@ namespace Mode_Race
             if (MemoryHelpers::IsValidLiveUObject(director) && director->IsDirecting())
             {
                 director->StopDirecting();
+            }
+        }
+
+        bool IsPlayerCardCurrentlyVisible(SDK::AMarbleRaceHUDY2* HUD)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(HUD) ||
+                !MemoryHelpers::IsValidLiveUObject(HUD->MarbleRaceWidget))
+            {
+                return false;
+            }
+
+            SDK::UPlayerCardWidget* cardWidget = HUD->MarbleRaceWidget->PlayerCardWidget;
+            return MemoryHelpers::IsValidLiveUObject(cardWidget) && cardWidget->IsVisible();
+        }
+
+        void HideRacePlayerCard()
+        {
+            SDK::AMarbleRaceHUDY2* HUD = GetActiveMarbleHUD();
+            if (!MemoryHelpers::IsValidLiveUObject(HUD))
+                return;
+
+            HUD->SetPlayerCardVisible(false);
+            if (IsPlayerCardCurrentlyVisible(HUD))
+            {
+                HUD->MarbleRaceWidget->K2_SetPlayerCardVisibility(false);
             }
         }
 
@@ -435,17 +921,41 @@ namespace Mode_Race
             const auto now = std::chrono::steady_clock::now();
             g_CineCam.bUsingNativeDirector = true;
             g_CineCam.bDirectorRecoveryToChase = false;
+            g_CineCam.bSuppressPlayerCard = false;
             g_CineCam.bOcclusionOverrideActive = false;
             g_CineCam.directorWatchdogLastCheck = now;
             g_CineCam.directorBlockedSince = {};
+            g_CineCam.directorClearSince = {};
             g_CineCam.directorLastReplanTime = {};
             g_CineCam.directorFinishShotSince = {};
+            g_CineCam.directorStyleChangedAt = now;
+            g_CineCam.directorLastStyleEval = now;
+            g_CineCam.directorLastLeaderYawTime = {};
+            g_CineCam.directorLastObstacleEval = {};
+            g_CineCam.directorSpringEnteredAt = {};
+            g_CineCam.directorSpringClearSince = {};
+            g_CineCam.activeDirectorStyle = ECinematicDirectorStyle::HighCrane;
+            g_CineCam.prevDirectorStyle = ECinematicDirectorStyle::WideBroadcast;
+            g_CineCam.bDirectorInBlockedRecovery = false;
+            g_CineCam.directorBlockedReplanCount = 0;
+            g_CineCam.bHasPrevLeaderMoveYaw = false;
+            g_CineCam.smoothedLeaderYawRate = 0.0f;
+            g_CineCam.bDirectorSpringActive = false;
+            g_CineCam.activeObstacleKind = ETrackObstacleKind::None;
+            g_CineCam.pendingObstacleKind = ETrackObstacleKind::None;
+            g_CineCam.pendingObstacleStreak = 0;
+            g_CineCam.directorStyleSwitchesSinceOrbit = 0;
+            g_CineCam.directorSeedCycle = 0;
+            g_CineCam.bHasPlinkoLockedYaw = false;
+            g_CineCam.bHasSpringTunnelExit = false;
             g_CineCam.lastLoggedShot = -1;
+            HideRacePlayerCard();
 
             std::string shotName = "Broadcast";
             if (MemoryHelpers::IsValidLiveUObject(mosPC->ProceduralRaceCameraDirector))
             {
-                ConfigureDirectorSettings(mosPC->ProceduralRaceCameraDirector, customDistanceMult);
+                mosPC->ProceduralRaceCameraDirector->SetActorTickEnabled(true);
+                ConfigureDirectorSettings(mosPC->ProceduralRaceCameraDirector, customDistanceMult, g_CineCam.activeDirectorStyle, true);
                 const auto shot = mosPC->ProceduralRaceCameraDirector->GetActiveShot();
                 g_CineCam.lastLoggedShot = static_cast<int>(shot);
                 shotName = AutoCameraShotTypeToString(shot);
@@ -466,12 +976,6 @@ namespace Mode_Race
             else if (deg <= -180.0)
                 deg += 360.0;
             return deg;
-        }
-
-        float LerpAngleDeg(float currentDeg, float targetDeg, float alpha)
-        {
-            const double delta = NormalizeAngleDeg(static_cast<double>(targetDeg) - static_cast<double>(currentDeg));
-            return static_cast<float>(NormalizeAngleDeg(static_cast<double>(currentDeg) + delta * static_cast<double>(alpha)));
         }
 
         void RestoreBoomOnLastMarble()
@@ -902,6 +1406,224 @@ namespace Mode_Race
             };
         }
 
+        bool IsNameTransparentKeyword(const std::string& name)
+        {
+            if (name.empty())
+                return false;
+            return ContainsIgnoreCase(name, "glass") ||
+                ContainsIgnoreCase(name, "transparent") ||
+                ContainsIgnoreCase(name, "translucent") ||
+                ContainsIgnoreCase(name, "plexiglass") ||
+                ContainsIgnoreCase(name, "acrylic") ||
+                ContainsIgnoreCase(name, "seethrough") ||
+                ContainsIgnoreCase(name, "see_through") ||
+                ContainsIgnoreCase(name, "clear_") ||
+                ContainsIgnoreCase(name, "_clear") ||
+                ContainsIgnoreCase(name, "crystal") ||
+                ContainsIgnoreCase(name, "window") ||
+                ContainsIgnoreCase(name, "hologram") ||
+                ContainsIgnoreCase(name, "forcefield");
+        }
+
+        bool IsMaterialTransparent(SDK::UMaterialInterface* mat)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(mat))
+                return false;
+
+            auto isBlendTransparent = [](SDK::EBlendMode mode) -> bool
+            {
+                return mode == SDK::EBlendMode::BLEND_Translucent ||
+                    mode == SDK::EBlendMode::BLEND_Additive ||
+                    mode == SDK::EBlendMode::BLEND_Modulate ||
+                    mode == SDK::EBlendMode::BLEND_AlphaComposite ||
+                    mode == SDK::EBlendMode::BLEND_TranslucentColoredTransmittance;
+            };
+
+            if (isBlendTransparent(mat->GetBlendMode()))
+                return true;
+
+            SDK::UMaterial* baseMat = mat->GetBaseMaterial();
+            if (MemoryHelpers::IsValidLiveUObject(baseMat) &&
+                static_cast<SDK::UObject*>(baseMat) != static_cast<SDK::UObject*>(mat))
+            {
+                if (isBlendTransparent(baseMat->GetBlendMode()))
+                    return true;
+                if (IsNameTransparentKeyword(baseMat->GetName()))
+                    return true;
+            }
+
+            return IsNameTransparentKeyword(mat->GetName());
+        }
+
+        bool IsHitTransparentOrIgnored(const SDK::FHitResult& hit)
+        {
+            SDK::UPrimitiveComponent* hitComp = hit.Component.Get();
+            if (!MemoryHelpers::IsValidLiveUObject(hitComp))
+                return false;
+
+            // Hidden/invisible collision volumes do not visually block the camera.
+            if (hitComp->bHiddenInGame || !hitComp->IsVisible())
+                return true;
+
+            SDK::AActor* hitOwner = hitComp->GetOwner();
+            if (MemoryHelpers::IsValidLiveUObject(hitOwner))
+            {
+                if (hitOwner->bHidden)
+                    return true;
+
+                SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
+                SDK::UClass* directorClass = SDK::ARaceAutoCameraDirector::StaticClass();
+                SDK::UClass* followCamClass = SDK::AFollowCamera::StaticClass();
+                if ((marbleClass && hitOwner->IsA(marbleClass)) ||
+                    (directorClass && hitOwner->IsA(directorClass)) ||
+                    (followCamClass && hitOwner->IsA(followCamClass)))
+                {
+                    return true;
+                }
+            }
+
+            // 1. Exact face material lookup when collision provides a valid face index.
+            if (hit.FaceIndex >= 0)
+            {
+                int32_t sectionIndex = 0;
+                SDK::UMaterialInterface* faceMat = hitComp->GetMaterialFromCollisionFaceIndex(hit.FaceIndex, &sectionIndex);
+                if (MemoryHelpers::IsValidLiveUObject(faceMat))
+                {
+                    return IsMaterialTransparent(faceMat);
+                }
+            }
+
+            // 2. Inspect material slots on the hit primitive component (simple collision fallback).
+            const int32_t numMats = hitComp->GetNumMaterials();
+            if (numMats > 0)
+            {
+                const int32_t checkCount = (std::min)(numMats, static_cast<int32_t>(6));
+                int validMats = 0;
+                int transparentMats = 0;
+                for (int32_t i = 0; i < checkCount; ++i)
+                {
+                    SDK::UMaterialInterface* mat = hitComp->GetMaterial(i);
+                    if (!MemoryHelpers::IsValidLiveUObject(mat))
+                        continue;
+                    validMats++;
+                    if (IsMaterialTransparent(mat))
+                    {
+                        transparentMats++;
+                    }
+                }
+                if (validMats > 0 && transparentMats * 2 >= validMats)
+                {
+                    return true;
+                }
+            }
+
+            // 3. Name-based glass/translucent fallback on component or owner.
+            if (IsNameTransparentKeyword(hitComp->GetName()))
+                return true;
+            if (MemoryHelpers::IsValidLiveUObject(hitOwner) && IsNameTransparentKeyword(hitOwner->GetName()))
+                return true;
+
+            return false;
+        }
+
+        // Steps past marbles, camera actors, hidden colliders, and transparent glass/translucent materials
+        // to find the first truly opaque obstruction along [start -> end].
+        bool TraceFirstOpaqueHit(
+            SDK::UObject* worldContext,
+            const SDK::FVector& start,
+            const SDK::FVector& end,
+            float sphereRadius,
+            SDK::FHitResult& outHit,
+            float* outTotalFraction = nullptr)
+        {
+            if (outTotalFraction)
+                *outTotalFraction = 1.0f;
+
+            if (!MemoryHelpers::IsValidLiveUObject(worldContext))
+                return false;
+
+            const double dx = end.X - start.X;
+            const double dy = end.Y - start.Y;
+            const double dz = end.Z - start.Z;
+            const double totalDist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (!std::isfinite(totalDist) || totalDist < 10.0)
+                return false;
+
+            const double invDist = 1.0 / totalDist;
+            const SDK::FVector dir{ dx * invDist, dy * invDist, dz * invDist };
+            const SDK::TArray<SDK::AActor*> emptyIgnore{};
+            const SDK::FLinearColor zeroColor{ 0.0f, 0.0f, 0.0f, 0.0f };
+
+            double traveled = 0.0;
+            for (int hop = 0; hop < 4 && traveled < (totalDist - 12.0); ++hop)
+            {
+                const SDK::FVector segStart{
+                    start.X + dir.X * traveled,
+                    start.Y + dir.Y * traveled,
+                    start.Z + dir.Z * traveled
+                };
+
+                SDK::FHitResult hit{};
+                bool bHit = false;
+                if (sphereRadius > 0.5f)
+                {
+                    bHit = SDK::UKismetSystemLibrary::SphereTraceSingle(
+                        worldContext,
+                        segStart,
+                        end,
+                        sphereRadius,
+                        SDK::ETraceTypeQuery::TraceTypeQuery2,
+                        false,
+                        emptyIgnore,
+                        SDK::EDrawDebugTrace::None,
+                        &hit,
+                        true,
+                        zeroColor,
+                        zeroColor,
+                        0.0f);
+                }
+                else
+                {
+                    bHit = SDK::UKismetSystemLibrary::LineTraceSingle(
+                        worldContext,
+                        segStart,
+                        end,
+                        SDK::ETraceTypeQuery::TraceTypeQuery2,
+                        false,
+                        emptyIgnore,
+                        SDK::EDrawDebugTrace::None,
+                        &hit,
+                        true,
+                        zeroColor,
+                        zeroColor,
+                        0.0f);
+                }
+
+                if (!bHit || !hit.bBlockingHit)
+                    return false;
+
+                const double remDist = totalDist - traveled;
+                const double hitAlongTotal = traveled + static_cast<double>(std::clamp(hit.Time, 0.0f, 1.0f)) * remDist;
+                const float totalFrac = static_cast<float>(std::clamp(hitAlongTotal / totalDist, 0.0, 1.0));
+
+                if (!IsHitTransparentOrIgnored(hit))
+                {
+                    outHit = hit;
+                    if (outTotalFraction)
+                    {
+                        *outTotalFraction = totalFrac;
+                    }
+                    return true;
+                }
+
+                // Transparent or ignored element: advance cleanly past this layer and keep checking behind it.
+                const double stepPast = (std::max)(22.0, static_cast<double>(sphereRadius) * 2.5);
+                traveled = hitAlongTotal + stepPast;
+            }
+
+            return false;
+        }
+
         bool ProbeCameraSightline(
             SDK::AMarble* marble,
             const SDK::FVector& marbleLoc,
@@ -926,7 +1648,7 @@ namespace Mode_Race
             const double dy = camPos.Y - targetPoint.Y;
             const double dz = camPos.Z - targetPoint.Z;
             const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (!std::isfinite(dist) || dist < 55.0)
+            if (!std::isfinite(dist) || dist < 70.0)
                 return true;
 
             const double invDist = 1.0 / dist;
@@ -935,45 +1657,26 @@ namespace Mode_Race
                 targetPoint.Y + dy * invDist * 36.0,
                 targetPoint.Z + dz * invDist * 36.0
             };
+            // Stop slightly in front of the camera lens so geometry right behind the camera does not trigger false occlusion.
+            const double endInset = (std::min)(24.0, (dist - 40.0) * 0.25);
+            const SDK::FVector traceEnd{
+                camPos.X - dx * invDist * endInset,
+                camPos.Y - dy * invDist * endInset,
+                camPos.Z - dz * invDist * endInset
+            };
 
-            const SDK::TArray<SDK::AActor*> emptyIgnore{};
-            const SDK::FLinearColor zeroColor{ 0.0f, 0.0f, 0.0f, 0.0f };
-            SDK::FHitResult hit{};
-            const bool bHit = SDK::UKismetSystemLibrary::SphereTraceSingle(
-                marble,
-                traceStart,
-                camPos,
-                14.0f,
-                SDK::ETraceTypeQuery::TraceTypeQuery2,
-                false,
-                emptyIgnore,
-                SDK::EDrawDebugTrace::None,
-                &hit,
-                true,
-                zeroColor,
-                zeroColor,
-                0.0f);
-
-            if (!bHit || !hit.bBlockingHit)
+            SDK::FHitResult opaqueHit{};
+            float clearFrac = 1.0f;
+            if (!TraceFirstOpaqueHit(marble, traceStart, traceEnd, 8.0f, opaqueHit, &clearFrac))
                 return true;
 
-            // Ignore hits on other marbles so pack racing does not falsely trigger occlusion recovery.
-            if (SDK::UPrimitiveComponent* hitComp = hit.Component.Get())
-            {
-                if (MemoryHelpers::IsValidLiveUObject(hitComp))
-                {
-                    SDK::AActor* hitOwner = hitComp->GetOwner();
-                    SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
-                    if (MemoryHelpers::IsValidLiveUObject(hitOwner) && marbleClass && hitOwner->IsA(marbleClass))
-                    {
-                        return true;
-                    }
-                }
-            }
+            // Ignore grazing hits right at the camera lens itself; only real intermediate opaque obstructions block the view.
+            if (clearFrac >= 0.94f)
+                return true;
 
             if (outClearFraction)
             {
-                *outClearFraction = std::clamp(hit.Time, 0.0f, 1.0f);
+                *outClearFraction = clearFrac;
             }
             return false;
         }
@@ -993,13 +1696,13 @@ namespace Mode_Race
             float& outDistScale)
         {
             static constexpr float kYawOffsets[] = {
-                0.0f, 35.0f, -35.0f, 70.0f, -70.0f, 110.0f, -110.0f, 145.0f, -145.0f, 180.0f
+                0.0f, 20.0f, -20.0f, 45.0f, -45.0f, 75.0f, -75.0f, 110.0f, -110.0f, 145.0f, -145.0f, 180.0f
             };
             static constexpr float kCandidatePitches[] = {
-                -26.0f, -42.0f, -58.0f, -15.0f, -74.0f
+                -24.0f, -34.0f, -46.0f, -60.0f, -15.0f, -74.0f
             };
             static constexpr float kDistanceScales[] = {
-                1.0f, 0.68f, 0.45f
+                1.0f, 0.72f, 0.48f
             };
 
             bool bFoundClear = false;
@@ -1011,12 +1714,13 @@ namespace Mode_Race
             float bestFallbackFrac = -1.0f;
             double bestFallbackScore = 1e30;
             float bestFallbackYaw = currentYaw;
-            float bestFallbackPitch = -48.0f;
-            float bestFallbackScale = 0.45f;
+            float bestFallbackPitch = -46.0f;
+            float bestFallbackScale = 0.48f;
 
             for (float distScale : kDistanceScales)
             {
                 const float armLen = (std::max)(220.0f, desiredDistance * distScale);
+                const double distPenalty = (1.0 - static_cast<double>(distScale)) * 32.0;
                 for (float candPitch : kCandidatePitches)
                 {
                     for (float yawOff : kYawOffsets)
@@ -1032,10 +1736,11 @@ namespace Mode_Race
                         const double pitchDeltaPref = std::abs(static_cast<double>(candPitch) - static_cast<double>(preferredPitch));
 
                         const double score =
-                            yawDeltaCurrent * 0.70 +
-                            pitchDeltaCurrent * 1.10 +
-                            yawDeltaPref * 0.35 +
-                            pitchDeltaPref * 0.50;
+                            yawDeltaCurrent * 1.15 +
+                            pitchDeltaCurrent * 1.25 +
+                            yawDeltaPref * 0.30 +
+                            pitchDeltaPref * 0.45 +
+                            distPenalty;
 
                         if (bClear)
                         {
@@ -1082,6 +1787,1497 @@ namespace Mode_Race
             return false;
         }
 
+        DirectorSceneMetrics ComputeDirectorSceneMetrics(
+            const std::vector<SDK::AMarble*>& aliveMarbles,
+            SDK::AMarbleRaceGameMode* gameMode,
+            SDK::AFinishLine* finishLine,
+            const std::chrono::steady_clock::time_point& now)
+        {
+            DirectorSceneMetrics m{};
+            m.aliveCount = static_cast<int>(aliveMarbles.size());
+            if (aliveMarbles.empty())
+                return m;
+
+            SDK::AMarble* leader = nullptr;
+            if (MemoryHelpers::IsValidLiveUObject(gameMode))
+            {
+                SDK::AMarble* pos1 = gameMode->FindMarbleAtPosition(1);
+                if (MemoryHelpers::IsValidLiveUObject(pos1))
+                {
+                    for (SDK::AMarble* cand : aliveMarbles)
+                    {
+                        if (cand == pos1)
+                        {
+                            leader = pos1;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!leader)
+            {
+                leader = aliveMarbles[0];
+            }
+
+            SDK::FVector finishPos{};
+            const bool bHasFinish = MemoryHelpers::IsValidLiveUObject(finishLine);
+            if (bHasFinish)
+            {
+                finishPos = finishLine->K2_GetActorLocation();
+            }
+
+            SDK::FVector leaderLoc = GetMarbleWorldLocationSafe(leader);
+            if (bHasFinish && std::isfinite(leaderLoc.X) && std::isfinite(finishPos.X))
+            {
+                const double dx = leaderLoc.X - finishPos.X;
+                const double dy = leaderLoc.Y - finishPos.Y;
+                const double dz = leaderLoc.Z - finishPos.Z;
+                const double dSq = dx * dx + dy * dy + dz * dz;
+                if (dSq >= 0.0 && std::isfinite(dSq))
+                {
+                    m.leaderDistToFinishMeters = static_cast<float>(std::sqrt(dSq) / 100.0);
+                }
+            }
+
+            const SDK::FVector leaderVel = leader->GetVelocity();
+            const double leaderHorizSq = leaderVel.X * leaderVel.X + leaderVel.Y * leaderVel.Y;
+            const double leaderSpeedSq = leaderHorizSq + leaderVel.Z * leaderVel.Z;
+            if (leaderSpeedSq >= 0.0 && std::isfinite(leaderSpeedSq))
+            {
+                m.leaderSpeedMps = static_cast<float>(std::sqrt(leaderSpeedSq) / 100.0);
+            }
+
+            // Track smoothed heading turn rate (deg/s) so CornerSweep triggers cleanly on curves and spirals.
+            if (leaderHorizSq > 10000.0)
+            {
+                constexpr double kRadToDeg = 57.29577951308232;
+                const double moveYaw = std::atan2(leaderVel.Y, leaderVel.X) * kRadToDeg;
+                if (g_CineCam.bHasPrevLeaderMoveYaw && g_CineCam.directorLastLeaderYawTime != std::chrono::steady_clock::time_point{})
+                {
+                    const float yawDt = std::chrono::duration<float>(now - g_CineCam.directorLastLeaderYawTime).count();
+                    if (yawDt >= 0.05f && yawDt <= 2.0f)
+                    {
+                        const float instantRate = static_cast<float>(
+                            std::abs(NormalizeAngleDeg(moveYaw - g_CineCam.prevLeaderMoveYawDeg)) / static_cast<double>(yawDt));
+                        g_CineCam.smoothedLeaderYawRate = g_CineCam.smoothedLeaderYawRate * 0.55f + (std::min)(instantRate, 240.0f) * 0.45f;
+                    }
+                }
+                g_CineCam.prevLeaderMoveYawDeg = moveYaw;
+                g_CineCam.bHasPrevLeaderMoveYaw = true;
+                g_CineCam.directorLastLeaderYawTime = now;
+            }
+            else
+            {
+                g_CineCam.smoothedLeaderYawRate *= 0.70f;
+            }
+            m.leaderYawRateDegPerSec = g_CineCam.smoothedLeaderYawRate;
+
+            // Inspect up to 5 alive marbles for pack speed, vertical drop velocity, lead gap, and spread.
+            const size_t sampleCount = (std::min)(aliveMarbles.size(), static_cast<size_t>(5));
+            double speedSumMps = 0.0;
+            float steepestVelZ = 0.0f;
+            std::vector<SDK::FVector> sampleLocs;
+            sampleLocs.reserve(sampleCount);
+
+            for (size_t i = 0; i < sampleCount; ++i)
+            {
+                SDK::AMarble* mb = aliveMarbles[i];
+                if (!MemoryHelpers::IsValidLiveUObject(mb))
+                    continue;
+                const SDK::FVector v = mb->GetVelocity();
+                const double spdSq = v.X * v.X + v.Y * v.Y + v.Z * v.Z;
+                if (spdSq >= 0.0 && std::isfinite(spdSq))
+                {
+                    speedSumMps += std::sqrt(spdSq) / 100.0;
+                }
+                if (std::isfinite(v.Z) && static_cast<float>(v.Z) < steepestVelZ)
+                {
+                    steepestVelZ = static_cast<float>(v.Z);
+                }
+                const SDK::FVector loc = GetMarbleWorldLocationSafe(mb);
+                if (std::isfinite(loc.X) && std::isfinite(loc.Y) && std::isfinite(loc.Z))
+                {
+                    sampleLocs.push_back(loc);
+                }
+            }
+
+            if (sampleCount > 0)
+            {
+                m.packAvgSpeedMps = static_cast<float>(speedSumMps / static_cast<double>(sampleCount));
+            }
+            m.minVelZ = steepestVelZ;
+
+            if (sampleLocs.size() >= 2)
+            {
+                double nearestOtherSq = 1e30;
+                double maxPairSq = 0.0;
+                for (size_t i = 0; i < sampleLocs.size(); ++i)
+                {
+                    for (size_t j = i + 1; j < sampleLocs.size(); ++j)
+                    {
+                        const double dx = sampleLocs[i].X - sampleLocs[j].X;
+                        const double dy = sampleLocs[i].Y - sampleLocs[j].Y;
+                        const double dz = sampleLocs[i].Z - sampleLocs[j].Z;
+                        const double dSq = dx * dx + dy * dy + dz * dz;
+                        if (dSq > maxPairSq)
+                            maxPairSq = dSq;
+                        if (i == 0 && dSq < nearestOtherSq)
+                            nearestOtherSq = dSq;
+                    }
+                }
+                if (nearestOtherSq < 1e29)
+                {
+                    m.leadGapMeters = static_cast<float>(std::sqrt(nearestOtherSq) / 100.0);
+                }
+                if (maxPairSq > 0.0)
+                {
+                    m.packSpreadMeters = static_cast<float>(std::sqrt(maxPairSq) / 100.0);
+                }
+            }
+
+            m.bIsDropping = (m.minVelZ < -320.0f);
+            m.bIsTurningHard = (m.leaderYawRateDegPerSec >= 34.0f && m.leaderSpeedMps >= 3.5f);
+            m.bIsCloseBattle = (m.aliveCount >= 2 && m.leadGapMeters >= 0.0f && m.leadGapMeters <= 9.0f);
+            m.bIsDensePack = (m.aliveCount >= 3 && m.packSpreadMeters >= 0.0f && m.packSpreadMeters <= 24.0f);
+            m.bIsHighSpeed = (m.leaderSpeedMps >= 14.5f);
+            m.bIsFinalStretch = (m.leaderDistToFinishMeters >= 0.0f && m.leaderDistToFinishMeters <= 180.0f);
+            return m;
+        }
+
+        ECinematicDirectorStyle SelectDirectorStyle(
+            const DirectorSceneMetrics& m,
+            const std::chrono::steady_clock::time_point& now)
+        {
+            if (g_CineCam.bDirectorInBlockedRecovery)
+            {
+                return ECinematicDirectorStyle::ClearanceRecovery;
+            }
+
+            const float styleDwellSec = (g_CineCam.directorStyleChangedAt != std::chrono::steady_clock::time_point{})
+                ? std::chrono::duration<float>(now - g_CineCam.directorStyleChangedAt).count()
+                : 99.0f;
+
+            // Priority overrides for dramatic vertical drops and final sprint.
+            if (m.bIsDropping)
+            {
+                return ECinematicDirectorStyle::DropDive;
+            }
+            if (g_CineCam.activeDirectorStyle == ECinematicDirectorStyle::DropDive && styleDwellSec < 2.6f)
+            {
+                return ECinematicDirectorStyle::DropDive;
+            }
+            if (m.bIsFinalStretch)
+            {
+                return ECinematicDirectorStyle::FinalSprint;
+            }
+            if (g_CineCam.elapsedSec < 7.5f)
+            {
+                return ECinematicDirectorStyle::HighCrane;
+            }
+
+            const bool bStrongTrigger = m.bIsCloseBattle || m.bIsTurningHard || m.bIsDensePack;
+            const float minDwell = bStrongTrigger ? 4.8f : 6.8f;
+            if (g_CineCam.activeDirectorStyle != ECinematicDirectorStyle::ClearanceRecovery &&
+                styleDwellSec < minDwell)
+            {
+                return g_CineCam.activeDirectorStyle;
+            }
+
+            // Context-weighted scoring across all regular cinematic angle styles (with rich high-altitude variety).
+            struct StyleCandidate
+            {
+                ECinematicDirectorStyle style;
+                float score;
+            };
+
+            StyleCandidate candidates[] = {
+                { ECinematicDirectorStyle::WideBroadcast,   1.00f },
+                { ECinematicDirectorStyle::HighCrane,       1.30f },
+                { ECinematicDirectorStyle::SkylineAerial,   1.20f },
+                { ECinematicDirectorStyle::TopDownOverview, 1.10f },
+                { ECinematicDirectorStyle::HeroLowChase,    0.95f },
+                { ECinematicDirectorStyle::CornerSweep,     1.15f },
+                { ECinematicDirectorStyle::DuelTight,       0.95f },
+                { ECinematicDirectorStyle::PackHeli,        0.85f }
+            };
+
+            for (auto& c : candidates)
+            {
+                switch (c.style)
+                {
+                case ECinematicDirectorStyle::WideBroadcast:
+                    if (m.packSpreadMeters > 34.0f) c.score += 2.2f;
+                    if (m.leaderSpeedMps < 5.0f) c.score += 1.5f;
+                    if (g_CineCam.activeDirectorStyle == ECinematicDirectorStyle::DuelTight ||
+                        g_CineCam.activeDirectorStyle == ECinematicDirectorStyle::HeroLowChase)
+                    {
+                        c.score += 0.9f;
+                    }
+                    break;
+
+                case ECinematicDirectorStyle::HighCrane:
+                    if (m.leaderSpeedMps >= 6.0f && m.leaderSpeedMps <= 16.0f) c.score += 1.4f;
+                    if (m.minVelZ < -140.0f) c.score += 1.5f;
+                    if (g_CineCam.activeDirectorStyle == ECinematicDirectorStyle::HeroLowChase ||
+                        g_CineCam.activeDirectorStyle == ECinematicDirectorStyle::DuelTight)
+                    {
+                        c.score += 1.2f;
+                    }
+                    break;
+
+                case ECinematicDirectorStyle::SkylineAerial:
+                    if (m.packSpreadMeters > 26.0f || m.aliveCount >= 3) c.score += 2.0f;
+                    if (m.leaderSpeedMps >= 10.0f) c.score += 1.1f;
+                    if (m.minVelZ < -160.0f) c.score += 1.3f;
+                    break;
+
+                case ECinematicDirectorStyle::TopDownOverview:
+                    if (m.leaderYawRateDegPerSec >= 24.0f) c.score += 2.1f;
+                    if (m.bIsDensePack) c.score += 2.2f;
+                    if (m.leaderSpeedMps < 8.5f) c.score += 1.1f;
+                    break;
+
+                case ECinematicDirectorStyle::HeroLowChase:
+                    if (m.bIsHighSpeed) c.score += 2.6f;
+                    if (m.leaderYawRateDegPerSec < 18.0f && m.leaderSpeedMps >= 8.0f) c.score += 1.3f;
+                    if (m.aliveCount <= 2) c.score += 0.5f;
+                    break;
+
+                case ECinematicDirectorStyle::CornerSweep:
+                    if (m.bIsTurningHard) c.score += 3.1f;
+                    else if (m.leaderYawRateDegPerSec >= 18.0f && m.leaderSpeedMps >= 4.0f) c.score += 1.4f;
+                    break;
+
+                case ECinematicDirectorStyle::DuelTight:
+                    if (m.bIsCloseBattle) c.score += 3.3f;
+                    else if (m.aliveCount <= 2 && m.leaderSpeedMps >= 5.0f) c.score += 1.25f;
+                    break;
+
+                case ECinematicDirectorStyle::PackHeli:
+                    if (m.bIsDensePack) c.score += 3.2f;
+                    else if (m.aliveCount >= 3) c.score += 1.4f;
+                    else c.score -= 1.2f;
+                    break;
+
+                default:
+                    break;
+                }
+
+                // Encourage lively angle variety rather than repeating the same style indefinitely.
+                if (c.style == g_CineCam.activeDirectorStyle)
+                {
+                    const float stalenessPenalty = 1.7f + (std::max)(0.0f, styleDwellSec - 6.5f) * 0.45f;
+                    c.score -= stalenessPenalty;
+                }
+                else if (c.style == g_CineCam.prevDirectorStyle)
+                {
+                    c.score -= 1.25f;
+                }
+            }
+
+            ECinematicDirectorStyle bestStyle = candidates[0].style;
+            float bestScore = candidates[0].score;
+            for (const auto& c : candidates)
+            {
+                if (c.score > bestScore)
+                {
+                    bestScore = c.score;
+                    bestStyle = c.style;
+                }
+            }
+            return bestStyle;
+        }
+
+        bool TrySeedUnblockedDirectorView(
+            SDK::ARaceAutoCameraDirector* director,
+            SDK::AMarble* targetMarble,
+            const SDK::FVector& currentCamLoc,
+            float customDistMult,
+            bool& outFoundFullyClear)
+        {
+            outFoundFullyClear = false;
+            if (!MemoryHelpers::IsValidLiveUObject(director) || !MemoryHelpers::IsValidLiveUObject(targetMarble))
+                return false;
+
+            const SDK::FVector marbleLoc = GetMarbleWorldLocationSafe(targetMarble);
+            if (!std::isfinite(marbleLoc.X) || !std::isfinite(marbleLoc.Y) || !std::isfinite(marbleLoc.Z))
+                return false;
+
+            constexpr double kRadToDeg = 57.29577951308232;
+            const SDK::FVector vel = targetMarble->GetVelocity();
+            float preferredYaw = 0.0f;
+            if ((vel.X * vel.X + vel.Y * vel.Y) > 2500.0)
+            {
+                preferredYaw = static_cast<float>(NormalizeAngleDeg(std::atan2(vel.Y, vel.X) * kRadToDeg));
+            }
+            else if (std::isfinite(currentCamLoc.X) && std::isfinite(currentCamLoc.Y))
+            {
+                preferredYaw = static_cast<float>(NormalizeAngleDeg(
+                    std::atan2(marbleLoc.Y - currentCamLoc.Y, marbleLoc.X - currentCamLoc.X) * kRadToDeg + 90.0));
+            }
+
+            const float curYaw = (std::isfinite(currentCamLoc.X) && std::isfinite(currentCamLoc.Y))
+                ? static_cast<float>(NormalizeAngleDeg(std::atan2(marbleLoc.Y - currentCamLoc.Y, marbleLoc.X - currentCamLoc.X) * kRadToDeg))
+                : preferredYaw;
+
+            const SDK::FVector pivot{ marbleLoc.X, marbleLoc.Y, marbleLoc.Z + kCameraTargetOffsetZ };
+            const float desiredDist = std::clamp(950.0f * customDistMult, 420.0f, 1800.0f);
+
+            float outYaw = preferredYaw;
+            float outPitch = -34.0f;
+            float outDistScale = 1.0f;
+            outFoundFullyClear = FindBestUnblockedCameraAngle(
+                targetMarble,
+                marbleLoc,
+                pivot,
+                desiredDist,
+                preferredYaw,
+                -34.0f,
+                curYaw,
+                -30.0f,
+                kCameraSocketOffsetZ,
+                outYaw,
+                outPitch,
+                outDistScale);
+
+            if (!outFoundFullyClear)
+                return false;
+
+            const float armLen = (std::max)(240.0f, desiredDist * outDistScale);
+            const SDK::FVector clearPos = ComputeSpringArmCameraPos(pivot, outPitch, outYaw, armLen, kCameraSocketOffsetZ);
+            const double lookDx = marbleLoc.X - clearPos.X;
+            const double lookDy = marbleLoc.Y - clearPos.Y;
+            const double lookDz = (marbleLoc.Z + 20.0) - clearPos.Z;
+            const double lookHoriz = std::sqrt(lookDx * lookDx + lookDy * lookDy);
+            if (!std::isfinite(lookHoriz) || lookHoriz < 1.0)
+                return false;
+
+            SDK::FRotator lookRot{};
+            lookRot.Yaw = NormalizeAngleDeg(std::atan2(lookDy, lookDx) * kRadToDeg);
+            lookRot.Pitch = std::clamp(std::atan2(lookDz, lookHoriz) * kRadToDeg, -85.0, 20.0);
+            lookRot.Roll = 0.0;
+
+            const float seedFov = (director->Settings.Framing.FieldOfView > 20.0f)
+                ? director->Settings.Framing.FieldOfView
+                : 72.0f;
+            director->SeedCameraView(clearPos, lookRot, seedFov);
+            return true;
+        }
+
+        void StepCriticallyDampedScalar(double& x, double& v, double target, double omega, double dtSec)
+        {
+            const double diff = x - target;
+            const double expTerm = std::exp(-omega * dtSec);
+            const double temp = (v + omega * diff) * dtSec;
+            v = (v - omega * temp) * expTerm;
+            x = target + (diff + temp) * expTerm;
+        }
+
+        void StepCriticallyDampedAngleDeg(double& angleDeg, double& velDeg, double targetDeg, double omega, double dtSec)
+        {
+            const double diff = NormalizeAngleDeg(angleDeg - targetDeg);
+            const double expTerm = std::exp(-omega * dtSec);
+            const double temp = (velDeg + omega * diff) * dtSec;
+            velDeg = (velDeg - omega * temp) * expTerm;
+            angleDeg = NormalizeAngleDeg(targetDeg + (diff + temp) * expTerm);
+        }
+
+        void ApplyDirectorCameraPose(
+            SDK::ARaceAutoCameraDirector* director,
+            const SDK::FVector& pos,
+            const SDK::FRotator& rot,
+            float fov)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(director))
+                return;
+
+            // ARaceAutoCameraDirector::CalcCamera reads its internal seeded camera view state when actor tick is paused,
+            // so SeedCameraView MUST be called alongside updating the actor/camera components.
+            director->SeedCameraView(pos, rot, fov);
+            SDK::FHitResult sweepHit{};
+            director->K2_SetActorLocationAndRotation(pos, rot, false, &sweepHit, true);
+
+            SDK::UCameraComponent* dirCamComp = director->GetDirectorCameraComponent();
+            if (MemoryHelpers::IsValidLiveUObject(dirCamComp))
+            {
+                dirCamComp->K2_SetWorldLocationAndRotation(pos, rot, false, &sweepHit, true);
+                dirCamComp->SetFieldOfView(fov);
+            }
+            if (MemoryHelpers::IsValidLiveUObject(director->CineRenderingComponent) &&
+                static_cast<SDK::UObject*>(director->CineRenderingComponent) != static_cast<SDK::UObject*>(dirCamComp))
+            {
+                director->CineRenderingComponent->K2_SetWorldLocationAndRotation(pos, rot, false, &sweepHit, true);
+                director->CineRenderingComponent->SetFieldOfView(fov);
+            }
+        }
+
+        bool IsVerticalOpaqueWallHit(const SDK::FHitResult& hit)
+        {
+            if (!std::isfinite(hit.ImpactNormal.X) || !std::isfinite(hit.ImpactNormal.Y) || !std::isfinite(hit.ImpactNormal.Z))
+                return false;
+            // Require a steep/vertical surface (> ~65 deg from horizontal) so sloped track floors/ramps NEVER count as walls.
+            return std::abs(hit.ImpactNormal.Z) < 0.42;
+        }
+
+        bool IsOverheadCeilingHit(const SDK::FHitResult& hit)
+        {
+            if (!std::isfinite(hit.ImpactNormal.X) || !std::isfinite(hit.ImpactNormal.Y) || !std::isfinite(hit.ImpactNormal.Z))
+                return false;
+            // Require a downward-facing ceiling surface (not a grazing vertical wall or pillar).
+            return hit.ImpactNormal.Z < -0.35;
+        }
+
+        std::string CollectHitNamesForClassification(const SDK::FHitResult& hit)
+        {
+            std::string combined;
+            if (SDK::UPrimitiveComponent* comp = hit.Component.Get())
+            {
+                if (MemoryHelpers::IsValidLiveUObject(comp))
+                {
+                    combined += comp->GetName();
+                    if (SDK::AActor* owner = comp->GetOwner())
+                    {
+                        if (MemoryHelpers::IsValidLiveUObject(owner))
+                        {
+                            combined += " ";
+                            combined += owner->GetName();
+                            if (owner->Class)
+                            {
+                                combined += " ";
+                                combined += owner->Class->GetName();
+                            }
+                        }
+                    }
+                }
+            }
+            return combined;
+        }
+
+        bool HasAnyKeyword(const std::string& text, const char* const* keywords, size_t count)
+        {
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (ContainsIgnoreCase(text, keywords[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        // Detects genuine opaque (non-transparent) Funnel/Hopper, Plinko, and Tunnel structures around the leading marble.
+        // Uses tall vertical-normal wall probes (+135cm/+210cm/+240cm, well above normal guardrails) and sustained roof checks
+        // so normal downhill slopes, guardrails, ramps, arches, bridges, and transparent glass never trigger false positives.
+        LocalObstacleInfo DetectLocalObstacle(
+            SDK::AMarble* leader,
+            const std::vector<SDK::AMarble*>& aliveMarbles,
+            const DirectorSceneMetrics& metrics)
+        {
+            LocalObstacleInfo info{};
+            if (!MemoryHelpers::IsValidLiveUObject(leader))
+                return info;
+
+            const SDK::FVector loc = GetMarbleWorldLocationSafe(leader);
+            if (!std::isfinite(loc.X) || !std::isfinite(loc.Y) || !std::isfinite(loc.Z))
+                return info;
+
+            // Compute clamped relative pack offset around the leader so live per-frame updates track leader smoothly.
+            SDK::FVector focusSum = loc;
+            int focusCount = 1;
+            for (SDK::AMarble* m : aliveMarbles)
+            {
+                if (m == leader || !MemoryHelpers::IsValidLiveUObject(m))
+                    continue;
+                const SDK::FVector ml = GetMarbleWorldLocationSafe(m);
+                if (!std::isfinite(ml.X) || !std::isfinite(ml.Y) || !std::isfinite(ml.Z))
+                    continue;
+                const double dx = ml.X - loc.X;
+                const double dy = ml.Y - loc.Y;
+                const double dz = ml.Z - loc.Z;
+                if ((dx * dx + dy * dy + dz * dz) <= (850.0 * 850.0))
+                {
+                    focusSum.X += ml.X;
+                    focusSum.Y += ml.Y;
+                    focusSum.Z += ml.Z;
+                    focusCount++;
+                    if (focusCount >= 8)
+                        break;
+                }
+            }
+            info.focusCenter = SDK::FVector{
+                focusSum.X / static_cast<double>(focusCount),
+                focusSum.Y / static_cast<double>(focusCount),
+                focusSum.Z / static_cast<double>(focusCount)
+            };
+            SDK::FVector relPack{
+                info.focusCenter.X - loc.X,
+                info.focusCenter.Y - loc.Y,
+                info.focusCenter.Z - loc.Z
+            };
+            const double relPackLen = std::sqrt(relPack.X * relPack.X + relPack.Y * relPack.Y + relPack.Z * relPack.Z);
+            if (relPackLen > 320.0 && std::isfinite(relPackLen))
+            {
+                const double s = 320.0 / relPackLen;
+                relPack.X *= s;
+                relPack.Y *= s;
+                relPack.Z *= s;
+            }
+            info.packOffset = relPack;
+
+            const SDK::FVector vel = leader->GetVelocity();
+            const double horizSpeed = std::sqrt(vel.X * vel.X + vel.Y * vel.Y);
+            double fwdX = 1.0;
+            double fwdY = 0.0;
+            if (horizSpeed > 40.0)
+            {
+                fwdX = vel.X / horizSpeed;
+                fwdY = vel.Y / horizSpeed;
+            }
+            const double rightX = -fwdY;
+            const double rightY = fwdX;
+
+            const SDK::FVector origin{ loc.X, loc.Y, loc.Z + 28.0 };
+            std::string wallContextNames;
+            std::string roofContextNames;
+
+            // 1. Upward opaque ceiling probe (440cm) - require downward-facing roof normal.
+            {
+                SDK::FHitResult upHit{};
+                float upFrac = 1.0f;
+                const SDK::FVector upEnd{ origin.X, origin.Y, origin.Z + 440.0 };
+                if (TraceFirstOpaqueHit(leader, origin, upEnd, 0.0f, upHit, &upFrac) &&
+                    IsOverheadCeilingHit(upHit))
+                {
+                    info.bHasOpaqueCeiling = true;
+                    info.ceilingDist = upFrac * 440.0f;
+                    roofContextNames += " " + CollectHitNamesForClassification(upHit);
+                }
+            }
+
+            // 2. 4 cardinal TALL vertical opaque wall probes lifted +135cm above marble center
+            //    (clears standard 40-90cm track guardrails AND rejects sloped downhill floors via normal check!).
+            const SDK::FVector tallSideOrigin{ loc.X, loc.Y, loc.Z + 135.0 };
+            const double sideDirs[4][2] = {
+                { fwdX, fwdY },
+                { -fwdX, -fwdY },
+                { rightX, rightY },
+                { -rightX, -rightY }
+            };
+            bool tallWallHit[4] = { false, false, false, false };
+            float tallWallDist[4] = { 9999.0f, 9999.0f, 9999.0f, 9999.0f };
+            SDK::FVector tallWallNormal[4]{};
+            constexpr double kTallSideProbeRange = 360.0;
+
+            for (int i = 0; i < 4; ++i)
+            {
+                SDK::FHitResult sh{};
+                float sf = 1.0f;
+                const SDK::FVector sEnd{
+                    tallSideOrigin.X + sideDirs[i][0] * kTallSideProbeRange,
+                    tallSideOrigin.Y + sideDirs[i][1] * kTallSideProbeRange,
+                    tallSideOrigin.Z
+                };
+                if (TraceFirstOpaqueHit(leader, tallSideOrigin, sEnd, 0.0f, sh, &sf) &&
+                    IsVerticalOpaqueWallHit(sh))
+                {
+                    tallWallHit[i] = true;
+                    tallWallDist[i] = sf * static_cast<float>(kTallSideProbeRange);
+                    tallWallNormal[i] = sh.ImpactNormal;
+                    info.opaqueSideHits++;
+                    wallContextNames += " " + CollectHitNamesForClassification(sh);
+                }
+            }
+
+            // Strict, unambiguous obstacle keywords (no generic words like cone/sink/pipe/cave/pegs/bowl).
+            static constexpr const char* kFunnelKeywords[] = {
+                "funnel", "hopper", "whirlpool", "vortex"
+            };
+            static constexpr const char* kPlinkoKeywords[] = {
+                "plinko", "pachinko", "pegboard"
+            };
+            static constexpr const char* kTunnelKeywords[] = {
+                "tunnel", "culvert", "subway"
+            };
+
+            const std::string structureNames = wallContextNames + " " + roofContextNames;
+            const bool bNameFunnel = HasAnyKeyword(wallContextNames, kFunnelKeywords, sizeof(kFunnelKeywords) / sizeof(kFunnelKeywords[0]));
+            const bool bNamePlinko = HasAnyKeyword(wallContextNames, kPlinkoKeywords, sizeof(kPlinkoKeywords) / sizeof(kPlinkoKeywords[0]));
+            const bool bNameTunnel = HasAnyKeyword(structureNames, kTunnelKeywords, sizeof(kTunnelKeywords) / sizeof(kTunnelKeywords[0]));
+
+            // Classify A: Opaque Tunnel (requires LOW sustained overhead roof < 285cm + enclosed tall lateral walls;
+            //             filters out thin bridges, arches, sign gantries, and high overpasses).
+            if (info.bHasOpaqueCeiling && info.ceilingDist < 285.0f)
+            {
+                auto hasLowRoofAt = [&](double alongDist) -> bool
+                {
+                    const SDK::FVector pStart{
+                        origin.X + fwdX * alongDist,
+                        origin.Y + fwdY * alongDist,
+                        origin.Z
+                    };
+                    const SDK::FVector pEnd{ pStart.X, pStart.Y, pStart.Z + 295.0 };
+                    SDK::FHitResult rh{};
+                    return TraceFirstOpaqueHit(leader, pStart, pEnd, 0.0f, rh, nullptr) && IsOverheadCeilingHit(rh);
+                };
+
+                const bool bSustainedLowRoof = hasLowRoofAt(180.0) || hasLowRoofAt(-110.0);
+                const bool bBothTallLateralWalls = tallWallHit[2] && tallWallHit[3] &&
+                    tallWallDist[2] < 290.0f && tallWallDist[3] < 290.0f;
+
+                if (bSustainedLowRoof &&
+                    (bBothTallLateralWalls || (bNameTunnel && info.opaqueSideHits >= 1 && info.ceilingDist < 250.0f)))
+                {
+                    const double boreDist = std::clamp(static_cast<double>(info.ceilingDist) * 1.10, 175.0, 290.0);
+                    const double boreHeight = std::clamp(static_cast<double>(info.ceilingDist) * 0.42, 42.0, 115.0);
+                    const SDK::FVector interiorCand{
+                        loc.X - fwdX * boreDist,
+                        loc.Y - fwdY * boreDist,
+                        loc.Z + boreHeight
+                    };
+                    if (ProbeCameraSightline(leader, loc, interiorCand, nullptr))
+                    {
+                        info.kind = ETrackObstacleKind::TunnelInterior;
+                        info.debugTag = bNameTunnel ? "tunnel-name-interior" : "tunnel-geom-interior";
+                        return info;
+                    }
+
+                    // Bore curved/tight: probe ahead along travel to locate the open tunnel exit portal.
+                    for (double ahead = 260.0; ahead <= 1650.0; ahead += 200.0)
+                    {
+                        const SDK::FVector probePt{
+                            loc.X + fwdX * ahead,
+                            loc.Y + fwdY * ahead,
+                            loc.Z + 32.0 - ahead * 0.12
+                        };
+                        const SDK::FVector probeUp{ probePt.X, probePt.Y, probePt.Z + 380.0 };
+                        SDK::FHitResult dummyHit{};
+                        if (!TraceFirstOpaqueHit(leader, probePt, probeUp, 0.0f, dummyHit, nullptr))
+                        {
+                            info.bHasTunnelExit = true;
+                            info.tunnelExitPos = probePt;
+                            break;
+                        }
+                    }
+                    info.kind = info.bHasTunnelExit ? ETrackObstacleKind::TunnelExit : ETrackObstacleKind::TunnelInterior;
+                    info.debugTag = info.bHasTunnelExit ? "tunnel-exit-portal" : "tunnel-tight-bore";
+                    return info;
+                }
+            }
+
+            // Classify B: Opaque Plinko / Vertical Peg Board (open sky, tall vertical opaque back wall up to +240cm,
+            //             open opposite face, AND true vertical peg-board descent with LOW horizontal speed).
+            if (!info.bHasOpaqueCeiling && info.opaqueSideHits >= 1 && info.opaqueSideHits <= 3)
+            {
+                const bool bTrueVerticalBounce =
+                    (vel.Z < -180.0) &&
+                    (horizSpeed < 220.0) &&
+                    (std::abs(vel.Z) >= horizSpeed * 1.45);
+
+                int tallBackWallIdx = -1;
+                if (bNamePlinko || bTrueVerticalBounce)
+                {
+                    // Verify at least one wall extends up to +240cm (genuine tall Plinko board, never a rail/curb)
+                    // and has an open opposite front face.
+                    static constexpr int kOppositeIdx[4] = { 1, 0, 3, 2 };
+                    const SDK::FVector highBackOrigin{ loc.X, loc.Y, loc.Z + 240.0 };
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        if (!tallWallHit[i] || tallWallDist[i] > 220.0f)
+                            continue;
+                        if (tallWallHit[kOppositeIdx[i]])
+                            continue;
+                        if (std::abs(tallWallNormal[i].Z) >= 0.32)
+                            continue;
+
+                        SDK::FHitResult hh{};
+                        float hf = 1.0f;
+                        const SDK::FVector hEnd{
+                            highBackOrigin.X + sideDirs[i][0] * 240.0,
+                            highBackOrigin.Y + sideDirs[i][1] * 240.0,
+                            highBackOrigin.Z
+                        };
+                        if (TraceFirstOpaqueHit(leader, highBackOrigin, hEnd, 0.0f, hh, &hf) &&
+                            std::abs(hh.ImpactNormal.Z) < 0.32)
+                        {
+                            tallBackWallIdx = i;
+                            break;
+                        }
+                    }
+                }
+
+                if ((bNamePlinko && info.opaqueSideHits >= 1) || (bTrueVerticalBounce && tallBackWallIdx >= 0))
+                {
+                    // Base open-face direction points outward from the back wall normal (refined by 5 light rays).
+                    double baseDirX = fwdX;
+                    double baseDirY = fwdY;
+                    if (tallBackWallIdx >= 0)
+                    {
+                        const double nLen = std::sqrt(
+                            tallWallNormal[tallBackWallIdx].X * tallWallNormal[tallBackWallIdx].X +
+                            tallWallNormal[tallBackWallIdx].Y * tallWallNormal[tallBackWallIdx].Y);
+                        if (nLen > 0.25)
+                        {
+                            baseDirX = tallWallNormal[tallBackWallIdx].X / nLen;
+                            baseDirY = tallWallNormal[tallBackWallIdx].Y / nLen;
+                        }
+                        else
+                        {
+                            baseDirX = -sideDirs[tallBackWallIdx][0];
+                            baseDirY = -sideDirs[tallBackWallIdx][1];
+                        }
+                    }
+
+                    constexpr double kDegToRad = 0.017453292519943295;
+                    constexpr double kRadToDeg = 57.29577951308232;
+                    const double baseYawDeg = std::atan2(baseDirY, baseDirX) * kRadToDeg;
+                    double bestDirX = baseDirX;
+                    double bestDirY = baseDirY;
+                    float bestFrac = -1.0f;
+                    bool bAnyClear = false;
+                    for (double offDeg : { 0.0, -22.0, 22.0, -44.0, 44.0 })
+                    {
+                        const double rRad = (baseYawDeg + offDeg) * kDegToRad;
+                        const double dx = std::cos(rRad);
+                        const double dy = std::sin(rRad);
+                        const SDK::FVector candCam{
+                            loc.X + dx * 860.0,
+                            loc.Y + dy * 860.0,
+                            loc.Z + 260.0
+                        };
+                        float cf = 1.0f;
+                        const bool bClear = ProbeCameraSightline(leader, loc, candCam, &cf);
+                        if (bClear)
+                        {
+                            bestDirX = dx;
+                            bestDirY = dy;
+                            bAnyClear = true;
+                            break;
+                        }
+                        if (cf > bestFrac)
+                        {
+                            bestFrac = cf;
+                            bestDirX = dx;
+                            bestDirY = dy;
+                        }
+                    }
+
+                    if (bAnyClear || bestFrac >= 0.65f)
+                    {
+                        info.kind = ETrackObstacleKind::Plinko;
+                        info.bHasOpenFaceDir = true;
+                        info.openFaceDir = SDK::FVector{ bestDirX, bestDirY, 0.0 };
+                        info.debugTag = bNamePlinko ? "plinko-name" : "plinko-vertical-board";
+                        return info;
+                    }
+                }
+            }
+
+            // Classify C: Opaque Funnel / Hopper (open sky + surrounded on ALL 4 sides by tall vertical walls,
+            //             OR >= 3 double-height walls while swirling slowly, OR strict funnel/hopper name + >= 2 tall walls).
+            if (!info.bHasOpaqueCeiling)
+            {
+                const bool bAllFourTallWalls = (info.opaqueSideHits >= 4) &&
+                    (metrics.leaderSpeedMps < 11.5f || metrics.leaderYawRateDegPerSec >= 60.0f);
+
+                bool bDoubleHeightSwirlBasin = false;
+                if (!bAllFourTallWalls &&
+                    info.opaqueSideHits >= 3 &&
+                    metrics.leaderYawRateDegPerSec >= 75.0f &&
+                    metrics.leaderSpeedMps < 9.5f)
+                {
+                    int highWallCount = 0;
+                    const SDK::FVector upperOrigin{ loc.X, loc.Y, loc.Z + 210.0 };
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        if (!tallWallHit[i])
+                            continue;
+                        SDK::FHitResult uh{};
+                        const SDK::FVector uEnd{
+                            upperOrigin.X + sideDirs[i][0] * kTallSideProbeRange,
+                            upperOrigin.Y + sideDirs[i][1] * kTallSideProbeRange,
+                            upperOrigin.Z
+                        };
+                        if (TraceFirstOpaqueHit(leader, upperOrigin, uEnd, 0.0f, uh, nullptr) &&
+                            IsVerticalOpaqueWallHit(uh))
+                        {
+                            highWallCount++;
+                        }
+                    }
+                    bDoubleHeightSwirlBasin = (highWallCount >= 3);
+                }
+
+                if ((bNameFunnel && info.opaqueSideHits >= 2) || bAllFourTallWalls || bDoubleHeightSwirlBasin)
+                {
+                    info.kind = ETrackObstacleKind::FunnelHopper;
+                    info.debugTag = bNameFunnel ? "funnel-name" : (bAllFourTallWalls ? "funnel-4wall-basin" : "funnel-swirl");
+                    return info;
+                }
+            }
+
+            return info;
+        }
+
+        // Forward declaration for high-frequency render-frame-synced spring stepping.
+        void StepDirectorSpringFromFastTick();
+
+        void EnterDirectorSpringOverride(
+            SDK::ARaceAutoCameraDirector* director,
+            SDK::APlayerController* pc,
+            SDK::AMarble* targetMarble,
+            ETrackObstacleKind kind,
+            float customDistMult,
+            const std::chrono::steady_clock::time_point& now,
+            const char* reasonTag)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(director))
+                return;
+
+            if (!g_CineCam.bFastCameraCallbackRegistered)
+            {
+                GameThreadHook::SetFastCameraTickCallback(&StepDirectorSpringFromFastTick);
+                g_CineCam.bFastCameraCallbackRegistered = true;
+            }
+
+            g_CineCam.lastDirector.Store(director);
+            g_CineCam.springCustomDistMult = customDistMult;
+            if (MemoryHelpers::IsValidLiveUObject(targetMarble))
+            {
+                g_CineCam.springTargetMarble.Store(targetMarble);
+            }
+
+            if (!g_CineCam.bDirectorSpringActive)
+            {
+                SDK::FVector startPos{};
+                SDK::FRotator startRot{};
+                float startFov = 74.0f;
+                SDK::UCameraComponent* dirCamComp = director->GetDirectorCameraComponent();
+                if (MemoryHelpers::IsValidLiveUObject(dirCamComp))
+                {
+                    startPos = dirCamComp->K2_GetComponentLocation();
+                    startRot = dirCamComp->K2_GetComponentRotation();
+                    if (dirCamComp->FieldOfView > 20.0f && dirCamComp->FieldOfView < 140.0f)
+                        startFov = dirCamComp->FieldOfView;
+                }
+                else if (MemoryHelpers::IsValidLiveUObject(pc) && MemoryHelpers::IsValidLiveUObject(pc->PlayerCameraManager))
+                {
+                    startPos = pc->PlayerCameraManager->GetCameraLocation();
+                    startRot = pc->PlayerCameraManager->GetCameraRotation();
+                    const float mgrFov = pc->PlayerCameraManager->GetFOVAngle();
+                    if (mgrFov > 20.0f && mgrFov < 140.0f)
+                        startFov = mgrFov;
+                }
+
+                g_CineCam.bDirectorSpringActive = true;
+                g_CineCam.springPos = startPos;
+                g_CineCam.springVel = SDK::FVector{ 0.0, 0.0, 0.0 };
+                g_CineCam.springTargetPos = startPos;
+                g_CineCam.springPackOffset = g_CineCam.lastObstacleInfo.packOffset;
+                g_CineCam.springPackOffsetTarget = g_CineCam.lastObstacleInfo.packOffset;
+                g_CineCam.springYaw = NormalizeAngleDeg(startRot.Yaw);
+                g_CineCam.springYawVel = 0.0;
+                g_CineCam.springPitch = std::clamp(NormalizeAngleDeg(startRot.Pitch), -88.0, 25.0);
+                g_CineCam.springPitchVel = 0.0;
+                g_CineCam.springFov = static_cast<double>(startFov);
+                g_CineCam.springFovVel = 0.0;
+                g_CineCam.springTargetFov = static_cast<double>(startFov);
+                g_CineCam.springOrbitYawDeg = static_cast<float>(NormalizeAngleDeg(startRot.Yaw));
+                g_CineCam.springOrbitPitchTarget = -44.0f;
+                g_CineCam.springOrbitPitchCurrent = -44.0f;
+                g_CineCam.springDynamicArmScale = 1.0f;
+                g_CineCam.springTargetArmScale = 1.0f;
+                g_CineCam.bHasSpringSmoothedFwd = false;
+                g_CineCam.bHasSpringBlockedTarget = false;
+                g_CineCam.springLastBlockedSearchTime = {};
+                g_CineCam.springLastStepTime = now;
+                g_CineCam.directorSpringEnteredAt = now;
+                g_CineCam.directorSpringClearSince = {};
+
+                // Pause native director ticking and engage high-resolution render-frame-synced spring pacer.
+                director->SetActorTickEnabled(false);
+                GameThreadHook::SetFastCameraTickActive(true);
+            }
+
+            if (g_CineCam.activeObstacleKind != kind)
+            {
+                g_CineCam.activeObstacleKind = kind;
+                g_CineCam.directorSpringEnteredAt = now;
+                g_CineCam.springOrbitPhaseSec = 0.0f;
+                g_CineCam.springOrbitDirection = -g_CineCam.springOrbitDirection;
+                if (g_CineCam.springOrbitDirection == 0.0f)
+                    g_CineCam.springOrbitDirection = 1.0f;
+                g_CineCam.springOrbitSpeedDegPerSec = (kind == ETrackObstacleKind::DynamicOrbit) ? 22.0f : 14.0f;
+                g_CineCam.springTargetArmScale = 1.0f;
+                g_CineCam.bHasPlinkoLockedYaw = false;
+                g_CineCam.bHasSpringTunnelExit = false;
+                g_CineCam.bHasSpringBlockedTarget = false;
+                g_CineCam.springLastBlockedSearchTime = {};
+                Logger::Printf("[Camera] Dynamic spring angle -> %s (%s)\n",
+                    TrackObstacleKindToString(kind),
+                    (reasonTag && *reasonTag) ? reasonTag : "active");
+            }
+        }
+
+        void ExitDirectorSpringOverride(
+            SDK::ARaceAutoCameraDirector* director,
+            float customDistMult,
+            const std::chrono::steady_clock::time_point& now)
+        {
+            if (!g_CineCam.bDirectorSpringActive)
+                return;
+
+            GameThreadHook::SetFastCameraTickActive(false);
+
+            g_CineCam.lastExitedObstacleKind = g_CineCam.activeObstacleKind;
+            g_CineCam.springLastExitTime = now;
+            g_CineCam.bDirectorSpringActive = false;
+            g_CineCam.activeObstacleKind = ETrackObstacleKind::None;
+            g_CineCam.pendingObstacleKind = ETrackObstacleKind::None;
+            g_CineCam.pendingObstacleStreak = 0;
+            g_CineCam.springTargetMarble.Reset();
+            g_CineCam.bHasSpringSmoothedFwd = false;
+            g_CineCam.bHasSpringBlockedTarget = false;
+            g_CineCam.directorStyleSwitchesSinceOrbit = 0;
+            g_CineCam.directorSeedCycle = 0;
+            g_CineCam.bHasPlinkoLockedYaw = false;
+            g_CineCam.bHasSpringTunnelExit = false;
+            g_CineCam.directorSpringClearSince = {};
+            g_CineCam.directorBlockedSince = {};
+            g_CineCam.directorBlockedReplanCount = 0;
+            g_CineCam.bDirectorInBlockedRecovery = false;
+
+            if (MemoryHelpers::IsValidLiveUObject(director))
+            {
+                SDK::FRotator handoffRot{ g_CineCam.springPitch, g_CineCam.springYaw, 0.0 };
+                director->SeedCameraView(g_CineCam.springPos, handoffRot, static_cast<float>(g_CineCam.springFov));
+                director->SetActorTickEnabled(true);
+                ConfigureDirectorSettings(director, customDistMult, g_CineCam.activeDirectorStyle, true);
+                director->ForceReplan();
+            }
+
+            g_CineCam.directorStyleChangedAt = now;
+            Logger::Printf("[Camera] Returned smoothly to Broadcast Director (style=%s)\n",
+                DirectorStyleToString(g_CineCam.activeDirectorStyle));
+        }
+
+        // Runs ONLY on the 150ms watchdog cadence (never per render frame!) to cache sightline arm scales
+        // and unblocked escape angles so the per-frame spring step performs ZERO raycasts.
+        void UpdateSpringSightlineCache(
+            SDK::AMarble* leader,
+            const LocalObstacleInfo& obstacle,
+            float customDistMult,
+            const std::chrono::steady_clock::time_point& now)
+        {
+            if (!g_CineCam.bDirectorSpringActive || !MemoryHelpers::IsValidLiveUObject(leader))
+                return;
+
+            const SDK::FVector leaderLoc = GetMarbleWorldLocationSafe(leader);
+            if (!std::isfinite(leaderLoc.X) || !std::isfinite(leaderLoc.Y) || !std::isfinite(leaderLoc.Z))
+                return;
+
+            g_CineCam.springTargetMarble.Store(leader);
+            g_CineCam.springCustomDistMult = customDistMult;
+            g_CineCam.springPackOffsetTarget = obstacle.packOffset;
+
+            constexpr double kDegToRad = 0.017453292519943295;
+            constexpr double kRadToDeg = 57.29577951308232;
+            const SDK::FVector focusPt{
+                leaderLoc.X + g_CineCam.springPackOffset.X,
+                leaderLoc.Y + g_CineCam.springPackOffset.Y,
+                leaderLoc.Z + g_CineCam.springPackOffset.Z
+            };
+
+            const double fwdX = g_CineCam.bHasSpringSmoothedFwd ? g_CineCam.springSmoothedFwdX : 1.0;
+            const double fwdY = g_CineCam.bHasSpringSmoothedFwd ? g_CineCam.springSmoothedFwdY : 0.0;
+
+            switch (g_CineCam.activeObstacleKind)
+            {
+            case ETrackObstacleKind::FunnelHopper:
+            {
+                const double orbitRad = static_cast<double>(g_CineCam.springOrbitYawDeg) * kDegToRad;
+                const double baseHeight = std::clamp(840.0 * static_cast<double>(customDistMult), 540.0, 1450.0);
+                const double pitchWave = 0.22 + 0.12 * std::sin(static_cast<double>(g_CineCam.springOrbitPhaseSec) * 0.75);
+                const double baseHoriz = baseHeight * pitchWave;
+                float chosenScale = 0.58f;
+                for (double s : { 1.0, 0.78, 0.58 })
+                {
+                    const SDK::FVector testPos{
+                        focusPt.X - std::cos(orbitRad) * (baseHoriz * s),
+                        focusPt.Y - std::sin(orbitRad) * (baseHoriz * s),
+                        focusPt.Z + baseHeight * s
+                    };
+                    if (ProbeCameraSightline(leader, leaderLoc, testPos, nullptr))
+                    {
+                        chosenScale = static_cast<float>(s);
+                        break;
+                    }
+                }
+                g_CineCam.springTargetArmScale = chosenScale;
+                break;
+            }
+
+            case ETrackObstacleKind::Plinko:
+            {
+                if (obstacle.bHasOpenFaceDir)
+                {
+                    const float newYaw = static_cast<float>(NormalizeAngleDeg(
+                        std::atan2(obstacle.openFaceDir.Y, obstacle.openFaceDir.X) * kRadToDeg));
+                    if (!g_CineCam.bHasPlinkoLockedYaw)
+                    {
+                        g_CineCam.springPlinkoLockedYawDeg = newYaw;
+                        g_CineCam.bHasPlinkoLockedYaw = true;
+                    }
+                    else
+                    {
+                        const double delta = NormalizeAngleDeg(static_cast<double>(newYaw) - static_cast<double>(g_CineCam.springPlinkoLockedYawDeg));
+                        g_CineCam.springPlinkoLockedYawDeg = static_cast<float>(
+                            NormalizeAngleDeg(static_cast<double>(g_CineCam.springPlinkoLockedYawDeg) + delta * 0.25));
+                    }
+                }
+                const double parallaxDeg = std::sin(static_cast<double>(g_CineCam.springOrbitPhaseSec) * 0.70) * 18.0 *
+                    static_cast<double>(g_CineCam.springOrbitDirection);
+                const double faceRad = NormalizeAngleDeg(static_cast<double>(g_CineCam.springPlinkoLockedYawDeg) + parallaxDeg) * kDegToRad;
+                const double baseDist = std::clamp(920.0 * static_cast<double>(customDistMult), 580.0, 1550.0);
+                const double baseLift = baseDist * (0.34 + 0.10 * std::cos(static_cast<double>(g_CineCam.springOrbitPhaseSec) * 0.55));
+                float chosenScale = 0.56f;
+                for (double s : { 1.0, 0.78, 0.56 })
+                {
+                    const SDK::FVector testPos{
+                        focusPt.X + std::cos(faceRad) * (baseDist * s),
+                        focusPt.Y + std::sin(faceRad) * (baseDist * s),
+                        focusPt.Z + baseLift * s
+                    };
+                    if (ProbeCameraSightline(leader, leaderLoc, testPos, nullptr))
+                    {
+                        chosenScale = static_cast<float>(s);
+                        break;
+                    }
+                }
+                g_CineCam.springTargetArmScale = chosenScale;
+                break;
+            }
+
+            case ETrackObstacleKind::TunnelInterior:
+            {
+                const double safeCeil = (obstacle.bHasOpaqueCeiling && obstacle.ceilingDist > 45.0f)
+                    ? static_cast<double>(obstacle.ceilingDist)
+                    : 220.0;
+                const double liftZ = std::clamp(safeCeil * 0.44, 42.0, 115.0);
+                const double maxArm = std::clamp(290.0 * static_cast<double>(customDistMult), 175.0, 420.0);
+                float chosenScale = 0.45f;
+                for (double s : { 1.0, 0.78, 0.60, 0.45 })
+                {
+                    const SDK::FVector testPos{
+                        leaderLoc.X - fwdX * (maxArm * s),
+                        leaderLoc.Y - fwdY * (maxArm * s),
+                        leaderLoc.Z + liftZ
+                    };
+                    if (ProbeCameraSightline(leader, leaderLoc, testPos, nullptr))
+                    {
+                        chosenScale = static_cast<float>(s);
+                        break;
+                    }
+                }
+                g_CineCam.springTargetArmScale = chosenScale;
+                break;
+            }
+
+            case ETrackObstacleKind::TunnelExit:
+            {
+                if (obstacle.bHasTunnelExit)
+                {
+                    g_CineCam.springTunnelExitPos = obstacle.tunnelExitPos;
+                    g_CineCam.bHasSpringTunnelExit = true;
+                }
+                g_CineCam.springTargetArmScale = 1.0f;
+                break;
+            }
+
+            case ETrackObstacleKind::DynamicOrbit:
+            {
+                // Light 3-ray clearance check along the current orbital heading (no heavy 216-trace scan!).
+                const double basePitch = -40.0 - 15.0 * std::sin(static_cast<double>(g_CineCam.springOrbitPhaseSec) * 0.55);
+                const double orbitDist = std::clamp(1380.0 * static_cast<double>(customDistMult), 780.0, 2400.0);
+                const SDK::FVector pivot{ focusPt.X, focusPt.Y, focusPt.Z + kCameraTargetOffsetZ };
+
+                float chosenPitch = static_cast<float>(basePitch);
+                float chosenScale = 1.0f;
+                bool bFound = false;
+                const double testPitches[3] = { basePitch, (std::min)(basePitch - 14.0, -56.0), -68.0 };
+                for (double tp : testPitches)
+                {
+                    const SDK::FVector testPos = ComputeSpringArmCameraPos(
+                        pivot,
+                        static_cast<float>(tp),
+                        g_CineCam.springOrbitYawDeg,
+                        static_cast<float>(orbitDist),
+                        kCameraSocketOffsetZ);
+                    if (ProbeCameraSightline(leader, leaderLoc, testPos, nullptr))
+                    {
+                        chosenPitch = static_cast<float>(tp);
+                        chosenScale = 1.0f;
+                        bFound = true;
+                        break;
+                    }
+                }
+                if (!bFound)
+                {
+                    chosenPitch = -64.0f;
+                    chosenScale = 0.72f;
+                }
+                g_CineCam.springOrbitPitchTarget = chosenPitch;
+                g_CineCam.springTargetArmScale = chosenScale;
+                break;
+            }
+
+            case ETrackObstacleKind::BlockedSpring:
+            {
+                // Only run the 360-degree unblocked search on entry OR if the cached angle actually became blocked
+                // (rate-limited to at most once every 450ms -> zero GameThread stall, zero discrete jumping!).
+                const SDK::FVector pivot{ focusPt.X, focusPt.Y, focusPt.Z + kCameraTargetOffsetZ };
+                const float desiredDist = std::clamp(1080.0f * customDistMult, 460.0f, 1950.0f);
+                bool bNeedsSearch = !g_CineCam.bHasSpringBlockedTarget;
+                if (!bNeedsSearch)
+                {
+                    const float curArm = (std::max)(240.0f, desiredDist * g_CineCam.springBlockedTargetScale);
+                    const SDK::FVector cachedPos = ComputeSpringArmCameraPos(
+                        pivot,
+                        g_CineCam.springBlockedTargetPitch,
+                        g_CineCam.springBlockedTargetYaw,
+                        curArm,
+                        kCameraSocketOffsetZ);
+                    if (!ProbeCameraSightline(leader, leaderLoc, cachedPos, nullptr))
+                    {
+                        bNeedsSearch = (g_CineCam.springLastBlockedSearchTime == std::chrono::steady_clock::time_point{} ||
+                            (now - g_CineCam.springLastBlockedSearchTime) >= std::chrono::milliseconds(450));
+                    }
+                }
+
+                if (bNeedsSearch)
+                {
+                    g_CineCam.springLastBlockedSearchTime = now;
+                    const float prefYaw = static_cast<float>(NormalizeAngleDeg(std::atan2(fwdY, fwdX) * kRadToDeg));
+                    const float prefPitch = obstacle.bHasOpaqueCeiling ? -22.0f : -54.0f;
+                    float bestYaw = static_cast<float>(g_CineCam.springYaw);
+                    float bestPitch = prefPitch;
+                    float bestScale = 1.0f;
+                    FindBestUnblockedCameraAngle(
+                        leader,
+                        leaderLoc,
+                        pivot,
+                        desiredDist,
+                        prefYaw,
+                        prefPitch,
+                        static_cast<float>(g_CineCam.springYaw),
+                        static_cast<float>(g_CineCam.springPitch),
+                        kCameraSocketOffsetZ,
+                        bestYaw,
+                        bestPitch,
+                        bestScale);
+                    g_CineCam.springBlockedTargetYaw = bestYaw;
+                    g_CineCam.springBlockedTargetPitch = bestPitch;
+                    g_CineCam.springBlockedTargetScale = bestScale;
+                    g_CineCam.bHasSpringBlockedTarget = true;
+                }
+                break;
+            }
+
+            default:
+                break;
+            }
+        }
+
+        // Pure-math, ZERO-raycast per-frame critically-damped spring integrator.
+        // Uses LIVE leader marble position every single Unreal render frame (60/120/144/240 FPS) -> zero stutter!
+        void ComputeAndStepDirectorSpringCamera(
+            SDK::ARaceAutoCameraDirector* director,
+            SDK::AMarble* leader,
+            float customDistMult,
+            float dt)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(director) || !MemoryHelpers::IsValidLiveUObject(leader))
+                return;
+
+            const SDK::FVector leaderLoc = GetMarbleWorldLocationSafe(leader);
+            if (!std::isfinite(leaderLoc.X) || !std::isfinite(leaderLoc.Y) || !std::isfinite(leaderLoc.Z))
+                return;
+
+            constexpr double kDegToRad = 0.017453292519943295;
+            constexpr double kRadToDeg = 57.29577951308232;
+
+            // Smoothly blend the relative pack offset onto the LIVE leader location so focusPt moves every single frame.
+            const double packAlpha = 1.0 - std::exp(-3.2 * static_cast<double>(dt));
+            g_CineCam.springPackOffset.X += (g_CineCam.springPackOffsetTarget.X - g_CineCam.springPackOffset.X) * packAlpha;
+            g_CineCam.springPackOffset.Y += (g_CineCam.springPackOffsetTarget.Y - g_CineCam.springPackOffset.Y) * packAlpha;
+            g_CineCam.springPackOffset.Z += (g_CineCam.springPackOffsetTarget.Z - g_CineCam.springPackOffset.Z) * packAlpha;
+
+            const SDK::FVector focusPt{
+                leaderLoc.X + g_CineCam.springPackOffset.X,
+                leaderLoc.Y + g_CineCam.springPackOffset.Y,
+                leaderLoc.Z + g_CineCam.springPackOffset.Z
+            };
+
+            // Smoothly filter marble forward heading so micro-bounces never jerk camera direction.
+            const SDK::FVector vel = leader->GetVelocity();
+            const double horizSpeed = std::sqrt(vel.X * vel.X + vel.Y * vel.Y);
+            if (horizSpeed > 45.0 && std::isfinite(horizSpeed))
+            {
+                const double rawFwdX = vel.X / horizSpeed;
+                const double rawFwdY = vel.Y / horizSpeed;
+                if (!g_CineCam.bHasSpringSmoothedFwd)
+                {
+                    g_CineCam.springSmoothedFwdX = rawFwdX;
+                    g_CineCam.springSmoothedFwdY = rawFwdY;
+                    g_CineCam.bHasSpringSmoothedFwd = true;
+                }
+                else
+                {
+                    const double fwdAlpha = 1.0 - std::exp(-4.5 * static_cast<double>(dt));
+                    double nx = g_CineCam.springSmoothedFwdX + (rawFwdX - g_CineCam.springSmoothedFwdX) * fwdAlpha;
+                    double ny = g_CineCam.springSmoothedFwdY + (rawFwdY - g_CineCam.springSmoothedFwdY) * fwdAlpha;
+                    const double nLen = std::sqrt(nx * nx + ny * ny);
+                    if (nLen > 0.01)
+                    {
+                        g_CineCam.springSmoothedFwdX = nx / nLen;
+                        g_CineCam.springSmoothedFwdY = ny / nLen;
+                    }
+                }
+            }
+            else if (!g_CineCam.bHasSpringSmoothedFwd)
+            {
+                g_CineCam.springSmoothedFwdX = std::cos(g_CineCam.springOrbitYawDeg * kDegToRad);
+                g_CineCam.springSmoothedFwdY = std::sin(g_CineCam.springOrbitYawDeg * kDegToRad);
+                g_CineCam.bHasSpringSmoothedFwd = true;
+            }
+
+            const double fwdX = g_CineCam.springSmoothedFwdX;
+            const double fwdY = g_CineCam.springSmoothedFwdY;
+
+            // Smoothly interpolate cached arm scale & orbit pitch (computed on 150ms watchdog, zero traces here!).
+            const float scaleRate = (g_CineCam.activeObstacleKind == ETrackObstacleKind::TunnelInterior) ? 4.8f : 3.2f;
+            const float scaleAlpha = 1.0f - std::exp(-scaleRate * dt);
+            g_CineCam.springDynamicArmScale += (g_CineCam.springTargetArmScale - g_CineCam.springDynamicArmScale) * scaleAlpha;
+            g_CineCam.springOrbitPitchCurrent += (g_CineCam.springOrbitPitchTarget - g_CineCam.springOrbitPitchCurrent) * scaleAlpha;
+
+            SDK::FVector desiredCamPos = g_CineCam.springPos;
+            SDK::FVector desiredLookAt = SDK::FVector{ focusPt.X, focusPt.Y, focusPt.Z + 18.0 };
+            double desiredFov = 74.0;
+            double posOmega = 5.2;
+            double rotOmega = 6.2;
+
+            g_CineCam.springOrbitPhaseSec += dt;
+
+            switch (g_CineCam.activeObstacleKind)
+            {
+            case ETrackObstacleKind::FunnelHopper:
+            {
+                // Steep overhead crane looking straight down into the open top of the opaque funnel/hopper
+                // with continuous silky orbital rotation and gentle elevation breathing.
+                const double orbitRate = static_cast<double>(g_CineCam.springOrbitDirection) * 15.0;
+                g_CineCam.springOrbitYawDeg = static_cast<float>(
+                    NormalizeAngleDeg(static_cast<double>(g_CineCam.springOrbitYawDeg) + static_cast<double>(dt) * orbitRate));
+                const double orbitRad = static_cast<double>(g_CineCam.springOrbitYawDeg) * kDegToRad;
+                const double baseHeight = std::clamp(840.0 * static_cast<double>(customDistMult), 540.0, 1450.0);
+                const double pitchWave = 0.22 + 0.12 * std::sin(static_cast<double>(g_CineCam.springOrbitPhaseSec) * 0.75);
+                const double baseHoriz = baseHeight * pitchWave;
+                const double armScale = static_cast<double>(g_CineCam.springDynamicArmScale);
+
+                desiredCamPos = SDK::FVector{
+                    focusPt.X - std::cos(orbitRad) * (baseHoriz * armScale),
+                    focusPt.Y - std::sin(orbitRad) * (baseHoriz * armScale),
+                    focusPt.Z + baseHeight * armScale
+                };
+                desiredLookAt = SDK::FVector{ focusPt.X, focusPt.Y, focusPt.Z - 20.0 };
+                desiredFov = 76.0;
+                posOmega = 4.6;
+                rotOmega = 5.4;
+                break;
+            }
+
+            case ETrackObstacleKind::Plinko:
+            {
+                // Stage-front camera facing perpendicularly into the Plinko board's open face
+                // with a smooth parallax arc sweep across the open front.
+                const double parallaxDeg = std::sin(static_cast<double>(g_CineCam.springOrbitPhaseSec) * 0.70) * 18.0 *
+                    static_cast<double>(g_CineCam.springOrbitDirection);
+                const double faceRad = NormalizeAngleDeg(static_cast<double>(g_CineCam.springPlinkoLockedYawDeg) + parallaxDeg) * kDegToRad;
+                const double baseDist = std::clamp(920.0 * static_cast<double>(customDistMult), 580.0, 1550.0);
+                const double baseLift = baseDist * (0.34 + 0.10 * std::cos(static_cast<double>(g_CineCam.springOrbitPhaseSec) * 0.55));
+                const double armScale = static_cast<double>(g_CineCam.springDynamicArmScale);
+
+                desiredCamPos = SDK::FVector{
+                    focusPt.X + std::cos(faceRad) * (baseDist * armScale),
+                    focusPt.Y + std::sin(faceRad) * (baseDist * armScale),
+                    focusPt.Z + baseLift * armScale
+                };
+                desiredLookAt = SDK::FVector{ focusPt.X, focusPt.Y, focusPt.Z - 55.0 };
+                desiredFov = 74.0;
+                posOmega = 5.0;
+                rotOmega = 5.8;
+                break;
+            }
+
+            case ETrackObstacleKind::TunnelInterior:
+            {
+                // Tight, low-pitch axial spring chase directly inside the opaque tunnel bore.
+                const double safeCeil = (g_CineCam.lastObstacleInfo.bHasOpaqueCeiling && g_CineCam.lastObstacleInfo.ceilingDist > 45.0f)
+                    ? static_cast<double>(g_CineCam.lastObstacleInfo.ceilingDist)
+                    : 220.0;
+                const double liftZ = std::clamp(safeCeil * 0.44, 42.0, 115.0);
+                const double maxArm = std::clamp(290.0 * static_cast<double>(customDistMult), 175.0, 420.0);
+                const double arm = maxArm * static_cast<double>(g_CineCam.springDynamicArmScale);
+
+                desiredCamPos = SDK::FVector{
+                    leaderLoc.X - fwdX * arm,
+                    leaderLoc.Y - fwdY * arm,
+                    leaderLoc.Z + liftZ
+                };
+                desiredLookAt = SDK::FVector{
+                    leaderLoc.X + fwdX * 140.0,
+                    leaderLoc.Y + fwdY * 140.0,
+                    leaderLoc.Z + 18.0
+                };
+                desiredFov = 82.0;
+                posOmega = 7.2;
+                rotOmega = 7.0;
+                break;
+            }
+
+            case ETrackObstacleKind::TunnelExit:
+            {
+                // Exit-portal shot waiting just outside the opaque tunnel mouth with a smooth dolly-arc sway.
+                const SDK::FVector exitPt = g_CineCam.bHasSpringTunnelExit ? g_CineCam.springTunnelExitPos : leaderLoc;
+                const double exitBackDist = std::clamp(560.0 * static_cast<double>(customDistMult), 360.0, 900.0);
+                const double lateralFrac = 0.28 + 0.18 * std::sin(static_cast<double>(g_CineCam.springOrbitPhaseSec) * 0.85) *
+                    static_cast<double>(g_CineCam.springOrbitDirection);
+                desiredCamPos = SDK::FVector{
+                    exitPt.X + fwdX * exitBackDist + (-fwdY) * (exitBackDist * lateralFrac),
+                    exitPt.Y + fwdY * exitBackDist + (fwdX) * (exitBackDist * lateralFrac),
+                    exitPt.Z + 260.0 + 45.0 * std::cos(static_cast<double>(g_CineCam.springOrbitPhaseSec) * 0.65)
+                };
+                desiredLookAt = SDK::FVector{ exitPt.X, exitPt.Y, exitPt.Z + 15.0 };
+                desiredFov = 70.0;
+                posOmega = 4.4;
+                rotOmega = 5.5;
+                break;
+            }
+
+            case ETrackObstacleKind::DynamicOrbit:
+            {
+                // Live sweeping high-crane / drone orbital arc around the leader & pack!
+                const double orbitRate = static_cast<double>(g_CineCam.springOrbitDirection) *
+                    static_cast<double>(g_CineCam.springOrbitSpeedDegPerSec);
+                g_CineCam.springOrbitYawDeg = static_cast<float>(
+                    NormalizeAngleDeg(static_cast<double>(g_CineCam.springOrbitYawDeg) + static_cast<double>(dt) * orbitRate));
+
+                const double orbitDist = std::clamp(1380.0 * static_cast<double>(customDistMult), 780.0, 2400.0) *
+                    static_cast<double>(g_CineCam.springDynamicArmScale);
+                const SDK::FVector pivot{ focusPt.X, focusPt.Y, focusPt.Z + kCameraTargetOffsetZ };
+
+                desiredCamPos = ComputeSpringArmCameraPos(
+                    pivot,
+                    g_CineCam.springOrbitPitchCurrent,
+                    g_CineCam.springOrbitYawDeg,
+                    (std::max)(420.0f, static_cast<float>(orbitDist)),
+                    kCameraSocketOffsetZ);
+                desiredLookAt = SDK::FVector{
+                    focusPt.X + fwdX * 110.0,
+                    focusPt.Y + fwdY * 110.0,
+                    focusPt.Z + 12.0
+                };
+                desiredFov = 74.0 + 4.0 * std::sin(static_cast<double>(g_CineCam.springOrbitPhaseSec) * 0.45);
+                posOmega = 4.2;
+                rotOmega = 5.2;
+                break;
+            }
+
+            case ETrackObstacleKind::BlockedSpring:
+            default:
+            {
+                // General opaque occlusion escape: glides smoothly toward the cached clear vantage
+                // with gentle continuous rotational sway (zero per-frame raycasts, zero discrete jumping).
+                const SDK::FVector pivot{ focusPt.X, focusPt.Y, focusPt.Z + kCameraTargetOffsetZ };
+                const double swayDeg = std::sin(static_cast<double>(g_CineCam.springOrbitPhaseSec) * 0.60) * 14.0 *
+                    static_cast<double>(g_CineCam.springOrbitDirection);
+                const float baseYaw = g_CineCam.bHasSpringBlockedTarget
+                    ? g_CineCam.springBlockedTargetYaw
+                    : static_cast<float>(g_CineCam.springYaw);
+                const float basePitch = g_CineCam.bHasSpringBlockedTarget
+                    ? g_CineCam.springBlockedTargetPitch
+                    : -50.0f;
+                const float baseScale = g_CineCam.bHasSpringBlockedTarget
+                    ? g_CineCam.springBlockedTargetScale
+                    : 1.0f;
+                const float desiredDist = std::clamp(1080.0f * customDistMult, 460.0f, 1950.0f);
+                const float armLen = (std::max)(260.0f, desiredDist * baseScale);
+                const float targetYawWithSway = static_cast<float>(NormalizeAngleDeg(static_cast<double>(baseYaw) + swayDeg));
+
+                desiredCamPos = ComputeSpringArmCameraPos(pivot, basePitch, targetYawWithSway, armLen, kCameraSocketOffsetZ);
+                desiredLookAt = SDK::FVector{ focusPt.X, focusPt.Y, focusPt.Z + 18.0 };
+                desiredFov = 74.0;
+                posOmega = 4.6;
+                rotOmega = 5.4;
+                break;
+            }
+            }
+
+            // Integrate critically-damped 2nd-order position spring (zero snapping, zero overshoot, zero collision snag).
+            const double dtD = static_cast<double>(dt);
+            StepCriticallyDampedScalar(g_CineCam.springPos.X, g_CineCam.springVel.X, desiredCamPos.X, posOmega, dtD);
+            StepCriticallyDampedScalar(g_CineCam.springPos.Y, g_CineCam.springVel.Y, desiredCamPos.Y, posOmega, dtD);
+            StepCriticallyDampedScalar(g_CineCam.springPos.Z, g_CineCam.springVel.Z, desiredCamPos.Z, posOmega, dtD);
+
+            // Compute desired look-at rotation from the live spring position toward the focus target.
+            const double lookDx = desiredLookAt.X - g_CineCam.springPos.X;
+            const double lookDy = desiredLookAt.Y - g_CineCam.springPos.Y;
+            const double lookDz = desiredLookAt.Z - g_CineCam.springPos.Z;
+            const double lookHoriz = std::sqrt(lookDx * lookDx + lookDy * lookDy);
+            double targetYaw = g_CineCam.springYaw;
+            double targetPitch = g_CineCam.springPitch;
+            if (std::isfinite(lookHoriz) && lookHoriz > 2.0)
+            {
+                targetYaw = NormalizeAngleDeg(std::atan2(lookDy, lookDx) * kRadToDeg);
+                targetPitch = std::clamp(std::atan2(lookDz, lookHoriz) * kRadToDeg, -86.0, 20.0);
+            }
+            else if (std::isfinite(lookDz))
+            {
+                targetPitch = (lookDz < 0.0) ? -85.0 : 15.0;
+            }
+
+            StepCriticallyDampedAngleDeg(g_CineCam.springYaw, g_CineCam.springYawVel, targetYaw, rotOmega, dtD);
+            StepCriticallyDampedScalar(g_CineCam.springPitch, g_CineCam.springPitchVel, targetPitch, rotOmega, dtD);
+            g_CineCam.springPitch = std::clamp(g_CineCam.springPitch, -86.0, 20.0);
+            StepCriticallyDampedScalar(g_CineCam.springFov, g_CineCam.springFovVel, desiredFov, 4.0, dtD);
+            g_CineCam.springFov = std::clamp(g_CineCam.springFov, 50.0, 98.0);
+
+            SDK::FRotator springRot{ g_CineCam.springPitch, g_CineCam.springYaw, 0.0 };
+            ApplyDirectorCameraPose(director, g_CineCam.springPos, springRot, static_cast<float>(g_CineCam.springFov));
+        }
+
+        void StepDirectorSpringFromFastTick()
+        {
+            if (!g_CineCam.bActive || !g_CineCam.bUsingNativeDirector || !g_CineCam.bDirectorSpringActive)
+            {
+                GameThreadHook::SetFastCameraTickActive(false);
+                return;
+            }
+
+            SDK::ARaceAutoCameraDirector* director = g_CineCam.lastDirector.GetIfValid();
+            SDK::AMarble* leader = g_CineCam.springTargetMarble.GetIfValid();
+            if (!MemoryHelpers::IsValidLiveUObject(director) || !MemoryHelpers::IsValidLiveUObject(leader))
+                return;
+
+            const auto now = std::chrono::steady_clock::now();
+            float dt = 0.008f;
+            if (g_CineCam.springLastStepTime != std::chrono::steady_clock::time_point{})
+            {
+                dt = std::chrono::duration<float>(now - g_CineCam.springLastStepTime).count();
+            }
+            if (dt < 0.0015f)
+                return;
+
+            g_CineCam.springLastStepTime = now;
+            dt = std::clamp(dt, 0.0015f, 0.05f);
+            ComputeAndStepDirectorSpringCamera(director, leader, g_CineCam.springCustomDistMult, dt);
+        }
+
         void SeedChaseFromMarbleOrController(SDK::APlayerController* pc, SDK::AMarble* marble)
         {
             SDK::FRotator seedRot = pc->GetControlRotation();
@@ -1105,26 +3301,45 @@ namespace Mode_Race
             SDK::APlayerController* pc,
             SDK::AMarble* targetMarble,
             float blendTime,
-            const char* reason)
+            const char* reason,
+            bool bShowPlayerCard = true)
         {
             if (!MemoryHelpers::IsValidLiveUObject(pc) || !MemoryHelpers::IsValidLiveUObject(targetMarble))
                 return false;
 
             const float clampedBlend = std::clamp(blendTime, 0.0f, 3.0f);
-            SDK::UMOSGameplayStatics::SetViewTarget_Marble(
-                pc,
-                targetMarble,
-                clampedBlend,
-                SDK::EViewTargetBlendFunction::VTBlend_Cubic,
-                2.0f,
-                false);
+            const bool bSamePlayerAlreadyFocused =
+                !g_CineCam.bSuppressPlayerCard &&
+                (g_CineCam.followedMarble.GetIfValid() == targetMarble) &&
+                (pc->GetViewTarget() == static_cast<SDK::AActor*>(targetMarble));
 
-            if (pc->GetViewTarget() != targetMarble)
+            if (!bSamePlayerAlreadyFocused || !bShowPlayerCard)
             {
-                if (SDK::AMarbleRacePlayerController* racePC = AsMarbleRacePlayerController(pc))
+                SDK::UMOSGameplayStatics::SetViewTarget_Marble(
+                    pc,
+                    targetMarble,
+                    clampedBlend,
+                    SDK::EViewTargetBlendFunction::VTBlend_Cubic,
+                    2.0f,
+                    false);
+
+                if (pc->GetViewTarget() != targetMarble)
                 {
-                    racePC->SetViewTarget_Marble(targetMarble);
+                    if (SDK::AMarbleRacePlayerController* racePC = AsMarbleRacePlayerController(pc))
+                    {
+                        racePC->SetViewTarget_Marble(targetMarble);
+                    }
                 }
+            }
+
+            if (bShowPlayerCard)
+            {
+                g_CineCam.bSuppressPlayerCard = false;
+            }
+            else
+            {
+                g_CineCam.bSuppressPlayerCard = true;
+                HideRacePlayerCard();
             }
 
             const auto now = std::chrono::steady_clock::now();
@@ -1134,6 +3349,10 @@ namespace Mode_Race
             g_CineCam.occlusionDistanceScale = 1.0f;
             g_CineCam.lastOcclusionCheckTime = {};
             g_CineCam.occlusionHoldUntil = {};
+            g_CineCam.chaseBlockedSince = {};
+            g_CineCam.chaseClearSince = {};
+            g_CineCam.currentBoomLagSpeed = 6.5f;
+            g_CineCam.currentBoomRotLagSpeed = 5.0f;
             g_CineCam.blendFinishTime = now + std::chrono::milliseconds(static_cast<int>(clampedBlend * 1000.0f) + 120);
             g_CineCam.reacquireFailures = 0;
 
@@ -1147,17 +3366,187 @@ namespace Mode_Race
                 reason ? reason : "switch");
             return true;
         }
+
+        std::string BuildMarbleFocusSummary(
+            const std::string& prefix,
+            const std::string& displayName,
+            SDK::AMarble* targetMarble,
+            SDK::AMarbleRaceGameMode* gameMode,
+            SDK::AMarbleRaceGameState* gameState,
+            SDK::AFinishLine* finishLine)
+        {
+            SDK::FVector finishPos{};
+            const bool bHasFinishPos = MemoryHelpers::IsValidLiveUObject(finishLine);
+            if (bHasFinishPos)
+            {
+                finishPos = finishLine->K2_GetActorLocation();
+            }
+
+            std::string resolvedName = displayName;
+            if (resolvedName.empty() && MemoryHelpers::IsValidLiveUObject(targetMarble))
+            {
+                resolvedName = ExtractMarbleNameUtf8(targetMarble);
+            }
+            if (resolvedName.empty())
+            {
+                resolvedName = GetSpectatedPlayerName();
+            }
+            if (resolvedName.empty())
+            {
+                return prefix + "a player.";
+            }
+
+            LiveRacerInfo info{};
+            SDK::FVector pos{};
+            if (MemoryHelpers::IsValidLiveUObject(targetMarble))
+            {
+                PopulateRacerActorData(targetMarble, finishPos, bHasFinishPos, info, pos);
+            }
+
+            std::string summary = prefix + resolvedName;
+            std::vector<std::string> details;
+            if (info.bIsLapsMarble && info.Lap > 0)
+            {
+                if (MemoryHelpers::IsValidLiveUObject(gameMode) &&
+                    gameMode->IsA(SDK::AMarbleLapsRaceGameMode::StaticClass()))
+                {
+                    const int reqLaps = static_cast<SDK::AMarbleLapsRaceGameMode*>(gameMode)->RequiredLaps;
+                    if (reqLaps > 0)
+                        details.push_back("Lap " + std::to_string(info.Lap) + "/" + std::to_string(reqLaps));
+                    else
+                        details.push_back("Lap " + std::to_string(info.Lap));
+                }
+                else
+                {
+                    details.push_back("Lap " + std::to_string(info.Lap));
+                }
+            }
+            if (info.SpeedMetersPerSec >= 0.0f)
+            {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%.1f m/s", info.SpeedMetersPerSec);
+                details.push_back(buf);
+            }
+            if (!info.bIsLapsMarble && info.DistanceToFinishMeters >= 0.0f)
+            {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%.0fm to finish", info.DistanceToFinishMeters);
+                details.push_back(buf);
+            }
+            if (MemoryHelpers::IsValidLiveUObject(targetMarble) &&
+                IsMarbleFinished(targetMarble, gameMode, gameState, finishLine))
+            {
+                details.push_back("finished");
+            }
+
+            if (!details.empty())
+            {
+                summary += " (";
+                for (size_t i = 0; i < details.size(); ++i)
+                {
+                    if (i > 0) summary += ", ";
+                    summary += details[i];
+                }
+                summary += ")";
+            }
+            summary += ".";
+            return summary;
+        }
+
+        SDK::AMarble* FindActiveMarbleByNameCaseInsensitive(
+            SDK::AMarbleRaceGameMode* gameMode,
+            SDK::AMarbleRaceGameState* gameState,
+            SDK::AFinishLine* finishLine,
+            const std::string& rawQuery,
+            bool* outFoundDeadOrInactive)
+        {
+            if (outFoundDeadOrInactive)
+                *outFoundDeadOrInactive = false;
+
+            std::string query = TrimAsciiWhitespace(rawQuery);
+            if (!query.empty() && query[0] == '@')
+            {
+                query = TrimAsciiWhitespace(query.substr(1));
+            }
+            if (query.empty())
+                return nullptr;
+
+            // 1. Try the native GameMode lookup first.
+            if (SDK::AMarble* direct = FindMarbleByNameSafe(gameMode, query))
+            {
+                if (!IsMarbleDeadOrInvalid(direct))
+                    return direct;
+                if (outFoundDeadOrInactive)
+                    *outFoundDeadOrInactive = true;
+            }
+
+            // 2. Fall back to case-insensitive scan across all live non-ghost marbles (checks username, displayname, PlayerState name).
+            SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
+            if (!marbleClass || !SDK::UObject::GObjects)
+                return nullptr;
+
+            SDK::AMarble* finishedFallback = nullptr;
+            const int objCount = SDK::UObject::GObjects->Num();
+            for (int i = objCount - 1; i >= 0; --i)
+            {
+                if (i >= SDK::UObject::GObjects->Num())
+                    break;
+
+                SDK::UObject* obj = SDK::UObject::GObjects->GetByIndex(i);
+                if (!MemoryHelpers::IsValidLiveUObject(obj) || !obj->IsA(marbleClass))
+                    continue;
+
+                auto* marble = static_cast<SDK::AMarble*>(obj);
+                if (IsGhostMarble(marble))
+                    continue;
+
+                std::vector<std::string> variants;
+                CollectMarbleNameVariants(marble, variants);
+                bool bMatched = false;
+                for (const auto& variant : variants)
+                {
+                    if (EqualsIgnoreCase(variant, query))
+                    {
+                        bMatched = true;
+                        break;
+                    }
+                }
+                if (!bMatched)
+                    continue;
+
+                if (IsMarbleDeadOrInvalid(marble))
+                {
+                    if (outFoundDeadOrInactive)
+                        *outFoundDeadOrInactive = true;
+                    continue;
+                }
+
+                if (!IsMarbleFinished(marble, gameMode, gameState, finishLine))
+                {
+                    return marble;
+                }
+                if (!finishedFallback)
+                {
+                    finishedFallback = marble;
+                }
+            }
+
+            return finishedFallback;
+        }
     }
 
     void ResetCinematicCameraState()
     {
+        GameThreadHook::SetFastCameraTickActive(false);
         StopNativeDirector(GetLocalPlayerController());
         RestoreBoomOnLastMarble();
         if (g_CineCam.bAppliedCinePreset)
         {
             ApplyCineLookPresetSafe(SDK::ECineCameraLookPreset::Off, false);
         }
+        const bool bKeepFastCallback = g_CineCam.bFastCameraCallbackRegistered;
         g_CineCam = CinematicCameraState{};
+        g_CineCam.bFastCameraCallbackRegistered = bKeepFastCallback;
     }
 
     bool FocusMarbleAtPositionSmooth(int position, float blendTime)
@@ -1188,6 +3577,165 @@ namespace Mode_Race
         return SwitchToMarbleSmooth(playerController, targetMarble, blendTime, "position focus");
     }
 
+    bool FocusRandomMarbleSmooth(float blendTime, std::string* outSummary)
+    {
+        if (outSummary)
+            outSummary->clear();
+
+        SDK::APlayerController* playerController = GetLocalPlayerController();
+        SDK::AMarbleRaceGameMode* gameMode = GetMarbleGameMode();
+        if (!MemoryHelpers::IsValidLiveUObject(playerController) || !MemoryHelpers::IsValidLiveUObject(gameMode))
+        {
+            if (outSummary)
+                *outSummary = "Could not find an active race to focus a random player.";
+            return false;
+        }
+
+        SDK::AMarbleRaceGameState* gameState = GetActiveRaceGameState(gameMode);
+        SDK::AFinishLine* finishLine = GetFinishLineActor(gameMode, gameState);
+
+        SDK::AMarble* currentMarble = nullptr;
+        SDK::AActor* viewTarget = playerController->GetViewTarget();
+        SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
+        if (MemoryHelpers::IsValidLiveUObject(viewTarget) && marbleClass && viewTarget->IsA(marbleClass))
+        {
+            currentMarble = static_cast<SDK::AMarble*>(viewTarget);
+        }
+
+        // Prefer switching to a different random alive unfinished player when multiple racers are active.
+        SDK::AMarble* targetMarble = PickRandomAliveMarble(gameMode, gameState, finishLine, currentMarble);
+        if (!targetMarble && currentMarble)
+        {
+            targetMarble = PickRandomAliveMarble(gameMode, gameState, finishLine, nullptr);
+        }
+        if (!targetMarble)
+        {
+            SDK::AMarble* pos1 = gameMode->FindMarbleAtPosition(1);
+            if (MemoryHelpers::IsValidLiveUObject(pos1) && !IsMarbleDeadOrInvalid(pos1))
+            {
+                targetMarble = pos1;
+            }
+        }
+
+        if (!MemoryHelpers::IsValidLiveUObject(targetMarble))
+        {
+            if (outSummary)
+                *outSummary = "Could not find any active players to focus right now.";
+            return false;
+        }
+
+        if (g_CineCam.bUsingNativeDirector)
+        {
+            StopNativeDirector(playerController);
+            g_CineCam.bUsingNativeDirector = false;
+        }
+        g_CineCam.bDirectorRecoveryToChase = false;
+
+        if (!SwitchToMarbleSmooth(playerController, targetMarble, blendTime, "random player focus", true))
+        {
+            if (outSummary)
+                *outSummary = "Failed to switch the camera to a random player.";
+            return false;
+        }
+
+        if (outSummary)
+        {
+            const std::string targetName = ExtractMarbleNameUtf8(targetMarble);
+            *outSummary = BuildMarbleFocusSummary(
+                "Now focusing random player: ",
+                targetName,
+                targetMarble,
+                gameMode,
+                gameState,
+                finishLine);
+        }
+        return true;
+    }
+
+    bool FocusMarbleByNameSmooth(const std::string& playerName, float blendTime, std::string* outSummary)
+    {
+        if (outSummary)
+            outSummary->clear();
+
+        std::string trimmedQuery = TrimAsciiWhitespace(playerName);
+        if (!trimmedQuery.empty() && trimmedQuery[0] == '@')
+        {
+            trimmedQuery = TrimAsciiWhitespace(trimmedQuery.substr(1));
+        }
+        if (trimmedQuery.empty())
+        {
+            if (outSummary)
+                *outSummary = "Please provide a non-empty player username.";
+            return false;
+        }
+
+        SDK::APlayerController* playerController = GetLocalPlayerController();
+        SDK::AMarbleRaceGameMode* gameMode = GetMarbleGameMode();
+        if (!MemoryHelpers::IsValidLiveUObject(playerController) || !MemoryHelpers::IsValidLiveUObject(gameMode))
+        {
+            if (outSummary)
+                *outSummary = "Could not find an active race to focus that player.";
+            return false;
+        }
+
+        SDK::AMarbleRaceGameState* gameState = GetActiveRaceGameState(gameMode);
+        SDK::AFinishLine* finishLine = GetFinishLineActor(gameMode, gameState);
+
+        bool bFoundInactive = false;
+        SDK::AMarble* targetMarble = FindActiveMarbleByNameCaseInsensitive(
+            gameMode,
+            gameState,
+            finishLine,
+            trimmedQuery,
+            &bFoundInactive);
+
+        if (!MemoryHelpers::IsValidLiveUObject(targetMarble))
+        {
+            if (outSummary)
+            {
+                if (bFoundInactive)
+                {
+                    *outSummary = "Player '" + trimmedQuery + "' has been eliminated or is no longer active in the race.";
+                }
+                else
+                {
+                    *outSummary = "Could not find an active player named '" + trimmedQuery + "' in the race.";
+                }
+            }
+            return false;
+        }
+
+        if (g_CineCam.bUsingNativeDirector)
+        {
+            StopNativeDirector(playerController);
+            g_CineCam.bUsingNativeDirector = false;
+        }
+        g_CineCam.bDirectorRecoveryToChase = false;
+
+        if (!SwitchToMarbleSmooth(playerController, targetMarble, blendTime, "player focus", true))
+        {
+            if (outSummary)
+                *outSummary = "Failed to switch the camera to '" + trimmedQuery + "'.";
+            return false;
+        }
+
+        if (outSummary)
+        {
+            std::string targetName = ExtractMarbleNameUtf8(targetMarble);
+            if (targetName.empty())
+                targetName = trimmedQuery;
+
+            *outSummary = BuildMarbleFocusSummary(
+                "Now focusing ",
+                targetName,
+                targetMarble,
+                gameMode,
+                gameState,
+                finishLine);
+        }
+        return true;
+    }
+
     bool SetCinematicCameraEnabled(bool bEnable, std::string* outTargetName)
     {
         if (outTargetName)
@@ -1213,6 +3761,7 @@ namespace Mode_Race
             g_CineCam.bActive = false;
             g_CineCam.bUsingNativeDirector = false;
             g_CineCam.bDirectorRecoveryToChase = false;
+            g_CineCam.bSuppressPlayerCard = false;
             g_CineCam.bAppliedCinePreset = false;
             g_CineCam.bOcclusionOverrideActive = false;
             g_CineCam.lastLoggedShot = -1;
@@ -1309,6 +3858,7 @@ namespace Mode_Race
         g_CineCam.bActive = true;
         g_CineCam.bUsingNativeDirector = false;
         g_CineCam.bDirectorRecoveryToChase = false;
+        g_CineCam.bSuppressPlayerCard = false;
         g_CineCam.bAppliedCinePreset = true;
         g_CineCam.bOcclusionOverrideActive = false;
         g_CineCam.occlusionDistanceScale = 1.0f;
@@ -1399,165 +3949,419 @@ namespace Mode_Race
 
                 if (director)
                 {
-                    ConfigureDirectorSettings(director, customDistMult);
+                    ConfigureDirectorSettings(director, customDistMult, g_CineCam.activeDirectorStyle);
 
-                    const auto shot = director->GetActiveShot();
-                    const int shotInt = static_cast<int>(shot);
-                    if (shotInt != g_CineCam.lastLoggedShot)
-                    {
-                        g_CineCam.lastLoggedShot = shotInt;
-                        Logger::Printf("[Camera] Director shot -> %s\n", AutoCameraShotTypeToString(shot));
-                    }
-
-                    // Periodic watchdog: detect blocked views (e.g. sudden drops) or lingering on finished racers.
+                    // 1. Periodic watchdog, obstacle scanner (opaque Funnel/Hopper, Plinko, Tunnel), and cinematic style controller.
                     if (g_CineCam.directorWatchdogLastCheck == std::chrono::steady_clock::time_point{} ||
-                        (now - g_CineCam.directorWatchdogLastCheck) >= std::chrono::milliseconds(120))
+                        (now - g_CineCam.directorWatchdogLastCheck) >= std::chrono::milliseconds(150))
                     {
                         g_CineCam.directorWatchdogLastCheck = now;
 
                         std::vector<SDK::AMarble*> aliveMarbles = CollectAliveUnfinishedMarbles(gameMode, gameState, finishLine, nullptr);
 
-                        // A. Don't linger on Finish/FinishOverview while alive racers are still racing.
-                        const bool bIsFinishShot =
-                            (shot == SDK::ERaceAutoCameraShotType::Finish ||
-                             shot == SDK::ERaceAutoCameraShotType::FinishOverview);
-                        if (bIsFinishShot && !aliveMarbles.empty())
+                        SDK::AMarble* primaryMarble = nullptr;
+                        if (!aliveMarbles.empty())
                         {
-                            if (g_CineCam.directorFinishShotSince == std::chrono::steady_clock::time_point{})
+                            if (MemoryHelpers::IsValidLiveUObject(gameMode))
                             {
-                                g_CineCam.directorFinishShotSince = now;
-                            }
-                            const auto finishElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                now - g_CineCam.directorFinishShotSince).count();
-
-                            if (finishElapsedMs >= 4200)
-                            {
-                                Logger::Printf("[Camera] Director stayed on %s with %zu alive player(s); switching to a random alive player.\n",
-                                    AutoCameraShotTypeToString(shot), aliveMarbles.size());
-                                StopNativeDirector(playerController);
-                                g_CineCam.bUsingNativeDirector = false;
-                                g_CineCam.bDirectorRecoveryToChase = true;
-                                g_CineCam.directorRecoveryResumeAt = now + std::chrono::seconds(5);
-                                if (SDK::AMarble* nextAlive = PickRandomAliveMarble(gameMode, gameState, finishLine, nullptr))
+                                SDK::AMarble* pos1 = gameMode->FindMarbleAtPosition(1);
+                                if (MemoryHelpers::IsValidLiveUObject(pos1))
                                 {
-                                    SwitchToMarbleSmooth(playerController, nextAlive, 0.75f, "player finished");
-                                }
-                                return;
-                            }
-                            else if (finishElapsedMs >= 2200 &&
-                                (g_CineCam.directorLastReplanTime == std::chrono::steady_clock::time_point{} ||
-                                 (now - g_CineCam.directorLastReplanTime) >= std::chrono::milliseconds(1200)))
-                            {
-                                g_CineCam.directorLastReplanTime = now;
-                                director->ForceReplan();
-                                Logger::Printf("[Camera] Director lingering on %s with alive players racing; forcing replan.\n",
-                                    AutoCameraShotTypeToString(shot));
-                            }
-                        }
-                        else
-                        {
-                            g_CineCam.directorFinishShotSince = {};
-                        }
-
-                        // B. Sightline check from live director camera to the nearest alive marbles.
-                        SDK::FVector dirCamLoc{};
-                        bool bHasDirCamLoc = false;
-                        SDK::UCameraComponent* dirCamComp = director->GetDirectorCameraComponent();
-                        if (MemoryHelpers::IsValidLiveUObject(dirCamComp))
-                        {
-                            dirCamLoc = dirCamComp->K2_GetComponentLocation();
-                            bHasDirCamLoc = std::isfinite(dirCamLoc.X) && std::isfinite(dirCamLoc.Y) && std::isfinite(dirCamLoc.Z);
-                        }
-                        else if (MemoryHelpers::IsValidLiveUObject(playerController->PlayerCameraManager))
-                        {
-                            dirCamLoc = playerController->PlayerCameraManager->GetCameraLocation();
-                            bHasDirCamLoc = std::isfinite(dirCamLoc.X) && std::isfinite(dirCamLoc.Y) && std::isfinite(dirCamLoc.Z);
-                        }
-
-                        if (bHasDirCamLoc && !aliveMarbles.empty())
-                        {
-                            // Select up to 3 alive marbles closest to the director camera.
-                            SDK::AMarble* closestMarbles[3] = { nullptr, nullptr, nullptr };
-                            double closestDistSq[3] = { 1e30, 1e30, 1e30 };
-                            for (SDK::AMarble* m : aliveMarbles)
-                            {
-                                const SDK::FVector mLoc = GetMarbleWorldLocationSafe(m);
-                                if (!std::isfinite(mLoc.X) || !std::isfinite(mLoc.Y) || !std::isfinite(mLoc.Z))
-                                    continue;
-                                const double dx = mLoc.X - dirCamLoc.X;
-                                const double dy = mLoc.Y - dirCamLoc.Y;
-                                const double dz = mLoc.Z - dirCamLoc.Z;
-                                const double dSq = dx * dx + dy * dy + dz * dz;
-                                for (int k = 0; k < 3; ++k)
-                                {
-                                    if (dSq < closestDistSq[k])
+                                    for (SDK::AMarble* cand : aliveMarbles)
                                     {
-                                        for (int sIdx = 2; sIdx > k; --sIdx)
+                                        if (cand == pos1)
                                         {
-                                            closestDistSq[sIdx] = closestDistSq[sIdx - 1];
-                                            closestMarbles[sIdx] = closestMarbles[sIdx - 1];
+                                            primaryMarble = pos1;
+                                            break;
                                         }
-                                        closestDistSq[k] = dSq;
-                                        closestMarbles[k] = m;
-                                        break;
                                     }
                                 }
                             }
-
-                            bool bAnyVisible = false;
-                            int tested = 0;
-                            for (int k = 0; k < 3; ++k)
+                            if (!primaryMarble)
                             {
-                                if (!closestMarbles[k])
-                                    continue;
-                                tested++;
-                                const SDK::FVector mLoc = GetMarbleWorldLocationSafe(closestMarbles[k]);
-                                if (ProbeCameraSightline(closestMarbles[k], mLoc, dirCamLoc, nullptr))
-                                {
-                                    bAnyVisible = true;
-                                    break;
-                                }
+                                primaryMarble = aliveMarbles[0];
                             }
+                        }
 
-                            if (tested > 0 && !bAnyVisible)
+                        const DirectorSceneMetrics metrics = !aliveMarbles.empty()
+                            ? ComputeDirectorSceneMetrics(aliveMarbles, gameMode, finishLine, now)
+                            : DirectorSceneMetrics{};
+
+                        // A. Transparent-aware opaque obstacle detection (Funnel/Hopper, Plinko, Tunnel).
+                        //    Transparent glass/translucent elements are ignored automatically so no recovery triggers for them.
+                        LocalObstacleInfo obstacle{};
+                        if (primaryMarble)
+                        {
+                            obstacle = DetectLocalObstacle(primaryMarble, aliveMarbles, metrics);
+                            g_CineCam.lastObstacleInfo = obstacle;
+                        }
+
+                        if (obstacle.kind != ETrackObstacleKind::None)
+                        {
+                            g_CineCam.directorSpringClearSince = {};
+                            if (g_CineCam.bDirectorSpringActive)
                             {
-                                if (g_CineCam.directorBlockedSince == std::chrono::steady_clock::time_point{})
+                                // Allow seamless switching between obstacle modes (e.g. TunnelInterior -> TunnelExit -> FunnelHopper).
+                                if (g_CineCam.activeObstacleKind != obstacle.kind)
                                 {
-                                    g_CineCam.directorBlockedSince = now;
-                                }
-                                const auto blockedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    now - g_CineCam.directorBlockedSince).count();
-
-                                if (blockedMs >= 1400)
-                                {
-                                    Logger::Printf("[Camera] Director view stayed blocked for %lldms (shot=%s); switching to unblocked chase camera temporarily.\n",
-                                        static_cast<long long>(blockedMs),
-                                        AutoCameraShotTypeToString(shot));
-                                    StopNativeDirector(playerController);
-                                    g_CineCam.bUsingNativeDirector = false;
-                                    g_CineCam.bDirectorRecoveryToChase = true;
-                                    g_CineCam.directorRecoveryResumeAt = now + std::chrono::seconds(6);
-                                    SDK::AMarble* target = closestMarbles[0] ? closestMarbles[0] : PickRandomAliveMarble(gameMode, gameState, finishLine, nullptr);
-                                    if (target)
-                                    {
-                                        SwitchToMarbleSmooth(playerController, target, 0.55f, "director occlusion recovery");
-                                    }
-                                    return;
-                                }
-                                else if (blockedMs >= 350 &&
-                                    (g_CineCam.directorLastReplanTime == std::chrono::steady_clock::time_point{} ||
-                                     (now - g_CineCam.directorLastReplanTime) >= std::chrono::milliseconds(900)))
-                                {
-                                    g_CineCam.directorLastReplanTime = now;
-                                    director->ForceReplan();
-                                    Logger::Printf("[Camera] Director view blocked (shot=%s); forcing replan.\n",
-                                        AutoCameraShotTypeToString(shot));
+                                    EnterDirectorSpringOverride(director, playerController, primaryMarble, obstacle.kind, customDistMult, now, obstacle.debugTag.c_str());
                                 }
                             }
                             else
                             {
-                                g_CineCam.directorBlockedSince = {};
+                                const bool bInReentryCooldown =
+                                    (g_CineCam.lastExitedObstacleKind == obstacle.kind) &&
+                                    (g_CineCam.springLastExitTime != std::chrono::steady_clock::time_point{}) &&
+                                    ((now - g_CineCam.springLastExitTime) < std::chrono::milliseconds(1500));
+                                const bool bAlreadyOccluded = (g_CineCam.directorBlockedSince != std::chrono::steady_clock::time_point{});
+
+                                if (!bInReentryCooldown || bAlreadyOccluded)
+                                {
+                                    if (g_CineCam.pendingObstacleKind == obstacle.kind)
+                                    {
+                                        g_CineCam.pendingObstacleStreak++;
+                                    }
+                                    else
+                                    {
+                                        g_CineCam.pendingObstacleKind = obstacle.kind;
+                                        g_CineCam.pendingObstacleStreak = 1;
+                                    }
+
+                                    // Require 4 consecutive scans (~600ms) on clear track to prevent false positives,
+                                    // or 2 consecutive scans (~300ms) if the live camera view is already blocked by an opaque hit.
+                                    const int requiredStreak = bAlreadyOccluded ? 2 : 4;
+                                    if (g_CineCam.pendingObstacleStreak >= requiredStreak)
+                                    {
+                                        EnterDirectorSpringOverride(director, playerController, primaryMarble, obstacle.kind, customDistMult, now, obstacle.debugTag.c_str());
+                                    }
+                                }
                             }
+                        }
+                        else
+                        {
+                            g_CineCam.pendingObstacleKind = ETrackObstacleKind::None;
+                            g_CineCam.pendingObstacleStreak = 0;
+
+                            if (g_CineCam.bDirectorSpringActive &&
+                                g_CineCam.activeObstacleKind != ETrackObstacleKind::BlockedSpring &&
+                                g_CineCam.activeObstacleKind != ETrackObstacleKind::DynamicOrbit)
+                            {
+                                const auto springElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    now - g_CineCam.directorSpringEnteredAt).count();
+                                if (springElapsedMs >= 1800)
+                                {
+                                    if (g_CineCam.directorSpringClearSince == std::chrono::steady_clock::time_point{})
+                                    {
+                                        g_CineCam.directorSpringClearSince = now;
+                                    }
+                                    else if ((now - g_CineCam.directorSpringClearSince) >= std::chrono::milliseconds(900))
+                                    {
+                                        ExitDirectorSpringOverride(director, customDistMult, now);
+                                    }
+                                }
+                            }
+                        }
+
+                        // B. While native director is driving (not in dynamic spring override):
+                        //    handle Finish lingering, opaque-only 1000ms blocked-view detection, and high/cinematic style rotation.
+                        if (!g_CineCam.bDirectorSpringActive)
+                        {
+                            const auto shot = director->GetActiveShot();
+                            const int shotInt = static_cast<int>(shot);
+                            if (shotInt != g_CineCam.lastLoggedShot)
+                            {
+                                g_CineCam.lastLoggedShot = shotInt;
+                                Logger::Printf("[Camera] Director shot -> %s (style=%s)\n",
+                                    AutoCameraShotTypeToString(shot),
+                                    DirectorStyleToString(g_CineCam.activeDirectorStyle));
+                            }
+
+                            // B1. Don't linger on Finish/FinishOverview while alive racers are still racing.
+                            const bool bIsFinishShot =
+                                (shot == SDK::ERaceAutoCameraShotType::Finish ||
+                                 shot == SDK::ERaceAutoCameraShotType::FinishOverview);
+                            if (bIsFinishShot && !aliveMarbles.empty())
+                            {
+                                if (g_CineCam.directorFinishShotSince == std::chrono::steady_clock::time_point{})
+                                {
+                                    g_CineCam.directorFinishShotSince = now;
+                                }
+                                const auto finishElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    now - g_CineCam.directorFinishShotSince).count();
+
+                                if (finishElapsedMs >= 1800 &&
+                                    (g_CineCam.directorLastReplanTime == std::chrono::steady_clock::time_point{} ||
+                                     (now - g_CineCam.directorLastReplanTime) >= std::chrono::milliseconds(1800)))
+                                {
+                                    g_CineCam.directorLastReplanTime = now;
+                                    if (finishElapsedMs >= 3600)
+                                    {
+                                        director->PresentationSeed += 1;
+                                    }
+                                    director->ForceReplan();
+                                    Logger::Printf("[Camera] Director lingering on %s with %zu alive player(s); smoothly replanning.\n",
+                                        AutoCameraShotTypeToString(shot), aliveMarbles.size());
+                                }
+                            }
+                            else
+                            {
+                                g_CineCam.directorFinishShotSince = {};
+                            }
+
+                            // B2. Transparent-aware opaque sightline check (1000ms threshold).
+                            SDK::FVector dirCamLoc{};
+                            bool bHasDirCamLoc = false;
+                            SDK::UCameraComponent* dirCamComp = director->GetDirectorCameraComponent();
+                            if (MemoryHelpers::IsValidLiveUObject(dirCamComp))
+                            {
+                                dirCamLoc = dirCamComp->K2_GetComponentLocation();
+                                bHasDirCamLoc = std::isfinite(dirCamLoc.X) && std::isfinite(dirCamLoc.Y) && std::isfinite(dirCamLoc.Z);
+                            }
+                            else if (MemoryHelpers::IsValidLiveUObject(playerController->PlayerCameraManager))
+                            {
+                                dirCamLoc = playerController->PlayerCameraManager->GetCameraLocation();
+                                bHasDirCamLoc = std::isfinite(dirCamLoc.X) && std::isfinite(dirCamLoc.Y) && std::isfinite(dirCamLoc.Z);
+                            }
+
+                            if (bHasDirCamLoc && !aliveMarbles.empty())
+                            {
+                                SDK::AMarble* closestMarbles[3] = { nullptr, nullptr, nullptr };
+                                double closestDistSq[3] = { 1e30, 1e30, 1e30 };
+                                for (SDK::AMarble* m : aliveMarbles)
+                                {
+                                    const SDK::FVector mLoc = GetMarbleWorldLocationSafe(m);
+                                    if (!std::isfinite(mLoc.X) || !std::isfinite(mLoc.Y) || !std::isfinite(mLoc.Z))
+                                        continue;
+                                    const double dx = mLoc.X - dirCamLoc.X;
+                                    const double dy = mLoc.Y - dirCamLoc.Y;
+                                    const double dz = mLoc.Z - dirCamLoc.Z;
+                                    const double dSq = dx * dx + dy * dy + dz * dz;
+                                    for (int k = 0; k < 3; ++k)
+                                    {
+                                        if (dSq < closestDistSq[k])
+                                        {
+                                            for (int sIdx = 2; sIdx > k; --sIdx)
+                                            {
+                                                closestDistSq[sIdx] = closestDistSq[sIdx - 1];
+                                                closestMarbles[sIdx] = closestMarbles[sIdx - 1];
+                                            }
+                                            closestDistSq[k] = dSq;
+                                            closestMarbles[k] = m;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                bool bAnyVisible = false;
+                                int tested = 0;
+                                for (int k = 0; k < 3; ++k)
+                                {
+                                    if (!closestMarbles[k])
+                                        continue;
+                                    tested++;
+                                    const SDK::FVector mLoc = GetMarbleWorldLocationSafe(closestMarbles[k]);
+                                    if (ProbeCameraSightline(closestMarbles[k], mLoc, dirCamLoc, nullptr))
+                                    {
+                                        bAnyVisible = true;
+                                        break;
+                                    }
+                                }
+
+                                if (tested > 0 && !bAnyVisible)
+                                {
+                                    g_CineCam.directorClearSince = {};
+                                    if (g_CineCam.directorBlockedSince == std::chrono::steady_clock::time_point{})
+                                    {
+                                        g_CineCam.directorBlockedSince = now;
+                                    }
+                                    const auto blockedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        now - g_CineCam.directorBlockedSince).count();
+
+                                    if (blockedMs >= kDirectorBlockedReplanMs)
+                                    {
+                                        if (g_CineCam.directorBlockedReplanCount == 0 &&
+                                            (g_CineCam.directorLastReplanTime == std::chrono::steady_clock::time_point{} ||
+                                             (now - g_CineCam.directorLastReplanTime) >= std::chrono::milliseconds(kDirectorReplanCooldownMs)))
+                                        {
+                                            g_CineCam.directorLastReplanTime = now;
+                                            g_CineCam.directorBlockedReplanCount = 1;
+                                            g_CineCam.bDirectorInBlockedRecovery = true;
+                                            if (g_CineCam.activeDirectorStyle != ECinematicDirectorStyle::ClearanceRecovery)
+                                            {
+                                                g_CineCam.prevDirectorStyle = g_CineCam.activeDirectorStyle;
+                                                g_CineCam.activeDirectorStyle = ECinematicDirectorStyle::ClearanceRecovery;
+                                                g_CineCam.directorStyleChangedAt = now;
+                                            }
+                                            ConfigureDirectorSettings(director, customDistMult, ECinematicDirectorStyle::ClearanceRecovery, true);
+                                            director->PresentationSeed += 3;
+                                            director->ForceReplan();
+                                            Logger::Printf("[Camera] Director view blocked for %lldms (shot=%s); smoothly replanning (ClearanceRecovery).\n",
+                                                static_cast<long long>(blockedMs),
+                                                AutoCameraShotTypeToString(shot));
+                                        }
+                                        else if (blockedMs >= kDirectorBlockedSeedRecoveryMs)
+                                        {
+                                            // At >= 1750ms: immediately seed a verified clear vantage and smoothly hand off to dynamic spring escape.
+                                            bool bFoundFullyClear = false;
+                                            if (closestMarbles[0] &&
+                                                TrySeedUnblockedDirectorView(director, closestMarbles[0], dirCamLoc, customDistMult, bFoundFullyClear))
+                                            {
+                                                director->PresentationSeed += 5;
+                                                director->ForceReplan();
+                                                Logger::Printf("[Camera] Director view blocked for %lldms (shot=%s); seeded clear vantage & replanned.\n",
+                                                    static_cast<long long>(blockedMs),
+                                                    AutoCameraShotTypeToString(shot));
+                                            }
+                                            EnterDirectorSpringOverride(
+                                                director,
+                                                playerController,
+                                                closestMarbles[0] ? closestMarbles[0] : primaryMarble,
+                                                ETrackObstacleKind::BlockedSpring,
+                                                customDistMult,
+                                                now,
+                                                "opaque-block-escape");
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    g_CineCam.directorBlockedSince = {};
+                                    g_CineCam.directorBlockedReplanCount = 0;
+                                    if (g_CineCam.bDirectorInBlockedRecovery)
+                                    {
+                                        if (g_CineCam.directorClearSince == std::chrono::steady_clock::time_point{})
+                                        {
+                                            g_CineCam.directorClearSince = now;
+                                        }
+                                        else if ((now - g_CineCam.directorClearSince) >= std::chrono::milliseconds(1200))
+                                        {
+                                            g_CineCam.bDirectorInBlockedRecovery = false;
+                                            g_CineCam.directorClearSince = {};
+                                        }
+                                    }
+                                }
+                            }
+
+                            // B3. Dynamic cinematic style controller (includes HighCrane, SkylineAerial, TopDownOverview, CornerSweep, DuelTight, etc.)
+                            //     plus periodic live DynamicOrbit drone sweeps so camera rotation is continuously dynamic!
+                            if (!g_CineCam.bDirectorSpringActive && !aliveMarbles.empty() &&
+                                (g_CineCam.directorLastStyleEval == std::chrono::steady_clock::time_point{} ||
+                                 (now - g_CineCam.directorLastStyleEval) >= std::chrono::milliseconds(300)))
+                            {
+                                g_CineCam.directorLastStyleEval = now;
+                                const ECinematicDirectorStyle desiredStyle = SelectDirectorStyle(metrics, now);
+
+                                if (desiredStyle != g_CineCam.activeDirectorStyle)
+                                {
+                                    if (g_CineCam.activeDirectorStyle != ECinematicDirectorStyle::ClearanceRecovery &&
+                                        g_CineCam.activeDirectorStyle != ECinematicDirectorStyle::DropDive)
+                                    {
+                                        g_CineCam.prevDirectorStyle = g_CineCam.activeDirectorStyle;
+                                    }
+                                    g_CineCam.activeDirectorStyle = desiredStyle;
+                                    g_CineCam.directorStyleChangedAt = now;
+                                    g_CineCam.directorStyleSwitchesSinceOrbit++;
+                                    ConfigureDirectorSettings(director, customDistMult, desiredStyle, true);
+
+                                    // Every 3 open-track style cycles (when sky is open), weave in a smooth live DynamicOrbit sweep
+                                    // so the camera continuously rotates around the race instead of staying at one fixed heading!
+                                    const bool bOpenSkyForOrbit = !obstacle.bHasOpaqueCeiling &&
+                                        obstacle.opaqueSideHits == 0 &&
+                                        g_CineCam.elapsedSec >= 12.0f &&
+                                        desiredStyle != ECinematicDirectorStyle::ClearanceRecovery &&
+                                        desiredStyle != ECinematicDirectorStyle::DropDive &&
+                                        g_CineCam.directorStyleSwitchesSinceOrbit >= 3;
+
+                                    if (bOpenSkyForOrbit)
+                                    {
+                                        g_CineCam.directorStyleSwitchesSinceOrbit = 0;
+                                        EnterDirectorSpringOverride(
+                                            director,
+                                            playerController,
+                                            primaryMarble,
+                                            ETrackObstacleKind::DynamicOrbit,
+                                            customDistMult,
+                                            now,
+                                            "dynamic-orbital-sweep");
+                                    }
+                                    else
+                                    {
+                                        static constexpr int kSeedSteps[] = { 3, 5, 7, 11 };
+                                        const int seedStep = kSeedSteps[g_CineCam.directorSeedCycle++ % 4];
+                                        director->PresentationSeed += seedStep;
+                                        director->ForceReplan();
+
+                                        Logger::Printf("[Camera] Style -> %s (speed=%.1fm/s, turn=%.0fdeg/s, velZ=%.0f, gap=%.1fm, alive=%d)\n",
+                                            DirectorStyleToString(desiredStyle),
+                                            metrics.leaderSpeedMps,
+                                            metrics.leaderYawRateDegPerSec,
+                                            metrics.minVelZ,
+                                            metrics.leadGapMeters,
+                                            metrics.aliveCount);
+                                    }
+                                }
+                            }
+                        }
+                        else if (g_CineCam.activeObstacleKind == ETrackObstacleKind::DynamicOrbit)
+                        {
+                            // Hold the smooth live DynamicOrbit sweep for ~6.0s (or exit immediately on sudden drops/final stretch).
+                            const auto orbitElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                now - g_CineCam.directorSpringEnteredAt).count();
+                            if (orbitElapsedMs >= 6000 || metrics.bIsDropping || metrics.bIsFinalStretch)
+                            {
+                                g_CineCam.activeDirectorStyle = metrics.bIsDropping
+                                    ? ECinematicDirectorStyle::DropDive
+                                    : (metrics.bIsFinalStretch ? ECinematicDirectorStyle::FinalSprint : ECinematicDirectorStyle::HighCrane);
+                                ExitDirectorSpringOverride(director, customDistMult, now);
+                            }
+                        }
+                        else if (g_CineCam.activeObstacleKind == ETrackObstacleKind::BlockedSpring)
+                        {
+                            // In general BlockedSpring escape mode: return smoothly to Broadcast Director after >= 2.8s once open sky returns.
+                            const auto springElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                now - g_CineCam.directorSpringEnteredAt).count();
+                            if (springElapsedMs >= 2800 && !obstacle.bHasOpaqueCeiling && obstacle.opaqueSideHits <= 1)
+                            {
+                                if (g_CineCam.directorSpringClearSince == std::chrono::steady_clock::time_point{})
+                                {
+                                    g_CineCam.directorSpringClearSince = now;
+                                }
+                                else if ((now - g_CineCam.directorSpringClearSince) >= std::chrono::milliseconds(900))
+                                {
+                                    g_CineCam.activeDirectorStyle = ECinematicDirectorStyle::HighCrane;
+                                    ExitDirectorSpringOverride(director, customDistMult, now);
+                                }
+                            }
+                            else
+                            {
+                                g_CineCam.directorSpringClearSince = {};
+                            }
+                        }
+                        // C. Update sightline & target marble cache on the 150ms watchdog while in dynamic spring override
+                        //    (ensures per-frame spring stepping does ZERO raycasts and ZERO heavy UObject scans).
+                        if (g_CineCam.bDirectorSpringActive)
+                        {
+                            if (primaryMarble)
+                            {
+                                UpdateSpringSightlineCache(primaryMarble, obstacle, customDistMult, now);
+                            }
+                            else
+                            {
+                                ExitDirectorSpringOverride(director, customDistMult, now);
+                            }
+                        }
+                    }
+
+                    // 2. Fallback spring step if the high-frequency frame pacer hasn't ticked in > 12ms.
+                    if (g_CineCam.bDirectorSpringActive)
+                    {
+                        g_CineCam.springCustomDistMult = customDistMult;
+                        const bool bFastTickStale =
+                            (g_CineCam.springLastStepTime == std::chrono::steady_clock::time_point{}) ||
+                            ((now - g_CineCam.springLastStepTime) >= std::chrono::milliseconds(12));
+                        if (bFastTickStale)
+                        {
+                            StepDirectorSpringFromFastTick();
                         }
                     }
                 }
@@ -1694,10 +4498,21 @@ namespace Mode_Race
         {
             g_CineCam.followedMarble.Store(marble);
             g_CineCam.followedMarbleName = ExtractMarbleNameUtf8(marble);
+            g_CineCam.bSuppressPlayerCard = false;
+            g_CineCam.bDirectorRecoveryToChase = false;
             g_CineCam.bOcclusionOverrideActive = false;
             g_CineCam.occlusionDistanceScale = 1.0f;
             g_CineCam.lastOcclusionCheckTime = {};
+            g_CineCam.chaseBlockedSince = {};
+            g_CineCam.chaseClearSince = {};
+            g_CineCam.currentBoomLagSpeed = 6.5f;
+            g_CineCam.currentBoomRotLagSpeed = 5.0f;
             SeedChaseFromMarbleOrController(playerController, marble);
+        }
+
+        if (g_CineCam.bSuppressPlayerCard && IsPlayerCardCurrentlyVisible(GetActiveMarbleHUD()))
+        {
+            HideRacePlayerCard();
         }
 
         ApplyCinematicBoom(marble);
@@ -1795,44 +4610,70 @@ namespace Mode_Race
 
                 if (!bOverrideClear)
                 {
-                    float newYaw = g_CineCam.occlusionTargetYaw;
-                    float newPitch = g_CineCam.occlusionTargetPitch;
-                    float newScale = g_CineCam.occlusionDistanceScale;
-                    FindBestUnblockedCameraAngle(
-                        marble,
-                        marbleLoc,
-                        pivot,
-                        baseTargetDistance,
-                        chaseYaw,
-                        chasePitch,
-                        g_CineCam.currentYaw,
-                        g_CineCam.currentPitch,
-                        kCameraSocketOffsetZ,
-                        newYaw,
-                        newPitch,
-                        newScale);
-                    g_CineCam.occlusionTargetYaw = newYaw;
-                    g_CineCam.occlusionTargetPitch = newPitch;
-                    g_CineCam.occlusionDistanceScale = newScale;
-                    g_CineCam.occlusionHoldUntil = now + std::chrono::milliseconds(1100);
-                }
-                else if (!bLiveCamBlocked && now >= g_CineCam.occlusionHoldUntil)
-                {
-                    const SDK::FVector chaseCamPos = ComputeSpringArmCameraPos(
-                        pivot,
-                        chasePitch,
-                        chaseYaw,
-                        baseTargetDistance,
-                        kCameraSocketOffsetZ);
-                    if (ProbeCameraSightline(marble, marbleLoc, chaseCamPos, nullptr))
+                    g_CineCam.chaseClearSince = {};
+                    if (g_CineCam.chaseBlockedSince == std::chrono::steady_clock::time_point{})
                     {
-                        g_CineCam.bOcclusionOverrideActive = false;
-                        g_CineCam.occlusionDistanceScale = 1.0f;
+                        g_CineCam.chaseBlockedSince = now;
+                    }
+                    if ((now - g_CineCam.chaseBlockedSince) >= std::chrono::milliseconds(160))
+                    {
+                        g_CineCam.chaseBlockedSince = now;
+                        float newYaw = g_CineCam.occlusionTargetYaw;
+                        float newPitch = g_CineCam.occlusionTargetPitch;
+                        float newScale = g_CineCam.occlusionDistanceScale;
+                        FindBestUnblockedCameraAngle(
+                            marble,
+                            marbleLoc,
+                            pivot,
+                            baseTargetDistance,
+                            chaseYaw,
+                            chasePitch,
+                            g_CineCam.currentYaw,
+                            g_CineCam.currentPitch,
+                            kCameraSocketOffsetZ,
+                            newYaw,
+                            newPitch,
+                            newScale);
+                        g_CineCam.occlusionTargetYaw = newYaw;
+                        g_CineCam.occlusionTargetPitch = newPitch;
+                        g_CineCam.occlusionDistanceScale = newScale;
+                        g_CineCam.occlusionHoldUntil = now + std::chrono::milliseconds(1300);
+                    }
+                }
+                else
+                {
+                    g_CineCam.chaseBlockedSince = {};
+                    if (!bLiveCamBlocked && now >= g_CineCam.occlusionHoldUntil)
+                    {
+                        const SDK::FVector chaseCamPos = ComputeSpringArmCameraPos(
+                            pivot,
+                            chasePitch,
+                            chaseYaw,
+                            baseTargetDistance,
+                            kCameraSocketOffsetZ);
+                        if (ProbeCameraSightline(marble, marbleLoc, chaseCamPos, nullptr))
+                        {
+                            if (g_CineCam.chaseClearSince == std::chrono::steady_clock::time_point{})
+                            {
+                                g_CineCam.chaseClearSince = now;
+                            }
+                            if ((now - g_CineCam.chaseClearSince) >= std::chrono::milliseconds(350))
+                            {
+                                g_CineCam.bOcclusionOverrideActive = false;
+                                g_CineCam.occlusionDistanceScale = 1.0f;
+                                g_CineCam.chaseClearSince = {};
+                            }
+                        }
+                        else
+                        {
+                            g_CineCam.chaseClearSince = {};
+                            // Normal chase angle is still obstructed; hold our clear override angle.
+                            g_CineCam.occlusionHoldUntil = now + std::chrono::milliseconds(500);
+                        }
                     }
                     else
                     {
-                        // Normal chase angle is still obstructed; hold our clear override angle.
-                        g_CineCam.occlusionHoldUntil = now + std::chrono::milliseconds(450);
+                        g_CineCam.chaseClearSince = {};
                     }
                 }
             }
@@ -1848,77 +4689,97 @@ namespace Mode_Race
 
                 if (bLiveCamBlocked || bDesiredBlocked)
                 {
-                    float newYaw = g_CineCam.currentYaw;
-                    float newPitch = g_CineCam.currentPitch;
-                    float newScale = 1.0f;
-                    const bool bFoundFullyClear = FindBestUnblockedCameraAngle(
-                        marble,
-                        marbleLoc,
-                        pivot,
-                        baseTargetDistance,
-                        chaseYaw,
-                        chasePitch,
-                        g_CineCam.currentYaw,
-                        g_CineCam.currentPitch,
-                        kCameraSocketOffsetZ,
-                        newYaw,
-                        newPitch,
-                        newScale);
-
-                    g_CineCam.bOcclusionOverrideActive = true;
-                    g_CineCam.occlusionTargetYaw = newYaw;
-                    g_CineCam.occlusionTargetPitch = newPitch;
-                    g_CineCam.occlusionDistanceScale = newScale;
-                    g_CineCam.occlusionHoldUntil = now + std::chrono::milliseconds(1100);
-
-                    if (g_CineCam.lastOcclusionLogTime == std::chrono::steady_clock::time_point{} ||
-                        (now - g_CineCam.lastOcclusionLogTime) >= std::chrono::seconds(1))
+                    if (g_CineCam.chaseBlockedSince == std::chrono::steady_clock::time_point{})
                     {
-                        g_CineCam.lastOcclusionLogTime = now;
-                        Logger::Printf("[Camera] View blocked (marble=%s, velZ=%.0f); %s yaw=%.1f pitch=%.1f distScale=%.2f\n",
-                            g_CineCam.followedMarbleName.empty() ? marble->GetName().c_str() : g_CineCam.followedMarbleName.c_str(),
-                            vel.Z,
-                            bFoundFullyClear ? "swinging to clear angle" : "pulling in to best sightline",
+                        g_CineCam.chaseBlockedSince = now;
+                    }
+                    if ((now - g_CineCam.chaseBlockedSince) >= std::chrono::milliseconds(180))
+                    {
+                        g_CineCam.chaseBlockedSince = {};
+                        g_CineCam.chaseClearSince = {};
+                        float newYaw = g_CineCam.currentYaw;
+                        float newPitch = g_CineCam.currentPitch;
+                        float newScale = 1.0f;
+                        const bool bFoundFullyClear = FindBestUnblockedCameraAngle(
+                            marble,
+                            marbleLoc,
+                            pivot,
+                            baseTargetDistance,
+                            chaseYaw,
+                            chasePitch,
+                            g_CineCam.currentYaw,
+                            g_CineCam.currentPitch,
+                            kCameraSocketOffsetZ,
                             newYaw,
                             newPitch,
                             newScale);
+
+                        g_CineCam.bOcclusionOverrideActive = true;
+                        g_CineCam.occlusionTargetYaw = newYaw;
+                        g_CineCam.occlusionTargetPitch = newPitch;
+                        g_CineCam.occlusionDistanceScale = newScale;
+                        g_CineCam.occlusionHoldUntil = now + std::chrono::milliseconds(1300);
+
+                        if (g_CineCam.lastOcclusionLogTime == std::chrono::steady_clock::time_point{} ||
+                            (now - g_CineCam.lastOcclusionLogTime) >= std::chrono::seconds(1))
+                        {
+                            g_CineCam.lastOcclusionLogTime = now;
+                            Logger::Printf("[Camera] View blocked (marble=%s, velZ=%.0f); %s yaw=%.1f pitch=%.1f distScale=%.2f\n",
+                                g_CineCam.followedMarbleName.empty() ? marble->GetName().c_str() : g_CineCam.followedMarbleName.c_str(),
+                                vel.Z,
+                                bFoundFullyClear ? "gliding to clear angle" : "easing in to best sightline",
+                                newYaw,
+                                newPitch,
+                                newScale);
+                        }
                     }
+                }
+                else
+                {
+                    g_CineCam.chaseBlockedSince = {};
                 }
             }
         }
 
-        // Speed up boom lag during sudden vertical drops or occlusion recovery so the camera does not hang above ledges.
+        // Smoothly adjust boom lag during vertical drops or occlusion recovery so motion stays fluid and non-snappy.
         if (MemoryHelpers::IsValidLiveUObject(marble->_CameraBoom))
         {
-            float lagSpeed = 6.5f;
-            float rotLagSpeed = 5.0f;
+            float targetLagSpeed = 6.5f;
+            float targetRotLagSpeed = 5.0f;
             if (vel.Z < -300.0)
             {
                 const float dropFactor = static_cast<float>(std::clamp((-vel.Z - 300.0) / 900.0, 0.0, 1.0));
-                lagSpeed = 6.5f + dropFactor * 10.5f;
-                rotLagSpeed = 5.0f + dropFactor * 5.0f;
+                targetLagSpeed = 6.5f + dropFactor * 6.5f;
+                targetRotLagSpeed = 5.0f + dropFactor * 3.0f;
             }
             if (g_CineCam.bOcclusionOverrideActive)
             {
-                lagSpeed = (std::max)(lagSpeed, 15.0f);
-                rotLagSpeed = (std::max)(rotLagSpeed, 12.0f);
+                targetLagSpeed = (std::max)(targetLagSpeed, 9.5f);
+                targetRotLagSpeed = (std::max)(targetRotLagSpeed, 6.5f);
             }
-            marble->_CameraBoom->CameraLagSpeed = lagSpeed;
-            marble->_CameraBoom->CameraRotationLagSpeed = rotLagSpeed;
+            const float lagAlpha = 1.0f - std::exp(-3.5f * dt);
+            g_CineCam.currentBoomLagSpeed += (targetLagSpeed - g_CineCam.currentBoomLagSpeed) * lagAlpha;
+            g_CineCam.currentBoomRotLagSpeed += (targetRotLagSpeed - g_CineCam.currentBoomRotLagSpeed) * lagAlpha;
+            marble->_CameraBoom->CameraLagSpeed = g_CineCam.currentBoomLagSpeed;
+            marble->_CameraBoom->CameraRotationLagSpeed = g_CineCam.currentBoomRotLagSpeed;
         }
 
         const float targetYaw = g_CineCam.bOcclusionOverrideActive ? g_CineCam.occlusionTargetYaw : chaseYaw;
         const float targetPitch = g_CineCam.bOcclusionOverrideActive ? g_CineCam.occlusionTargetPitch : chasePitch;
-        const float yawRate = g_CineCam.bOcclusionOverrideActive ? 10.5f : chaseYawRate;
-        const float pitchRate = g_CineCam.bOcclusionOverrideActive ? 10.5f : chasePitchRate;
+        const float yawRate = g_CineCam.bOcclusionOverrideActive ? 3.6f : chaseYawRate;
+        const float pitchRate = g_CineCam.bOcclusionOverrideActive ? 3.4f : chasePitchRate;
 
         const float yawAlpha = 1.0f - std::exp(-yawRate * dt);
         const float pitchAlpha = 1.0f - std::exp(-pitchRate * dt);
-        g_CineCam.currentYaw = LerpAngleDeg(g_CineCam.currentYaw, targetYaw, yawAlpha);
-        g_CineCam.currentPitch = std::clamp(
-            g_CineCam.currentPitch + (targetPitch - g_CineCam.currentPitch) * pitchAlpha,
-            -85.0f,
-            -10.0f);
+        const double rawYawDelta = NormalizeAngleDeg(static_cast<double>(targetYaw) - static_cast<double>(g_CineCam.currentYaw));
+        const double maxYawStep = static_cast<double>((g_CineCam.bOcclusionOverrideActive ? 105.0f : 140.0f) * dt);
+        const double yawStep = std::clamp(rawYawDelta * static_cast<double>(yawAlpha), -maxYawStep, maxYawStep);
+        g_CineCam.currentYaw = static_cast<float>(NormalizeAngleDeg(static_cast<double>(g_CineCam.currentYaw) + yawStep));
+
+        const float rawPitchDelta = targetPitch - g_CineCam.currentPitch;
+        const float maxPitchStep = (g_CineCam.bOcclusionOverrideActive ? 65.0f : 90.0f) * dt;
+        const float pitchStep = std::clamp(rawPitchDelta * pitchAlpha, -maxPitchStep, maxPitchStep);
+        g_CineCam.currentPitch = std::clamp(g_CineCam.currentPitch + pitchStep, -85.0f, -10.0f);
 
         SDK::FRotator newRot;
         newRot.Pitch = static_cast<double>(g_CineCam.currentPitch);
@@ -1936,7 +4797,7 @@ namespace Mode_Race
 
         const float effectiveScale = g_CineCam.bOcclusionOverrideActive ? g_CineCam.occlusionDistanceScale : 1.0f;
         const float targetDistance = (std::max)(200.0f, baseTargetDistance * effectiveScale);
-        const float distRate = g_CineCam.bOcclusionOverrideActive ? 7.5f : 2.8f;
+        const float distRate = g_CineCam.bOcclusionOverrideActive ? 2.6f : 2.4f;
         const float distAlpha = 1.0f - std::exp(-distRate * dt);
         g_CineCam.currentDistance += (targetDistance - g_CineCam.currentDistance) * distAlpha;
         SetFocusCameraDistance(g_CineCam.currentDistance);

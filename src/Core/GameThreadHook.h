@@ -13,6 +13,10 @@ namespace GameThreadHook
 
     void SetTickCallback(TickCallbackFn callback);
 
+    // Optional high-frequency (render-frame-synced) GameThread callback used only while custom camera smoothing is active
+    void SetFastCameraTickCallback(TickCallbackFn callback);
+    void SetFastCameraTickActive(bool bActive);
+
     // Subclasses UnrealWindow with a 10ms WM_TIMER so ticks execute reliably on the UE GameThread
     void EnsureHooksInstalled();
 

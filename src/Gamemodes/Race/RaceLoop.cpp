@@ -1,4 +1,4 @@
-﻿#include "Gamemodes/Race/RaceStateInternal.h"
+#include "Gamemodes/Race/RaceStateInternal.h"
 #include <cctype>
 #include <cmath>
 
@@ -293,6 +293,11 @@ namespace Mode_Race
 			state.bIsLoadingScreen.store(false, std::memory_order_release);
 		}
 
+		if (currentState == STAGE_Race_Game_Waiting)
+		{
+			ConfigureProceduralSurvivalSoloGrace(false);
+		}
+
 		if ((currentState == STAGE_Race_Game_Waiting) && !lobbyFull)
 		{
 			const auto lobbyNow = std::chrono::steady_clock::now();
@@ -449,6 +454,10 @@ namespace Mode_Race
 		case STAGE_Race_Game_Started:
 		{
 			const auto now = std::chrono::steady_clock::now();
+			if (!raceStartedActionsRegistered)
+			{
+				ConfigureProceduralSurvivalSoloGrace(false);
+			}
 			if (bCinematicCameraActive)
 			{
 				UpdateCinematicCamera(bCustomCameraDistanceActive, desiredRaceCameraDistance);
@@ -887,12 +896,14 @@ namespace Mode_Race
 			auto now = std::chrono::steady_clock::now();
 			if (raceFinishStep == 0)
 			{
+				CaptureWinnerWidgetResultsSnapshot();
 				raceFinishStepTime = now + std::chrono::seconds(3);
-				raceFinishDeadline = now + std::chrono::seconds(12);
+				raceFinishDeadline = now + std::chrono::seconds(10);
 				raceFinishStep = 1;
 			}
 			else if (raceFinishStep == 1 && now >= raceFinishStepTime)
 			{
+				CaptureWinnerWidgetResultsSnapshot();
 				if (IsRaceResultsWidgetVisible())
 				{
 					Logger::Printf("[Action]: Race results screen already visible.\n");
@@ -900,7 +911,7 @@ namespace Mode_Race
 					raceFinishDeadline = now + std::chrono::seconds(5);
 					raceFinishStep = 2;
 				}
-				else if (ForceProceedToResults())
+				else if (ForceProceedToResults(false))
 				{
 					Logger::Printf("[Action]: Race finished, continue button pressed.\n");
 					raceFinishStepTime = now + std::chrono::seconds(1);
@@ -909,14 +920,23 @@ namespace Mode_Race
 				}
 				else if (now >= raceFinishDeadline)
 				{
-					Logger::Printf("[Action]: Timed out waiting for visible RaceWinnerWidgetY2; checking results screen directly.\n");
-					raceFinishStepTime = now;
-					raceFinishDeadline = now + std::chrono::seconds(2);
+					if (ForceProceedToResults(true))
+					{
+						Logger::Printf("[Action]: Race finished, forced continue button after awaiting results timeout.\n");
+						raceFinishStepTime = now + std::chrono::seconds(1);
+						raceFinishDeadline = now + std::chrono::seconds(4);
+					}
+					else
+					{
+						Logger::Printf("[Action]: Timed out waiting for visible RaceWinnerWidgetY2; checking results screen directly.\n");
+						raceFinishStepTime = now;
+						raceFinishDeadline = now + std::chrono::seconds(2);
+					}
 					raceFinishStep = 2;
 				}
 				else
 				{
-					raceFinishStepTime = now + std::chrono::milliseconds(200);
+					raceFinishStepTime = now + std::chrono::milliseconds(250);
 				}
 			}
 			else if (raceFinishStep == 2 && now >= raceFinishStepTime)
@@ -931,13 +951,20 @@ namespace Mode_Race
 				LiveRaceSnapshot endSnap;
 				CollectLiveRaceSnapshot(state.ActiveCharacterName, endSnap);
 
-				std::string msg = "The race";
+				std::string msg = endSnap.bIsSurvivalMode ? "The procedural survival run" : "The race";
 				if (endSnap.bValid && !endSnap.MapName.empty())
 				{
 					msg.append(" on ");
 					msg.append(endSnap.MapName);
 				}
-				msg.append(" has finished! Out of ");
+				msg.append(" has finished! ");
+				if (endSnap.bIsSurvivalMode)
+				{
+					msg.append("Pieces survived: ");
+					msg.append(std::to_string(endSnap.SurvivalPiecesSurvived));
+					msg.append(". ");
+				}
+				msg.append("Out of ");
 				msg.append(std::to_string(GetRaceTotalPlayerCount()));
 				msg.append(" players, ");
 				msg.append(std::to_string(GetRaceFinishedPlayerCount()));

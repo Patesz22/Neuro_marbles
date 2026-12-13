@@ -609,6 +609,8 @@ namespace Mode_Race
         g_CachedResultsWidget.Reset();
         g_CachedFinishLine.Reset();
         g_ResultsScrollIndex = 0;
+        ResetSurvivalGraceCache();
+        ResetCachedWinnerSnapshot();
         ResetCinematicCameraState();
     }
 
@@ -672,6 +674,12 @@ namespace Mode_Race
         if (!GameMode)
             return "";
 
+        SDK::UClass* survivalModeClass = SDK::AProceduralSurvivalGameMode::StaticClass();
+        if (survivalModeClass && GameMode->IsA(survivalModeClass))
+        {
+            return " (Procedural Survival)";
+        }
+
         if (GameMode->IsA(SDK::AMarbleLapsRaceGameMode::StaticClass()))
         {
             auto* LapsMode = static_cast<SDK::AMarbleLapsRaceGameMode*>(GameMode);
@@ -707,7 +715,12 @@ namespace Mode_Race
             parts.push_back("Map: " + mapName);
         }
 
-        if (GameMode->IsA(SDK::AMarbleLapsRaceGameMode::StaticClass()))
+        SDK::UClass* survivalModeClass = SDK::AProceduralSurvivalGameMode::StaticClass();
+        if (survivalModeClass && GameMode->IsA(survivalModeClass))
+        {
+            parts.push_back("Mode: Procedural Survival (endless collapsing track, last marble standing)");
+        }
+        else if (GameMode->IsA(SDK::AMarbleLapsRaceGameMode::StaticClass()))
         {
             auto* LapsMode = static_cast<SDK::AMarbleLapsRaceGameMode*>(GameMode);
             if (LapsMode->RequiredLaps > 0)

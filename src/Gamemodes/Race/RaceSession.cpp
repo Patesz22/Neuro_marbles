@@ -1,4 +1,4 @@
-﻿#include "Gamemodes/Race/RaceStateInternal.h"
+#include "Gamemodes/Race/RaceStateInternal.h"
 #include <cctype>
 #include <cmath>
 
@@ -113,6 +113,7 @@ namespace Mode_Race
 	NeuroIXWebsocket::Action actRaceFocusFirst("race_focus_first_place", "Focus the first place player in view", empty_schema);
 	NeuroIXWebsocket::Action actRaceFocusSecond("race_focus_second_place", "Focus the second place player in view", empty_schema);
 	NeuroIXWebsocket::Action actRaceFocusThird("race_focus_third_place", "Focus the third place player in view", empty_schema);
+	NeuroIXWebsocket::Action actRaceFocusRandom("race_focus_random_player", "Focus a random active player in view", empty_schema);
 	NeuroIXWebsocket::Action actResultMainMenu("result_exit_race_menu", "Exit to main menu after seeing the results.", empty_schema);
 	NeuroIXWebsocket::Action actResultNextRandomMap("result_next_random_map", "Start the next map, randomly", empty_schema);
 
@@ -539,7 +540,11 @@ namespace Mode_Race
 		if (snap.bValid)
 		{
 			std::vector<std::string> meta;
-			if (snap.bIsLapsMode)
+			if (snap.bIsSurvivalMode)
+			{
+				meta.push_back("Procedural Survival");
+			}
+			else if (snap.bIsLapsMode)
 			{
 				if (snap.RequiredLaps > 0)
 					meta.push_back("Laps mode (" + std::to_string(snap.RequiredLaps) + " laps)");
@@ -589,6 +594,7 @@ namespace Mode_Race
 		std::string sig = std::to_string(snap.AliveCount) + "/" +
 			std::to_string(snap.FinishedCount) + "/" +
 			std::to_string(snap.EliminatedCount) + "|" +
+			std::to_string(snap.SurvivalPiecesSurvived) + "|" +
 			snap.EndTimerText + "|" +
 			std::to_string(snap.SelfRank) + "|" +
 			newStory;
@@ -624,6 +630,11 @@ namespace Mode_Race
 		msg += "Field: " + std::to_string(snap.AliveCount) + " racing, " +
 			std::to_string(snap.FinishedCount) + " finished, " +
 			std::to_string(snap.EliminatedCount) + " eliminated.";
+
+		if (snap.bIsSurvivalMode)
+		{
+			msg += " Pieces survived: " + std::to_string(snap.SurvivalPiecesSurvived) + ".";
+		}
 
 		if (snap.bEndTimerActive && !snap.EndTimerText.empty())
 		{

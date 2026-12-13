@@ -1,4 +1,4 @@
-﻿#include "Gamemodes/Race/RaceInternal.h"
+#include "Gamemodes/Race/RaceInternal.h"
 #include <algorithm>
 #include <cmath>
 
@@ -115,17 +115,104 @@ namespace Mode_Race
         return bClickedAtLeastOne;
     }
 
-    bool ForceProceedToResults()
+    namespace
+    {
+        constexpr float kExtendedSoloSurvivalGraceSeconds = 3600.0f;
+        CachedUObject<SDK::AProceduralSurvivalGameMode> g_TrackedSurvivalGameMode;
+        float g_OriginalSoloLaunchGraceSeconds = 0.0f;
+        bool g_bHasOriginalSoloGrace = false;
+        bool g_bSoloGraceExtended = false;
+    }
+
+    namespace Internal
+    {
+        void ResetSurvivalGraceCache()
+        {
+            g_TrackedSurvivalGameMode.Reset();
+            g_OriginalSoloLaunchGraceSeconds = 0.0f;
+            g_bHasOriginalSoloGrace = false;
+            g_bSoloGraceExtended = false;
+        }
+    }
+
+    void ConfigureProceduralSurvivalSoloGrace(bool bBeforeRaceStart)
+    {
+        SDK::AMarbleRaceGameMode* GameMode = GetMarbleGameMode();
+        if (!MemoryHelpers::IsValidLiveUObject(GameMode))
+            return;
+
+        SDK::UClass* survivalModeClass = SDK::AProceduralSurvivalGameMode::StaticClass();
+        if (!survivalModeClass || !GameMode->IsA(survivalModeClass))
+            return;
+
+        auto* survivalMode = static_cast<SDK::AProceduralSurvivalGameMode*>(GameMode);
+        if (g_TrackedSurvivalGameMode.GetIfValid() != survivalMode)
+        {
+            g_TrackedSurvivalGameMode.Store(survivalMode);
+            g_OriginalSoloLaunchGraceSeconds = survivalMode->SoloLaunchGraceSeconds;
+            g_bHasOriginalSoloGrace = true;
+            g_bSoloGraceExtended = false;
+        }
+
+        const int joinedCount = survivalMode->PlayersJoined;
+        if (joinedCount <= 1)
+        {
+            if (!g_bSoloGraceExtended ||
+                survivalMode->SoloLaunchGraceSeconds < (kExtendedSoloSurvivalGraceSeconds - 1.0f))
+            {
+                const float previousGrace = survivalMode->SoloLaunchGraceSeconds;
+                survivalMode->SoloLaunchGraceSeconds = kExtendedSoloSurvivalGraceSeconds;
+                if (!g_bSoloGraceExtended)
+                {
+                    Logger::Printf(
+                        "[Survival] Solo run detected (joined=%d, beforeStart=%d); extended SoloLaunchGraceSeconds from %.2fs to %.0fs to prevent premature solo auto-win.\n",
+                        joinedCount,
+                        bBeforeRaceStart ? 1 : 0,
+                        previousGrace,
+                        kExtendedSoloSurvivalGraceSeconds);
+                }
+                g_bSoloGraceExtended = true;
+            }
+        }
+        else if (g_bSoloGraceExtended && g_bHasOriginalSoloGrace)
+        {
+            survivalMode->SoloLaunchGraceSeconds = g_OriginalSoloLaunchGraceSeconds;
+            g_bSoloGraceExtended = false;
+            Logger::Printf(
+                "[Survival] Multiplayer lobby detected (joined=%d); restored SoloLaunchGraceSeconds to %.2fs.\n",
+                joinedCount,
+                g_OriginalSoloLaunchGraceSeconds);
+        }
+    }
+
+    bool ForceProceedToResults(bool bForceEvenIfAwaiting)
     {
         SDK::URaceWinnerWidgetY2* winnerWidget = FindVisibleRaceWinnerWidget();
-        if (winnerWidget)
+        if (!winnerWidget)
+            return false;
+
+        CaptureWinnerWidgetResultsSnapshot();
+
+        const bool bContinueReady =
+            MemoryHelpers::IsValidLiveUObject(winnerWidget->ContinueButton) &&
+            winnerWidget->ContinueButton->GetIsEnabled();
+
+        if (bContinueReady)
         {
-            Logger::Printf("[Action Function]: Forcing game out of 'Awaiting' state and triggering Continue...\n");
-            winnerWidget->SetIsAwaitingMatchResults(false);
+            Logger::Printf("[Action Function]: Continue button ready on RaceWinnerWidgetY2; clicking Continue...\n");
             winnerWidget->OnContinueButtonClicked();
             return true;
         }
-        return false;
+
+        if (!bForceEvenIfAwaiting)
+        {
+            return false;
+        }
+
+        Logger::Printf("[Action Function]: Forcing game out of 'Awaiting' state and triggering Continue...\n");
+        winnerWidget->SetIsAwaitingMatchResults(false);
+        winnerWidget->OnContinueButtonClicked();
+        return true;
     }
 
     bool ClickNextRandomTrack()

@@ -40,9 +40,12 @@ namespace Mode_Race
 		bool bRaceFinished = false;
 		bool bIsLapsMode = false;
 		bool bIsCommunityMap = false;
+		bool bIsSurvivalMode = false;
 		bool bWeightModeEnabled = false;
 		int RequiredLaps = 0;
 		int HighestLapCompleted = 0;
+		int SurvivalPiecesSurvived = 0;
+		int SurvivalSurvivorsRemaining = 0;
 		float ElapsedSeconds = 0.0f;
 
 		std::string MapName;
@@ -79,12 +82,14 @@ namespace Mode_Race
 
 	bool StartRaceMatch();
 	bool PressInGameButton(const std::string& buttonName);
+	void ConfigureProceduralSurvivalSoloGrace(bool bBeforeRaceStart = false);
 
 	int GetRaceTotalPlayerCount();
 	int GetRaceDeadPlayerCount();
 	int GetRaceFinishedPlayerCount();
 
-	bool ForceProceedToResults();
+	bool ForceProceedToResults(bool bForceEvenIfAwaiting = true);
+	void CaptureWinnerWidgetResultsSnapshot();
 	bool IsRaceWinnerWidgetVisible();
 	bool IsRaceResultsWidgetVisible();
 	bool HasRaceResultsPopulated();
@@ -96,6 +101,8 @@ namespace Mode_Race
 
 	bool SetFocusCameraDistance(float distance, std::string* outFocusedMarbleName = nullptr);
 	bool FocusMarbleAtPositionSmooth(int position, float blendTime = 0.85f);
+	bool FocusRandomMarbleSmooth(float blendTime = 0.85f, std::string* outSummary = nullptr);
+	bool FocusMarbleByNameSmooth(const std::string& playerName, float blendTime = 0.85f, std::string* outSummary = nullptr);
 	bool SetCinematicCameraEnabled(bool bEnable, std::string* outTargetName = nullptr);
 	void UpdateCinematicCamera(bool bUseCustomDistance, float customDistance);
 	void ResetCinematicCameraState();

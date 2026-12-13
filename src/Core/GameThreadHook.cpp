@@ -5,6 +5,11 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <thread>
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 
 namespace GameThreadHook
 {
@@ -12,22 +17,94 @@ namespace GameThreadHook
     {
         constexpr UINT_PTR kTickTimerId = 0x4E4D5449u; // 'NMTI'
         constexpr UINT kTickIntervalMs = 10u;
+        constexpr UINT kFastFrameMsg = WM_APP + 0x054Du; // Coalesced per-frame camera tick message
 
         std::mutex g_HookMutex;
         HWND g_HookedHwnd = nullptr;
+        std::atomic<HWND> g_HookedHwndAtomic{ nullptr };
         std::atomic<WNDPROC> g_OriginalWndProc{ nullptr };
         std::atomic<bool> g_ShuttingDown{ false };
         std::atomic<int> g_ActiveHookCalls{ 0 };
         std::atomic<DWORD> g_GameThreadId{ 0 };
         std::atomic<long long> g_LastTickMs{ 0 };
 
+        std::atomic<bool> g_FastCameraTickActive{ false };
+        std::atomic<bool> g_FastMsgPending{ false };
+        std::atomic<long long> g_LastFastTickUs{ 0 };
+        std::thread g_FastPacerThread;
+
         std::mutex g_CallbackMutex;
         TickCallbackFn g_TickCallback;
+        TickCallbackFn g_FastCameraTickCallback;
 
         long long SteadyNowMs()
         {
             return std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+
+        long long SteadyNowUs()
+        {
+            return std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+
+        void FastPacerThreadMain()
+        {
+            HANDLE hTimer = CreateWaitableTimerExW(
+                nullptr,
+                nullptr,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS);
+
+            while (!g_ShuttingDown.load(std::memory_order_acquire))
+            {
+                if (!g_FastCameraTickActive.load(std::memory_order_acquire))
+                {
+                    Sleep(15);
+                    continue;
+                }
+
+                HWND hwnd = g_HookedHwndAtomic.load(std::memory_order_acquire);
+                if (hwnd && !g_FastMsgPending.exchange(true, std::memory_order_acq_rel))
+                {
+                    if (!PostMessageW(hwnd, kFastFrameMsg, 0, 0))
+                    {
+                        g_FastMsgPending.store(false, std::memory_order_release);
+                    }
+                }
+
+                if (hTimer)
+                {
+                    LARGE_INTEGER dueTime{};
+                    dueTime.QuadPart = -20000LL; // 2.0ms relative wait (syncs 1:1 with up to 240+ FPS frames)
+                    if (SetWaitableTimer(hTimer, &dueTime, 0, nullptr, nullptr, FALSE))
+                    {
+                        WaitForSingleObject(hTimer, 5);
+                    }
+                    else
+                    {
+                        Sleep(2);
+                    }
+                }
+                else
+                {
+                    Sleep(2);
+                }
+            }
+
+            if (hTimer)
+            {
+                CloseHandle(hTimer);
+            }
+        }
+
+        void EnsureFastPacerStartedLocked()
+        {
+            if (!g_FastPacerThread.joinable() && !g_ShuttingDown.load(std::memory_order_acquire))
+            {
+                g_FastPacerThread = std::thread(FastPacerThreadMain);
+            }
         }
 
         struct ScopedCallCounter
@@ -114,11 +191,56 @@ namespace GameThreadHook
             bInsideTick = false;
         }
 
+        void DispatchFastCameraTick()
+        {
+            const DWORD currentTid = GetCurrentThreadId();
+            const DWORD gameTid = g_GameThreadId.load(std::memory_order_acquire);
+            if (gameTid != 0 && currentTid != gameTid)
+                return;
+
+            thread_local bool bInsideFastTick = false;
+            if (bInsideFastTick)
+                return;
+
+            // Prevent firing twice within the same Unreal PumpMessages pass (supports up to ~500 FPS)
+            const long long nowUs = SteadyNowUs();
+            const long long prevUs = g_LastFastTickUs.load(std::memory_order_acquire);
+            if (prevUs != 0 && (nowUs - prevUs) < 2000)
+                return;
+            g_LastFastTickUs.store(nowUs, std::memory_order_release);
+
+            bInsideFastTick = true;
+
+            TickCallbackFn cb;
+            {
+                std::lock_guard<std::mutex> lock(g_CallbackMutex);
+                cb = g_FastCameraTickCallback;
+            }
+
+            if (cb)
+            {
+                cb();
+            }
+
+            bInsideFastTick = false;
+        }
+
         LRESULT CALLBACK Hooked_WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             ScopedCallCounter callGuard;
 
             WNDPROC origProc = g_OriginalWndProc.load(std::memory_order_acquire);
+
+            if (msg == kFastFrameMsg)
+            {
+                g_FastMsgPending.store(false, std::memory_order_release);
+                if (!g_ShuttingDown.load(std::memory_order_acquire) &&
+                    g_FastCameraTickActive.load(std::memory_order_acquire))
+                {
+                    DispatchFastCameraTick();
+                }
+                return 0;
+            }
 
             if (msg == WM_TIMER && wParam == kTickTimerId)
             {
@@ -144,6 +266,7 @@ namespace GameThreadHook
                         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
                     }
                     g_HookedHwnd = nullptr;
+                    g_HookedHwndAtomic.store(nullptr, std::memory_order_release);
                     g_OriginalWndProc.store(nullptr, std::memory_order_release);
                 }
             }
@@ -158,6 +281,21 @@ namespace GameThreadHook
     {
         std::lock_guard<std::mutex> lock(g_CallbackMutex);
         g_TickCallback = std::move(callback);
+    }
+
+    void SetFastCameraTickCallback(TickCallbackFn callback)
+    {
+        std::lock_guard<std::mutex> lock(g_CallbackMutex);
+        g_FastCameraTickCallback = std::move(callback);
+    }
+
+    void SetFastCameraTickActive(bool bActive)
+    {
+        g_FastCameraTickActive.store(bActive, std::memory_order_release);
+        if (!bActive)
+        {
+            g_FastMsgPending.store(false, std::memory_order_release);
+        }
     }
 
     void EnsureHooksInstalled()
@@ -182,6 +320,7 @@ namespace GameThreadHook
             }
 
             g_HookedHwnd = nullptr;
+            g_HookedHwndAtomic.store(nullptr, std::memory_order_release);
             g_OriginalWndProc.store(nullptr, std::memory_order_release);
         }
 
@@ -200,7 +339,10 @@ namespace GameThreadHook
         if (currentProc == &Hooked_WndProc)
         {
             g_HookedHwnd = hwnd;
+            g_HookedHwndAtomic.store(hwnd, std::memory_order_release);
+            g_FastMsgPending.store(false, std::memory_order_release);
             g_GameThreadId.store(windowTid, std::memory_order_release);
+            EnsureFastPacerStartedLocked();
             SetTimer(hwnd, kTickTimerId, kTickIntervalMs, nullptr);
             return;
         }
@@ -225,6 +367,9 @@ namespace GameThreadHook
         }
 
         g_HookedHwnd = hwnd;
+        g_HookedHwndAtomic.store(hwnd, std::memory_order_release);
+        g_FastMsgPending.store(false, std::memory_order_release);
+        EnsureFastPacerStartedLocked();
 
         if (SetTimer(hwnd, kTickTimerId, kTickIntervalMs, nullptr) == 0)
         {
@@ -249,12 +394,16 @@ namespace GameThreadHook
     void UninstallAllHooks()
     {
         g_ShuttingDown.store(true, std::memory_order_release);
+        g_FastCameraTickActive.store(false, std::memory_order_release);
+        g_FastMsgPending.store(false, std::memory_order_release);
 
         {
             std::lock_guard<std::mutex> lock(g_CallbackMutex);
             g_TickCallback = nullptr;
+            g_FastCameraTickCallback = nullptr;
         }
 
+        std::thread pacerToJoin;
         {
             std::lock_guard<std::mutex> lock(g_HookMutex);
             if (g_HookedHwnd && IsWindow(g_HookedHwnd))
@@ -268,7 +417,14 @@ namespace GameThreadHook
                 }
             }
             g_HookedHwnd = nullptr;
+            g_HookedHwndAtomic.store(nullptr, std::memory_order_release);
             g_OriginalWndProc.store(nullptr, std::memory_order_release);
+            pacerToJoin = std::move(g_FastPacerThread);
+        }
+
+        if (pacerToJoin.joinable())
+        {
+            pacerToJoin.join();
         }
 
         // Wait for any in-flight Hooked_WndProc calls to exit cleanly before DLL unload

@@ -90,4 +90,7 @@ namespace Mode_Race::Internal
 		bool bHasFinishPos,
 		LiveRacerInfo& outInfo,
 		SDK::FVector& outActorPos);
+
+	void ResetSurvivalGraceCache();
+	void ResetCachedWinnerSnapshot();
 }
