@@ -1532,7 +1532,6 @@ namespace Mode_Race
             g_CineCam.bHasPlinkoLockedYaw = false;
             g_CineCam.bHasSpringTunnelExit = false;
             g_CineCam.lastLoggedShot = -1;
-            g_CineCam.lastLoggedViewedPlayer.clear();
             g_CineCam.pendingViewedPlayer.clear();
             g_CineCam.pendingViewedPlayerStreak = 0;
             g_CineCam.cameraCollisionSince = {};
@@ -3578,11 +3577,16 @@ namespace Mode_Race
 
             if (MemoryHelpers::IsValidLiveUObject(resolvedTarget))
             {
-                const std::string newName = ExtractMarbleNameUtf8(resolvedTarget);
+                std::string newName = ExtractMarbleNameUtf8(resolvedTarget);
+                if (newName.empty())
+                {
+                    newName = resolvedTarget->GetName();
+                }
                 const bool bChangedTarget = (prevMarble != resolvedTarget) &&
                     (prevName.empty() || !EqualsIgnoreCase(prevName, newName));
                 g_CineCam.springTargetMarble.Store(resolvedTarget);
 
+                const std::string modeLabel = std::string("spring:") + TrackObstacleKindToString(kind);
                 if (bChangedTarget)
                 {
                     SwitchCooldownInfo switchInfo{};
@@ -3594,12 +3598,15 @@ namespace Mode_Race
                         now,
                         900,
                         &switchInfo);
-                    const std::string modeLabel = std::string("spring:") + TrackObstacleKindToString(kind);
                     LogCameraPlayerSwitch(newName, resolvedTarget, modeLabel.c_str(), false, &switchInfo);
                 }
                 else
                 {
                     SyncPlacementGroupToMarble(resolvedTarget, newName);
+                    if (!EqualsIgnoreCase(g_CineCam.lastLoggedViewedPlayer, newName))
+                    {
+                        LogCameraPlayerSwitch(newName, resolvedTarget, modeLabel.c_str(), false, nullptr);
+                    }
                 }
             }
 
@@ -4360,12 +4367,13 @@ namespace Mode_Race
         }
 
         // Determines which active marble is centered in the Broadcast Director camera's live view ray
-        // and logs whenever the camera switches to viewing a different player.
+        // and logs every time the camera switches to viewing a different player.
         void UpdateBroadcastViewedPlayerLog(
             SDK::ARaceAutoCameraDirector* director,
             SDK::APlayerController* pc,
             const std::vector<SDK::AMarble*>& aliveMarbles,
-            const char* modeLabel)
+            const char* modeLabel,
+            bool bShotChanged)
         {
             if (aliveMarbles.empty())
                 return;
@@ -4402,6 +4410,8 @@ namespace Mode_Race
 
             SDK::AMarble* bestMarble = nullptr;
             double bestScore = 1e30;
+            SDK::AMarble* wideFallbackMarble = nullptr;
+            double wideFallbackScore = 1e30;
             for (SDK::AMarble* m : aliveMarbles)
             {
                 if (!MemoryHelpers::IsValidLiveUObject(m))
@@ -4418,21 +4428,34 @@ namespace Mode_Race
                     continue;
 
                 const double cosAng = (dx * fwdX + dy * fwdY + dz * fwdZ) / dist;
-                if (cosAng < 0.50)
+                if (cosAng <= 0.0)
                     continue;
 
                 const double score = (1.0 - cosAng) * 2200.0 + dist * 0.12;
-                if (score < bestScore)
+                if (cosAng >= 0.35 && score < bestScore)
                 {
                     bestScore = score;
                     bestMarble = m;
                 }
+                if (score < wideFallbackScore)
+                {
+                    wideFallbackScore = score;
+                    wideFallbackMarble = m;
+                }
             }
 
             if (!bestMarble)
+            {
+                bestMarble = wideFallbackMarble;
+            }
+            if (!bestMarble)
                 return;
 
-            const std::string candName = ExtractMarbleNameUtf8(bestMarble);
+            std::string candName = ExtractMarbleNameUtf8(bestMarble);
+            if (candName.empty())
+            {
+                candName = bestMarble->GetName();
+            }
             if (candName.empty())
                 return;
 
@@ -4455,18 +4478,12 @@ namespace Mode_Race
                 g_CineCam.pendingViewedPlayerStreak = 1;
             }
 
-            // Require sustained focus (~900ms) and respect the configured tiered player-switch cooldown
-            // so wide Pack shots don't chatter switches and subsequent spring/chase overrides honor the cooldown.
+            // Never suppress player-switch logs with cooldown/debounce gates:
+            // log immediately on initial view, on a director shot change, or after 2 ticks (~300ms) of focus.
             const auto now = std::chrono::steady_clock::now();
             const bool bInitialView = g_CineCam.lastLoggedViewedPlayer.empty();
-            const bool bDebounceElapsed =
-                (g_CineCam.lastPassiveDirectorSwitchLogTime == std::chrono::steady_clock::time_point{}) ||
-                ((now - g_CineCam.lastPassiveDirectorSwitchLogTime) >= std::chrono::milliseconds(1500));
 
-            if (bInitialView ||
-                (g_CineCam.pendingViewedPlayerStreak >= 6 &&
-                 bDebounceElapsed &&
-                 GetRemainingPlayerSwitchDelayMs(now) == 0))
+            if (bInitialView || bShotChanged || g_CineCam.pendingViewedPlayerStreak >= 2)
             {
                 SDK::AMarble* prevObsMarble = g_CineCam.lastObservedDirectorMarble.GetIfValid();
                 const std::string prevObsName = MemoryHelpers::IsValidLiveUObject(prevObsMarble)
@@ -4480,15 +4497,35 @@ namespace Mode_Race
                 bool bHasSwitchInfo = false;
                 if (!bInitialView)
                 {
-                    RecordPlayerSwitchAndApplyCooldown(
-                        prevObsMarble,
-                        prevObsName,
-                        bestMarble,
-                        candName,
-                        now,
-                        0,
-                        &obsSwitchInfo);
-                    bHasSwitchInfo = true;
+                    if (GetRemainingPlayerSwitchDelayMs(now) == 0)
+                    {
+                        RecordPlayerSwitchAndApplyCooldown(
+                            prevObsMarble,
+                            prevObsName,
+                            bestMarble,
+                            candName,
+                            now,
+                            0,
+                            &obsSwitchInfo);
+                        bHasSwitchInfo = true;
+                    }
+                    else
+                    {
+                        // Do not overwrite an active longer cooldown, but still populate rank/delta/group for the log.
+                        const int prevRank = ResolveMarblePlacementRank(prevObsMarble, prevObsName);
+                        const int newRank = ResolveMarblePlacementRank(bestMarble, candName);
+                        if (newRank >= kMinPlacementRank)
+                        {
+                            UpdateDynamicPlacementGroupCenter(newRank);
+                        }
+                        obsSwitchInfo.PrevRank = prevRank;
+                        obsSwitchInfo.NewRank = newRank;
+                        obsSwitchInfo.Delta = (prevRank > 0 && newRank > 0) ? std::abs(newRank - prevRank) : 0;
+                        obsSwitchInfo.GroupMin = g_CineCam.groupMinRank;
+                        obsSwitchInfo.GroupMax = g_CineCam.groupMaxRank;
+                        obsSwitchInfo.CooldownMs = -1;
+                        bHasSwitchInfo = true;
+                    }
                 }
                 else
                 {
@@ -4637,7 +4674,13 @@ namespace Mode_Race
 
             const auto now = std::chrono::steady_clock::now();
             SDK::AMarble* prevMarble = g_CineCam.followedMarble.GetIfValid();
-            const std::string prevName = g_CineCam.followedMarbleName;
+            if (!MemoryHelpers::IsValidLiveUObject(prevMarble))
+            {
+                prevMarble = g_CineCam.lastObservedDirectorMarble.GetIfValid();
+            }
+            const std::string prevName = !g_CineCam.followedMarbleName.empty()
+                ? g_CineCam.followedMarbleName
+                : g_CineCam.lastLoggedViewedPlayer;
             const std::string newName = ExtractMarbleNameUtf8(targetMarble);
             const bool bChangedPlayer = (prevMarble != targetMarble) &&
                 (prevName.empty() || !EqualsIgnoreCase(prevName, newName));
@@ -5407,6 +5450,10 @@ namespace Mode_Race
                 g_CineCam.followedMarble.Store(activeMarble);
                 g_CineCam.followedMarbleName = ExtractMarbleNameUtf8(activeMarble);
                 SeedChaseFromMarbleOrController(playerController, activeMarble);
+                const std::string displayName = g_CineCam.followedMarbleName.empty()
+                    ? activeMarble->GetName()
+                    : g_CineCam.followedMarbleName;
+                LogCameraPlayerSwitch(displayName, activeMarble, "race start", true, nullptr);
             }
         }
         else
@@ -5512,11 +5559,14 @@ namespace Mode_Race
                         //     and detect consecutive deaths of the currently focused marble so we force an out-of-group escape at 5 in a row.
                         if (!aliveMarbles.empty() && !g_CineCam.bDirectorSpringActive)
                         {
+                            const auto activeShot = director->GetActiveShot();
+                            const bool bShotChanged = (static_cast<int>(activeShot) != g_CineCam.lastLoggedShot);
                             UpdateBroadcastViewedPlayerLog(
                                 director,
                                 playerController,
                                 aliveMarbles,
-                                AutoCameraShotTypeToString(director->GetActiveShot()));
+                                AutoCameraShotTypeToString(activeShot),
+                                bShotChanged);
                         }
 
                         {
@@ -6101,7 +6151,11 @@ namespace Mode_Race
 
                             if (chosenSpringMarble)
                             {
-                                const std::string springTargetName = ExtractMarbleNameUtf8(chosenSpringMarble);
+                                std::string springTargetName = ExtractMarbleNameUtf8(chosenSpringMarble);
+                                if (springTargetName.empty())
+                                {
+                                    springTargetName = chosenSpringMarble->GetName();
+                                }
                                 SwitchCooldownInfo springSwitchInfo{};
                                 bool bHasSpringSwitchInfo = false;
                                 if (currentSpringMarble != chosenSpringMarble)
@@ -6446,6 +6500,13 @@ namespace Mode_Race
         else
         {
             SyncPlacementGroupToMarble(marble, g_CineCam.followedMarbleName);
+            const std::string curDisplayName = g_CineCam.followedMarbleName.empty()
+                ? marble->GetName()
+                : g_CineCam.followedMarbleName;
+            if (!curDisplayName.empty() && !EqualsIgnoreCase(g_CineCam.lastLoggedViewedPlayer, curDisplayName))
+            {
+                LogCameraPlayerSwitch(curDisplayName, marble, "chase target", false, nullptr);
+            }
         }
 
         if (g_CineCam.bSuppressPlayerCard && IsPlayerCardCurrentlyVisible(GetActiveMarbleHUD()))

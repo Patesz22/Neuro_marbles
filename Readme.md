@@ -54,8 +54,8 @@ CameraSwitchGroupCooldownMs = 3500
 CameraSwitchOutsideGroupCooldownMs = 6000
 # Extra settle overhead in ms after a camera transition finishes before another marble switch is allowed (default: 600)
 CameraSwitchTransitionOverheadMs = 600
-# Duration in ms of continuous map-piece collision before initiating camera recovery (default: 10000)
-CameraCollisionRecoveryMs = 10000
+# Duration in ms of continuous map-piece collision before initiating camera recovery (default: 5000)
+CameraCollisionRecoveryMs = 5000
 
 ### Twitch configs for manual override from Twitch chat in case something happens
 
