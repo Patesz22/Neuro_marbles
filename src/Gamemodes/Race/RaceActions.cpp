@@ -549,57 +549,7 @@ namespace Mode_Race
 				return std::string("The race is still starting! Wait until the countdown finishes before ") + actionDesc + ".";
 			};
 
-			if (action.ActionName == "race_focus_first_place" ||
-				action.ActionName == "race_focus_second_place" ||
-				action.ActionName == "race_focus_third_place")
-			{
-				if (!raceStartedActionsRegistered)
-				{
-					resp = formatRaceStartWaitMsg("focusing players");
-					break;
-				}
-
-				char focusKey = '1';
-				int focusPosition = 1;
-				if (action.ActionName == "race_focus_second_place")
-				{
-					focusKey = '2';
-					focusPosition = 2;
-				}
-				else if (action.ActionName == "race_focus_third_place")
-				{
-					focusKey = '3';
-					focusPosition = 3;
-				}
-
-				std::string focusSummary;
-				if (FocusMarbleAtPositionSmooth(focusPosition, 0.85f, &focusSummary))
-				{
-					if (bCustomCameraDistanceActive)
-					{
-						SetFocusCameraDistance(desiredRaceCameraDistance);
-					}
-					bSuccess = true;
-					resp = focusSummary.empty() ? GetPositionFocusSummary(focusPosition) : focusSummary;
-				}
-				else if (!focusSummary.empty())
-				{
-					// Blocked by minimum player-switch delay (do NOT fall back to PressKey).
-					bSuccess = false;
-					resp = focusSummary;
-				}
-				else
-				{
-					PressKey(focusKey);
-					if (bCustomCameraDistanceActive)
-					{
-						SetFocusCameraDistance(desiredRaceCameraDistance);
-					}
-					bSuccess = true;
-					resp = GetPositionFocusSummary(focusPosition);
-				}
-			}
-			else if (action.ActionName == "race_focus_random_player")
+			if (action.ActionName == "race_focus_random_player")
 			{
 				if (!raceStartedActionsRegistered)
 				{

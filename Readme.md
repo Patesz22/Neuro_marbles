@@ -41,11 +41,21 @@ KickCooldown = 1
 SizeCooldown = 15
 CameraDistanceCooldown = 0
 
-### Camera Settings (in milliseconds)
-# Minimum delay before the camera switches between players (default: 3000)
-CameraMinPlayerSwitchDelayMs = 3000
-# Duration of continuous map-piece collision before initiating camera recovery (default: 800)
-CameraCollisionRecoveryMs = 800
+### Camera Settings
+# Placement group size around the currently viewed marble (selected rank +/- (size - 1), clamped to 1-1000; default: 100)
+CameraPlacementGroupSize = 100
+# Placement delta threshold inside the group for the short cooldown (+/- 1 to this value; default: 50)
+CameraSwitchNearMaxDelta = 50
+# Cooldown in ms when switching within +/- 1..50 placements inside the current group (default: 2500)
+CameraSwitchNearCooldownMs = 2500
+# Cooldown in ms when switching within 51..100 placements inside the current group (default: 3500)
+CameraSwitchGroupCooldownMs = 3500
+# Cooldown in ms when switching outside the current placement group (default: 6000)
+CameraSwitchOutsideGroupCooldownMs = 6000
+# Extra settle overhead in ms after a camera transition finishes before another marble switch is allowed (default: 600)
+CameraSwitchTransitionOverheadMs = 600
+# Duration in ms of continuous map-piece collision before initiating camera recovery (default: 10000)
+CameraCollisionRecoveryMs = 10000
 
 ### Twitch configs for manual override from Twitch chat in case something happens
 
@@ -147,7 +157,7 @@ src/
 - [x] ~~change "force action menu navigation" to normal action based~~
 - [x] ~~send neuro context on race results (finished, DNF) - without context flooding (top 10 sent)~~
 - [x] ~~make broadcast camera default on race start with dynamic rotation, transparent-aware occlusion recovery, and dedicated opaque obstacle angles~~
-- [x] ~~player focus actions (`race_focus_first_place`, `race_focus_second_place`, `race_focus_third_place`, `race_focus_random_player`, `race_focus_player`)~~
+- [x] ~~player focus actions (`race_focus_random_player`, `race_focus_player`)~~
 - [x] ~~internal placement list ranked by remaining track distance (not straight-line in-air distance)~~
 - [x] ~~action for "exit to main menu" after results~~
 - [x] ~~action for "next random race" after results~~

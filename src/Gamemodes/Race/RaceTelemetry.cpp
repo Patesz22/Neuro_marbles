@@ -2129,7 +2129,19 @@ namespace Mode_Race
                                     globalPerpSq))
                             {
                                 const double improveFactor = (bClampedMax || bClampedMin) ? 0.90 : 0.60;
-                                if (globalPerpSq < perpSq * improveFactor)
+                                bool bAcceptGlobal = (globalPerpSq < perpSq * improveFactor);
+                                // Guard against marbles falling off-track into the void and snapping onto a lower spiral loop
+                                // far ahead of the pack right before KillZ eliminates them.
+                                if (bAcceptGlobal && !g_TrackRoute.bIsClosedLoop && (globalAlong - prevDist) > 10000.0f)
+                                {
+                                    const bool bPlungingFast = (vel.Z < -1800.0);
+                                    const double maxAllowedPerpSq = bPlungingFast ? (250.0 * 250.0) : (450.0 * 450.0);
+                                    if (globalPerpSq > maxAllowedPerpSq)
+                                    {
+                                        bAcceptGlobal = false;
+                                    }
+                                }
+                                if (bAcceptGlobal)
                                 {
                                     alongCm = globalAlong;
                                     perpSq = globalPerpSq;
@@ -3137,7 +3149,23 @@ namespace Mode_Race
             }
         }
 
-        SDK::AMarble* FirstPlaceMarble = GameMode->FindMarbleAtPosition(1);
+        InternalPlacementSnapshot snap{};
+        if (UpdateInternalPlacementList(&snap, false) && snap.bValid && !snap.Entries.empty())
+        {
+            for (const auto& entry : snap.Entries)
+            {
+                if (entry.bFinished && !entry.Name.empty())
+                    return entry.Name;
+            }
+            if (!snap.Entries[0].Name.empty())
+                return snap.Entries[0].Name;
+        }
+
+        SDK::AMarble* FirstPlaceMarble = FindMarbleAtInternalPlacement(1);
+        if (!MemoryHelpers::IsValidLiveUObject(FirstPlaceMarble))
+        {
+            FirstPlaceMarble = GameMode->FindMarbleAtPosition(1);
+        }
         std::string marbleName = ExtractMarbleNameUtf8(FirstPlaceMarble);
         if (!marbleName.empty())
             return marbleName;

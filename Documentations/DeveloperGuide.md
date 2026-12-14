@@ -174,7 +174,7 @@ The mod tracks the current game phase using `ENeuroState` ([GameState.h](../src/
 | `3` | `STAGE_Race_Lobby_Start` | Map chosen, ready to open lobby | `race_start_lobby`, `menu_go_back`, `set_radio_station` |
 | `4` | `STAGE_Race_Game_Joining` | Map loaded, waiting to join | `race_join_game`, `set_radio_station` |
 | `5` | `STAGE_Race_Game_Waiting` | Joined lobby, waiting to start | `race_start_game`, `get_joined_players`, `kick_player`, `set_radio_station` |
-| `6` | `STAGE_Race_Game_Started` | Active race (unlocked after 11s countdown) | `race_focus_first_place`, `race_focus_second_place`, `race_focus_third_place`, `race_focus_random_player`, `race_focus_player`, `set_camera_distance`, `set_global_gravity`, `set_marble_mass`, `set_marble_size`, `set_radio_station` |
+| `6` | `STAGE_Race_Game_Started` | Active race (unlocked after 11s countdown) | `race_focus_random_player`, `race_focus_player`, `set_camera_distance`, `set_global_gravity`, `set_marble_mass`, `set_marble_size`, `set_radio_station` |
 | `7` | `STAGE_Race_Game_Finished` | Race ended, transitioning to results | *(none — automatic transition)* |
 | `8` | `STAGE_Race_Game_At_Results` | Results podium / scoreboard | `result_next_random_map`, `result_exit_race_menu`, `set_radio_station` |
 

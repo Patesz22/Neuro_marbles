@@ -304,10 +304,7 @@ void NeuroMarbles::handleMessage(const NeuroIXWebsocket::NeuroResponse& response
 			resp = "The data format is incorrect. Please provide a string 'username'.";
 		}
 	}
-	else if ((actionName == "race_focus_first_place" ||
-		actionName == "race_focus_second_place" ||
-		actionName == "race_focus_third_place" ||
-		actionName == "race_focus_random_player") &&
+	else if (actionName == "race_focus_random_player" &&
 		currentState == STAGE_Race_Game_Started)
 	{
 		bQueueAction = true;

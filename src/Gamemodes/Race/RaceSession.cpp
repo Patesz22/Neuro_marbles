@@ -110,9 +110,6 @@ namespace Mode_Race
 	NeuroIXWebsocket::Action actRaceJoinGame("race_join_game", "Spawn your own marble into the race!", empty_schema);
 	NeuroIXWebsocket::Action actRaceStartGame("race_start_game", "Start the race on the current map once chat has finished joining or the lobby is full.", empty_schema);
 
-	NeuroIXWebsocket::Action actRaceFocusFirst("race_focus_first_place", "Focus the first place player in view", empty_schema);
-	NeuroIXWebsocket::Action actRaceFocusSecond("race_focus_second_place", "Focus the second place player in view", empty_schema);
-	NeuroIXWebsocket::Action actRaceFocusThird("race_focus_third_place", "Focus the third place player in view", empty_schema);
 	NeuroIXWebsocket::Action actRaceFocusRandom("race_focus_random_player", "Focus a random active player in view", empty_schema);
 	NeuroIXWebsocket::Action actResultMainMenu("result_exit_race_menu", "Exit to main menu after seeing the results.", empty_schema);
 	NeuroIXWebsocket::Action actResultNextRandomMap("result_next_random_map", "Start the next map, randomly", empty_schema);
@@ -581,7 +578,7 @@ namespace Mode_Race
 			}
 		}
 
-		msg += " Focus actions (race_focus_first_place, race_focus_second_place, race_focus_third_place), camera distance control (set_camera_distance), and race modifiers (set_global_gravity, set_marble_mass, set_marble_size) are now unlocked.";
+		msg += " Focus actions (race_focus_random_player, race_focus_player), camera distance control (set_camera_distance), and race modifiers (set_global_gravity, set_marble_mass, set_marble_size) are now unlocked.";
 		return msg;
 	}
 

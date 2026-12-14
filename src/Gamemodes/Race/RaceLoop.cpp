@@ -485,10 +485,9 @@ namespace Mode_Race
 			if (!raceStartedActionsRegistered && now >= raceStartActionsReadyTime)
 			{
 				std::vector<NeuroIXWebsocket::Action> actionsToRegister = {
-					actRaceFocusFirst,
-					actRaceFocusSecond,
-					actRaceFocusThird
+					actRaceFocusRandom
 				};
+				if (actRaceFocusPlayer) actionsToRegister.push_back(*actRaceFocusPlayer);
 				if (actSetGlobalGravity) actionsToRegister.push_back(*actSetGlobalGravity);
 				if (actSetMarbleMass) actionsToRegister.push_back(*actSetMarbleMass);
 				if (actSetMarbleSize) actionsToRegister.push_back(*actSetMarbleSize);
