@@ -27,8 +27,12 @@ private:
 		virtual std::streamsize xsputn(const char* s, std::streamsize n) override;
 		virtual int sync() override;
 	private:
+		void writeRawLocked(const char* s, std::streamsize n);
+		void writePrefixIfNeededLocked();
+
 		std::streambuf* originalBuffer;
 		std::ofstream& outFile;
+		bool atLineStart;
 	};
 
 	static DualStreamBuf* customBuf;

@@ -13,19 +13,60 @@ Logger::DualStreamBuf* Logger::customBuf = nullptr;
 
 // --- DualStreamBuf Implementation ---
 Logger::DualStreamBuf::DualStreamBuf(std::streambuf* original, std::ofstream& file)
-	: originalBuffer(original), outFile(file)
+	: originalBuffer(original), outFile(file), atLineStart(true)
 {}
+
+void Logger::DualStreamBuf::writeRawLocked(const char* s, std::streamsize n)
+{
+	if (n <= 0)
+		return;
+	if (originalBuffer) originalBuffer->sputn(s, n);
+	if (outFile.is_open()) outFile.write(s, n);
+}
+
+void Logger::DualStreamBuf::writePrefixIfNeededLocked()
+{
+	if (!atLineStart)
+		return;
+
+	const auto now = std::chrono::system_clock::now();
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+	const std::time_t now_c = std::chrono::system_clock::to_time_t(now);
+	std::tm timeInfo{};
+	localtime_s(&timeInfo, &now_c);
+
+	char prefix[32];
+	const int len = std::snprintf(prefix, sizeof(prefix), "[%02d:%02d:%02d.%03lld] ",
+		timeInfo.tm_hour,
+		timeInfo.tm_min,
+		timeInfo.tm_sec,
+		static_cast<long long>(ms.count()));
+	if (len > 0)
+	{
+		writeRawLocked(prefix, static_cast<std::streamsize>(len));
+	}
+	atLineStart = false;
+}
 
 int Logger::DualStreamBuf::overflow(int c)
 {
 	if (c != EOF)
 	{
 		std::lock_guard<std::mutex> lock(Logger::logMutex);
-		if (originalBuffer) originalBuffer->sputc(c);
+		const char ch = static_cast<char>(c);
+		if (ch != '\n' && ch != '\r')
+		{
+			writePrefixIfNeededLocked();
+		}
+		if (originalBuffer) originalBuffer->sputc(ch);
 		if (outFile.is_open())
 		{
-			outFile.put(c);
-			if (c == '\n') outFile.flush();
+			outFile.put(ch);
+			if (ch == '\n') outFile.flush();
+		}
+		if (ch == '\n')
+		{
+			atLineStart = true;
 		}
 	}
 	return c;
@@ -33,11 +74,37 @@ int Logger::DualStreamBuf::overflow(int c)
 
 std::streamsize Logger::DualStreamBuf::xsputn(const char* s, std::streamsize n)
 {
+	if (!s || n <= 0)
+		return 0;
+
 	std::lock_guard<std::mutex> lock(Logger::logMutex);
-	if (originalBuffer) originalBuffer->sputn(s, n);
+	std::streamsize i = 0;
+	while (i < n)
+	{
+		if (s[i] == '\n' || s[i] == '\r')
+		{
+			const char ch = s[i];
+			writeRawLocked(&ch, 1);
+			if (ch == '\n')
+			{
+				atLineStart = true;
+			}
+			++i;
+			continue;
+		}
+
+		writePrefixIfNeededLocked();
+
+		const std::streamsize start = i;
+		while (i < n && s[i] != '\n' && s[i] != '\r')
+		{
+			++i;
+		}
+		writeRawLocked(s + start, i - start);
+	}
+
 	if (outFile.is_open())
 	{
-		outFile.write(s, n);
 		outFile.flush(); // Ensure real-time logging for crash debugging
 	}
 	return n;
