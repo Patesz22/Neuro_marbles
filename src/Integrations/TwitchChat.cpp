@@ -6,6 +6,7 @@
 
 #include "json/json.hpp"
 #include "Core/Config.h"
+#include "Gamemodes/Race/Race.h"
 
 std::queue<TwitchOverride> OverrideQueue;
 std::mutex OverrideMutex;
@@ -101,9 +102,6 @@ void TwitchChatClient::HandleIrcLine(std::string_view line)
         return;
     }
 
-    if (m_adminUsers.empty())
-        return;
-
     // Skip optional IRCv3 tags (@key=val;... )
     size_t prefixStart = 0;
     if (line.front() == '@')
@@ -130,17 +128,25 @@ void TwitchChatClient::HandleIrcLine(std::string_view line)
     if (textStart == std::string_view::npos)
         return;
 
-    // Fast-path exit: skip normal chat traffic with zero heap allocations or admin lookups
-    const std::string_view text = TrimWhitespaceView(line.substr(textStart + 2));
-    if (!text.starts_with("!#override_"))
-        return;
-
     std::string_view sender;
     const size_t exclaimPos = line.find('!', prefixStart + 1);
     if (exclaimPos != std::string_view::npos && exclaimPos < prefixSpace)
     {
         sender = line.substr(prefixStart + 1, exclaimPos - (prefixStart + 1));
     }
+
+    if (!sender.empty())
+    {
+        Mode_Race::NotifyCameraTwitchChatter(std::string(sender));
+    }
+
+    if (m_adminUsers.empty())
+        return;
+
+    // Fast-path exit: skip normal chat traffic with zero admin lookups
+    const std::string_view text = TrimWhitespaceView(line.substr(textStart + 2));
+    if (!text.starts_with("!#override_"))
+        return;
 
     if (!IsAuthorizedAdmin(sender))
         return;

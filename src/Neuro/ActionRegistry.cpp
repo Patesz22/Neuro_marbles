@@ -134,9 +134,6 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 			if (Mode_Race::AreRaceStartedActionsReady())
 			{
 				std::vector<NeuroIXWebsocket::Action> actionsToRegister = {
-					Mode_Race::actRaceFocusFirst,
-					Mode_Race::actRaceFocusSecond,
-					Mode_Race::actRaceFocusThird,
 					Mode_Race::actRaceFocusRandom
 				};
 				if (Mode_Race::actRaceFocusPlayer) actionsToRegister.push_back(*Mode_Race::actRaceFocusPlayer);
@@ -151,9 +148,6 @@ void RegisterAStage(EActionRegistry operation, ENeuroState targetStage, NeuroMar
 		else
 		{
 			unregisterStageActions({
-				"race_focus_first_place",
-				"race_focus_second_place",
-				"race_focus_third_place",
 				"race_focus_random_player",
 				"race_focus_player",
 				"set_global_gravity",

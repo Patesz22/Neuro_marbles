@@ -116,9 +116,8 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 **Active Race**
 | Action | Stage | Parameters | Description |
 |---|---|---|---|
-| `race_focus_first_place` | `6` | *(none)* | Focuses camera on 1st place (available after the 11s start countdown). |
-| `race_focus_second_place` | `6` | *(none)* | Focuses camera on 2nd place (available after the 11s start countdown). |
-| `race_focus_third_place` | `6` | *(none)* | Focuses camera on 3rd place (available after the 11s start countdown). |
+| `race_focus_random_player` | `6` | *(none)* | Focuses camera on a random active player (available after the 11s start countdown). |
+| `race_focus_player` | `6` | `{"username": "<string>"}` | Focuses camera on the specified player if they are active in the race (available after the 11s start countdown). |
 | `set_camera_distance` | `6` | `{"distance": <number>}` | Sets the camera distance (`150`–`6000`, `1500` default) from the focused marble / free camera (available after the 11s start countdown). |
 | `set_global_gravity` | `6` | `{"amount": <number>, "duration": <int>}` | Changes global gravity (`-3920` default) for `duration` seconds (available after the 11s start countdown). |
 | `set_marble_mass` | `6` | `{"username": "<string>", "amount": <number>}` | Sets a marble's mass in kg (`37.88` default) for 15 seconds (available after the 11s start countdown). |
@@ -147,7 +146,8 @@ Queues an integration action directly for the active gamemode handler (`Mode_Men
 !#override_action select_community_map {"map_name":"Space Track"}
 !#override_action get_joined_players {"amount":15}
 !#override_action kick_player {"username":"SomeViewer"}
-!#override_action race_focus_first_place
+!#override_action race_focus_random_player
+!#override_action race_focus_player {"username":"SomeViewer"}
 !#override_action set_camera_distance {"distance":400}
 !#override_action set_global_gravity {"amount":-100,"duration":3}
 !#override_action set_marble_mass {"username":"SomeViewer","amount":80}

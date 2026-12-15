@@ -2,6 +2,17 @@
  
 Neuro-sama *Marbles On Stream* game integration based on <u>[neuro-sdk](https://github.com/VedalAI/neuro-sdk)</u> using <u>[neuro-sdk-c++](https://github.com/chris-pie/neuro-sdk-websocketpp)</u>
 
+## Main Features
+
+- **Full Neuro SDK Game Automation** - Navigates menus, switches between Standard, Laps, and Community tracks (including map/creator search), manages lobbies, starts races, and handles post-race flow automatically.
+- **Live Commentary Context** - Feeds Neuro real-time race updates (standings, close battles, gaps, finishes, batched eliminations, and race results).
+- **Custom Track-Distance Ranker** - Ranks racers by actual remaining track distance along the map route rather than straight-line distance.
+- **Smart Cinematic Camera** - Collision-free broadcast and chase camera with occlusion recovery and weighted smart switching that highlights battles, dense packs, climbers, recent Twitch chatters, and sabotaged marbles.
+- **Interactive Race Modifiers & Controls** - Lets Neuro modify gravity, marble mass, marble size, and camera distance, and kick players (with configurable cooldowns and protected users).
+- **Online Radio & Custom Loading Screens** - Streams configurable HTTP/HTTPS radio stations and supports custom HTTPS loading screen images.
+- **Twitch Admin Overrides & Logging** - Includes read-only Twitch IRC `!#override_*` failsafe commands for admins.
+- **Full `config.txt` customization options**.
+
 ---
 
 ## Usage and Installation
@@ -41,6 +52,46 @@ KickCooldown = 1
 SizeCooldown = 15
 CameraDistanceCooldown = 0
 
+### Camera Settings
+# Placement group size around the currently viewed marble (selected rank +/- (size - 1), clamped to 1-1000; default: 100)
+CameraPlacementGroupSize = 100
+# Placement delta threshold inside the group for the short cooldown (+/- 1 to this value; default: 50)
+CameraSwitchNearMaxDelta = 50
+# Cooldown in ms when switching within +/- 1..50 placements inside the current group (default: 2500)
+CameraSwitchNearCooldownMs = 2500
+# Cooldown in ms when switching within 51..100 placements inside the current group (default: 3500)
+CameraSwitchGroupCooldownMs = 3500
+# Cooldown in ms when switching outside the current placement group (default: 6000)
+CameraSwitchOutsideGroupCooldownMs = 6000
+# Extra settle overhead in ms after a camera transition finishes before another marble switch is allowed (default: 600)
+CameraSwitchTransitionOverheadMs = 600
+# Duration in ms of continuous map-piece collision before initiating camera recovery (default: 5000)
+CameraCollisionRecoveryMs = 5000
+
+### Smart Weighted Camera Switching (optional, all have defaults)
+# Enable/disable the smart weighted marble switching system (true/false; default: true)
+CameraSmartSwitchingEnabled = true
+# Weight multiplier for close battles / duels (<= 8m gap; default: 1.60)
+CameraWeightBattle = 1.60
+# Weight multiplier for dense marble packs (+/- 20m window & hot track buckets; default: 1.35)
+CameraWeightPack = 1.35
+# Weight multiplier for fast climbers / overtakers over the last 3s (default: 1.25)
+CameraWeightClimber = 1.25
+# Weight multiplier for viewers who recently chatted in Twitch chat (default: 1.15)
+CameraWeightChatter = 1.15
+# Weight multiplier for Neuro's own marble when racing (default: 1.30)
+CameraWeightNeuroMarble = 1.30
+# Temporary spotlight weight for marbles recently hit by set_marble_mass / set_marble_size (default: 3.20)
+CameraWeightModifierSpotlight = 3.20
+# Minimum dwell time in ms on the current marble before an opportunistic smart cut (default: 5000)
+CameraMinDwellMs = 5000
+# Target dwell time in ms over which current-marble stickiness decays to 1.0x (default: 12000)
+CameraTargetDwellMs = 12000
+# Score multiplier a challenger must exceed over the current marble's effective weight to switch (default: 1.35)
+CameraSwitchHysteresis = 1.35
+# Power-law sampling sharpness across Top-K candidates (higher = picks #1 more often; default: 1.35)
+CameraSelectionTemperature = 1.35
+
 ### Twitch configs for manual override from Twitch chat in case something happens
 
 # The username of the channel from which the bot will read the messages
@@ -79,8 +130,9 @@ DebugWidgetInspector = 0
 
 ---
 
-## Twitch Override Commands
-See [`Documentations/Twitch.md`](./Documentations/Twitch.md) for the full list of `!#override_state`, `!#override_button`, and `!#override_action` commands, stage IDs, payloads, and examples.
+## Documentation & Twitch Override Commands
+- **Programmer's / Contributor's Guide:** See [`Documentations/DeveloperGuide.md`](./Documentations/DeveloperGuide.md) for architecture, threading & UE safety rules, subsystem deep dives, and step-by-step guides for adding actions or gamemodes.
+- **Twitch Override Commands:** See [`Documentations/Twitch.md`](./Documentations/Twitch.md) for the full list of `!#override_state`, `!#override_button`, and `!#override_action` commands, stage IDs, payloads, and examples.
 
 ---
 
@@ -100,6 +152,23 @@ See [`Documentations/Twitch.md`](./Documentations/Twitch.md) for the full list o
 
 ---
 
+## Project Structure
+
+```text
+src/
+  Audio/          Online radio streaming and in-game music muting (RadioPlayer)
+  Core/           Entry point, config loader, logging, GameState, Win32 frame-synced GameThreadHook, utils
+  Gamemodes/
+    Menu/         Menu navigation, track category switching, community map search
+    Race/         Race actions, broadcast camera, controls, loop, session state, track-distance telemetry
+    Royale/       Royale mode scaffolding
+  Integrations/   Read-only Twitch IRC client for admin !#override_* commands
+  Neuro/          Neuro WebSocket client, action schemas (ComplexActions), stage ActionRegistry
+  UI/             Custom HTTPS loading screen image injection (LoadingScreenManager)
+```
+
+---
+
 ## Acknowledgements
 
 * **[neuro-sdk](https://github.com/VedalAI/neuro-sdk) by Vedal987**, under MIT License
@@ -112,39 +181,3 @@ See [`Documentations/Twitch.md`](./Documentations/Twitch.md) for the full list o
 ## License
 
 [MIT License](LICENSE)
-
----
-
-## Todo
-
-- [ ] more gamemodes
-- [x] ~~Organize project files~~
-- [x] ~~support for community maps~~ (and laps maps)
-- [x] ~~change "force action menu navigation" to normal action based~~
-- [x] ~~send neuro context on race results (finished, DNF) - without context flooding (top 10 sent)~~
-- [x] ~~make camera automatically rotate on race start~~ **manual action**
-- [x] ~~action for "exit to main menu" after results~~
-- [x] ~~action for "next random race" after results~~
-- [ ] make the code "neuro proof"
-- [x] ~~send context on what's happening in game, so neuro can sort of "commentate"~~
-- [x] ~~increase the frequency of neuro getting context on alive/dead/finished players (without context flooding)~~
-- [ ] add modifier actions
-  - [x] ~~I've seen a SetGravity function eg.~~
-  - [x] ~~SetMassInKgs~~
-  - [x] ~~SetMarbleSize~~
-  - [x] ~~Set camera distance (`set_camera_distance`)~~
-  - [ ] Investigate UCheatManager class
-  - [ ] GodMode
-  - [ ] BoostMarble
-  - [ ] DestroyMarble
-
-- [x] ~~action for kicking player(s) + send neuro context on joined players (action)~~
-- [x] ~~add config file support~~
-- [x] ~~online radio streaming (`set_radio_station`)~~
-~~- [ ] increase the lobby size~~
-  ~~* there is a function for this, but the official max is 1000 players so increasing it to 2k would be detected server side (ban probably)~~
-  ~~* maybe ask the devs to allow us to use lobbies with more players~~
-- [x] ~~Add twitch chat manual override for specific user~~
-- [x] ~~Add console and file logging~~
-- [x] ~~Add automated E2E testing harness (`Tests/`)~~
-

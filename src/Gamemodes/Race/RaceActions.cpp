@@ -549,42 +549,7 @@ namespace Mode_Race
 				return std::string("The race is still starting! Wait until the countdown finishes before ") + actionDesc + ".";
 			};
 
-			if (action.ActionName == "race_focus_first_place" ||
-				action.ActionName == "race_focus_second_place" ||
-				action.ActionName == "race_focus_third_place")
-			{
-				if (!raceStartedActionsRegistered)
-				{
-					resp = formatRaceStartWaitMsg("focusing players");
-					break;
-				}
-
-				char focusKey = '1';
-				int focusPosition = 1;
-				if (action.ActionName == "race_focus_second_place")
-				{
-					focusKey = '2';
-					focusPosition = 2;
-				}
-				else if (action.ActionName == "race_focus_third_place")
-				{
-					focusKey = '3';
-					focusPosition = 3;
-				}
-
-				if (!FocusMarbleAtPositionSmooth(focusPosition, 0.85f))
-				{
-					PressKey(focusKey);
-				}
-				if (bCustomCameraDistanceActive)
-				{
-					SetFocusCameraDistance(desiredRaceCameraDistance);
-				}
-
-				bSuccess = true;
-				resp = GetPositionFocusSummary(focusPosition);
-			}
-			else if (action.ActionName == "race_focus_random_player")
+			if (action.ActionName == "race_focus_random_player")
 			{
 				if (!raceStartedActionsRegistered)
 				{
@@ -842,6 +807,7 @@ namespace Mode_Race
 						}
 
 						TargetMarble->SetMassInKgs(static_cast<float>(requestedAmount));
+						NotifyCameraMarbleModified(requestedUsername, "mass");
 						Logger::Printf("[Action]: Set %s's mass to %.2f\n", requestedUsername.c_str(), requestedAmount);
 						bSuccess = true;
 						resp = "Changed the mass for " + requestedUsername + "!";
@@ -910,6 +876,7 @@ namespace Mode_Race
 						newScale.Z = static_cast<float>(requestedAmount);
 
 						TargetMarble->SetActorScale3D(newScale);
+						NotifyCameraMarbleModified(requestedUsername, "size");
 						Logger::Printf("[Action]: Set %s's size to %.2f\n", requestedUsername.c_str(), requestedAmount);
 						bSuccess = true;
 						resp = "Changed size for " + requestedUsername + "!";

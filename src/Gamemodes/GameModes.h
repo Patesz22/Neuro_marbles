@@ -28,9 +28,6 @@ namespace Mode_Race
     extern NeuroIXWebsocket::Action actRaceStartLobby;
     extern NeuroIXWebsocket::Action actRaceJoinGame;
     extern NeuroIXWebsocket::Action actRaceStartGame;
-    extern NeuroIXWebsocket::Action actRaceFocusFirst;
-    extern NeuroIXWebsocket::Action actRaceFocusSecond;
-    extern NeuroIXWebsocket::Action actRaceFocusThird;
     extern NeuroIXWebsocket::Action actRaceFocusRandom;
     extern NeuroIXWebsocket::Action actResultMainMenu;
     extern NeuroIXWebsocket::Action actResultNextRandomMap;

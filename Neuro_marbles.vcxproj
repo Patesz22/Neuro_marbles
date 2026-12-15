@@ -155,6 +155,7 @@
     <ClCompile Include="src\Gamemodes\Menu\MenuMaps.cpp" />
     <ClCompile Include="src\Gamemodes\Race\RaceCommon.cpp" />
     <ClCompile Include="src\Gamemodes\Race\RaceCamera.cpp" />
+    <ClCompile Include="src\Gamemodes\Race\RaceCameraSelector.cpp" />
     <ClCompile Include="src\Gamemodes\Race\RaceControls.cpp" />
     <ClCompile Include="src\Gamemodes\Race\RaceTelemetry.cpp" />
     <ClCompile Include="src\Gamemodes\Race\RaceSession.cpp" />
@@ -192,6 +193,7 @@
     <ClInclude Include="src\Gamemodes\Menu\Menu.h" />
     <ClInclude Include="src\Gamemodes\Menu\MenuInternal.h" />
     <ClInclude Include="src\Gamemodes\Race\Race.h" />
+    <ClInclude Include="src\Gamemodes\Race\RaceCameraSelector.h" />
     <ClInclude Include="src\Gamemodes\Race\RaceInternal.h" />
     <ClInclude Include="src\Gamemodes\Race\RaceStateInternal.h" />
     <ClInclude Include="Dependencies\OpenSSL\include\openssl\aes.h" />

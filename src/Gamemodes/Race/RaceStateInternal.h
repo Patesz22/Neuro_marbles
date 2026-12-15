@@ -34,8 +34,10 @@ namespace Mode_Race::Session
 		int consecutiveLeaderSamples = 0;
 		std::string lastAnnouncedLeader;
 
-		// Rolling 2.5s elimination burst window
+		// Batched elimination accumulation (waits for >=10 deaths + wave settle to emit fewer, larger silent contexts)
 		std::chrono::steady_clock::time_point elimBurstWindowStart{};
+		std::chrono::steady_clock::time_point elimLastIncreaseTime{};
+		std::chrono::steady_clock::time_point lastElimContextTime{};
 		int elimBurstCount = 0;
 		int lastSampleEliminatedCount = 0;
 
@@ -65,6 +67,8 @@ namespace Mode_Race::Session
 			consecutiveLeaderSamples = 0;
 			lastAnnouncedLeader.clear();
 			elimBurstWindowStart = {};
+			elimLastIncreaseTime = {};
+			lastElimContextTime = {};
 			elimBurstCount = 0;
 			lastSampleEliminatedCount = 0;
 			sentFinished1st = false;
