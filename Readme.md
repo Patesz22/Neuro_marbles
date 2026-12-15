@@ -2,6 +2,17 @@
  
 Neuro-sama *Marbles On Stream* game integration based on <u>[neuro-sdk](https://github.com/VedalAI/neuro-sdk)</u> using <u>[neuro-sdk-c++](https://github.com/chris-pie/neuro-sdk-websocketpp)</u>
 
+## Main Features
+
+- **Full Neuro SDK Game Automation** - Navigates menus, switches between Standard, Laps, and Community tracks (including map/creator search), manages lobbies, starts races, and handles post-race flow automatically.
+- **Live Commentary Context** - Feeds Neuro real-time race updates (standings, close battles, gaps, finishes, batched eliminations, and race results).
+- **Custom Track-Distance Ranker** - Ranks racers by actual remaining track distance along the map route rather than straight-line distance.
+- **Smart Cinematic Camera** - Collision-free broadcast and chase camera with occlusion recovery and weighted smart switching that highlights battles, dense packs, climbers, recent Twitch chatters, and sabotaged marbles.
+- **Interactive Race Modifiers & Controls** - Lets Neuro modify gravity, marble mass, marble size, and camera distance, and kick players (with configurable cooldowns and protected users).
+- **Online Radio & Custom Loading Screens** - Streams configurable HTTP/HTTPS radio stations and supports custom HTTPS loading screen images.
+- **Twitch Admin Overrides & Logging** - Includes read-only Twitch IRC `!#override_*` failsafe commands for admins.
+- **Full `config.txt` customization options**.
+
 ---
 
 ## Usage and Installation
