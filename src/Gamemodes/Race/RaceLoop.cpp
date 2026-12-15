@@ -464,6 +464,7 @@ namespace Mode_Race
 			}
 			else if (raceStartedActionsRegistered && now >= nextCinematicCameraRetryTime)
 			{
+				SetCameraSelfCharacterName(state.ActiveCharacterName);
 				std::string cineTargetName;
 				if (SetCinematicCameraEnabled(true, &cineTargetName))
 				{
@@ -496,6 +497,7 @@ namespace Mode_Race
 
 				client.sendRegisterActions(actionsToRegister);
 
+				SetCameraSelfCharacterName(state.ActiveCharacterName);
 				std::string cineTargetName;
 				if (SetCinematicCameraEnabled(true, &cineTargetName))
 				{

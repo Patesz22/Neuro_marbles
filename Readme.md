@@ -57,6 +57,30 @@ CameraSwitchTransitionOverheadMs = 600
 # Duration in ms of continuous map-piece collision before initiating camera recovery (default: 5000)
 CameraCollisionRecoveryMs = 5000
 
+### Smart Weighted Camera Switching (optional, all have defaults)
+# Enable/disable the smart weighted marble switching system (true/false; default: true)
+CameraSmartSwitchingEnabled = true
+# Weight multiplier for close battles / duels (<= 8m gap; default: 1.60)
+CameraWeightBattle = 1.60
+# Weight multiplier for dense marble packs (+/- 20m window & hot track buckets; default: 1.35)
+CameraWeightPack = 1.35
+# Weight multiplier for fast climbers / overtakers over the last 3s (default: 1.25)
+CameraWeightClimber = 1.25
+# Weight multiplier for viewers who recently chatted in Twitch chat (default: 1.15)
+CameraWeightChatter = 1.15
+# Weight multiplier for Neuro's own marble when racing (default: 1.30)
+CameraWeightNeuroMarble = 1.30
+# Temporary spotlight weight for marbles recently hit by set_marble_mass / set_marble_size (default: 3.20)
+CameraWeightModifierSpotlight = 3.20
+# Minimum dwell time in ms on the current marble before an opportunistic smart cut (default: 5000)
+CameraMinDwellMs = 5000
+# Target dwell time in ms over which current-marble stickiness decays to 1.0x (default: 12000)
+CameraTargetDwellMs = 12000
+# Score multiplier a challenger must exceed over the current marble's effective weight to switch (default: 1.35)
+CameraSwitchHysteresis = 1.35
+# Power-law sampling sharpness across Top-K candidates (higher = picks #1 more often; default: 1.35)
+CameraSelectionTemperature = 1.35
+
 ### Twitch configs for manual override from Twitch chat in case something happens
 
 # The username of the channel from which the bot will read the messages

@@ -149,6 +149,9 @@ namespace Mode_Race
 	bool SetCinematicCameraEnabled(bool bEnable, std::string* outTargetName = nullptr);
 	void UpdateCinematicCamera(bool bUseCustomDistance, float customDistance);
 	void ResetCinematicCameraState();
+	void NotifyCameraTwitchChatter(const std::string& username);
+	void NotifyCameraMarbleModified(const std::string& username, const char* modifierKind);
+	void SetCameraSelfCharacterName(const std::string& characterName);
 
 	SDK::AMarbleRaceGameMode* GetMarbleGameMode();
 	bool IsRaceJoinable();

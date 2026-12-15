@@ -94,4 +94,9 @@ namespace Mode_Race::Internal
 	void ResetSurvivalGraceCache();
 	void ResetCachedWinnerSnapshot();
 	void ResetTrackPlacementCache();
+	bool GetMarbleTrackOffCourseMetrics(
+		SDK::AMarble* marble,
+		float& outPerpDistMeters,
+		float& outBelowTrackMeters,
+		float& outBelowRouteMinZMeters);
 }

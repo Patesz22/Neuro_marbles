@@ -807,6 +807,7 @@ namespace Mode_Race
 						}
 
 						TargetMarble->SetMassInKgs(static_cast<float>(requestedAmount));
+						NotifyCameraMarbleModified(requestedUsername, "mass");
 						Logger::Printf("[Action]: Set %s's mass to %.2f\n", requestedUsername.c_str(), requestedAmount);
 						bSuccess = true;
 						resp = "Changed the mass for " + requestedUsername + "!";
@@ -875,6 +876,7 @@ namespace Mode_Race
 						newScale.Z = static_cast<float>(requestedAmount);
 
 						TargetMarble->SetActorScale3D(newScale);
+						NotifyCameraMarbleModified(requestedUsername, "size");
 						Logger::Printf("[Action]: Set %s's size to %.2f\n", requestedUsername.c_str(), requestedAmount);
 						bSuccess = true;
 						resp = "Changed size for " + requestedUsername + "!";

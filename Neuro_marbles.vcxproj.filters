@@ -99,6 +99,9 @@
     <ClCompile Include="src\Gamemodes\Race\RaceCamera.cpp">
       <Filter>src\Gamemodes\Race</Filter>
     </ClCompile>
+    <ClCompile Include="src\Gamemodes\Race\RaceCameraSelector.cpp">
+      <Filter>src\Gamemodes\Race</Filter>
+    </ClCompile>
     <ClCompile Include="src\Gamemodes\Race\RaceControls.cpp">
       <Filter>src\Gamemodes\Race</Filter>
     </ClCompile>
@@ -207,6 +210,9 @@
       <Filter>src\Gamemodes\Race</Filter>
     </ClInclude>
     <ClInclude Include="src\Gamemodes\Race\RaceInternal.h">
+      <Filter>src\Gamemodes\Race</Filter>
+    </ClInclude>
+    <ClInclude Include="src\Gamemodes\Race\RaceCameraSelector.h">
       <Filter>src\Gamemodes\Race</Filter>
     </ClInclude>
     <ClInclude Include="src\Gamemodes\Race\RaceStateInternal.h">

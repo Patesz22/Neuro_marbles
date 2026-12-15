@@ -3,6 +3,8 @@
 #include <chrono>
 #include <cmath>
 #include <cwchar>
+#include <functional>
+#include <queue>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -78,9 +80,16 @@ namespace Mode_Race
             bool bIsClosedLoop = false;
             float TotalLengthCm = 0.0f;
             float FinishDistCm = 0.0f;
+            float MaxRawSegmentCm = 0.0f;
+            float MinRouteZ = 0.0f;
+            bool bHasMinRouteZ = false;
             SDK::FVector FallbackFinishPos{ 0.0, 0.0, 0.0 };
             bool bHasFallbackFinishPos = false;
             size_t SourcePieceCount = 0;
+            size_t UsedChainPieceCount = 0;
+            bool bChainReachedStart = false;
+            bool bChainReachedFinish = false;
+            std::string BuildMethod;
             bool bHadRouteProvider = false;
             bool bLoggedFallback = false;
             int LastLapsCheckpointCount = 0;
@@ -91,6 +100,7 @@ namespace Mode_Race
             std::unordered_map<int32_t, MarbleProgressHint> MarbleHints;
             InternalPlacementSnapshot LastPlacement;
             std::chrono::steady_clock::time_point LastPlacementUpdate{};
+            std::chrono::steady_clock::time_point LastRankerLogTime{};
         };
 
         TrackRouteCache g_TrackRoute;
@@ -471,7 +481,8 @@ namespace Mode_Race
             float minDistCm,
             float maxDistCm,
             float& outAlongDistCm,
-            double& outPerpDistSq)
+            double& outPerpDistSq,
+            SDK::FVector* outClosestPoint = nullptr)
         {
             if (pts.size() < 2 || !IsFiniteVec(worldPos))
                 return false;
@@ -479,6 +490,7 @@ namespace Mode_Race
             bool bFound = false;
             double bestDistSq = 1e30;
             float bestAlong = 0.0f;
+            SDK::FVector bestProj{ 0.0, 0.0, 0.0 };
 
             for (size_t i = 0; i + 1 < pts.size(); ++i)
             {
@@ -513,6 +525,7 @@ namespace Mode_Race
                 {
                     bestDistSq = dSq;
                     bestAlong = segStart + static_cast<float>(t) * (segEnd - segStart);
+                    bestProj = proj;
                     bFound = true;
                 }
             }
@@ -521,6 +534,8 @@ namespace Mode_Race
             {
                 outAlongDistCm = bestAlong;
                 outPerpDistSq = bestDistSq;
+                if (outClosestPoint)
+                    *outClosestPoint = bestProj;
             }
             return bFound;
         }
@@ -530,7 +545,11 @@ namespace Mode_Race
             ETrackRouteSource source,
             bool bIsClosedLoop,
             const TrackWorldContext& ctx,
-            size_t sourcePieceCount = 0)
+            size_t sourcePieceCount = 0,
+            const char* buildMethod = "Direct",
+            size_t usedChainPieces = 0,
+            bool bReachedStart = true,
+            bool bReachedFinish = true)
         {
             if (rawPoints.size() < 2)
                 return;
@@ -717,9 +736,23 @@ namespace Mode_Race
                 }
             }
 
-            // 3. Subdivide long segments (> 250cm) so windowed projection stays smooth around curves & drops.
+            // 3. Subdivide long segments smoothly so windowed projection stays accurate around curves & drops.
+            double totalRawLen = 0.0;
+            double maxRawSeg = 0.0;
+            for (size_t i = 1; i < cleaned.size(); ++i)
+            {
+                const double segLen = std::sqrt(DistSq3D(cleaned[i - 1], cleaned[i]));
+                if (std::isfinite(segLen) && segLen >= 1.0)
+                {
+                    totalRawLen += segLen;
+                    if (segLen > maxRawSeg)
+                        maxRawSeg = segLen;
+                }
+            }
+
+            const double targetStepCm = (std::max)(200.0, totalRawLen / 1200.0);
             std::vector<RouteSamplePoint> samples;
-            samples.reserve(cleaned.size() * 2);
+            samples.reserve((std::min)(static_cast<size_t>(1800), cleaned.size() * 4));
             float cumDist = 0.0f;
             samples.push_back(RouteSamplePoint{ cleaned[0], 0.0f });
             for (size_t i = 1; i < cleaned.size(); ++i)
@@ -730,7 +763,7 @@ namespace Mode_Race
                 if (!std::isfinite(segLen) || segLen < 1.0)
                     continue;
 
-                const int subSteps = std::clamp(static_cast<int>(std::ceil(segLen / 250.0)), 1, 24);
+                const int subSteps = std::clamp(static_cast<int>(std::ceil(segLen / targetStepCm)), 1, 200);
                 for (int s = 1; s <= subSteps; ++s)
                 {
                     const double frac = static_cast<double>(s) / static_cast<double>(subSteps);
@@ -761,12 +794,30 @@ namespace Mode_Race
                 }
             }
 
+            double minZ = samples[0].Pos.Z;
+            for (const auto& sp : samples)
+            {
+                if (sp.Pos.Z < minZ)
+                    minZ = sp.Pos.Z;
+            }
+            if (ctx.bHasFinishPos && ctx.FinishPos.Z < minZ)
+            {
+                minZ = ctx.FinishPos.Z;
+            }
+
             g_TrackRoute.Points = std::move(samples);
             g_TrackRoute.Source = source;
             g_TrackRoute.bIsClosedLoop = bIsClosedLoop;
             g_TrackRoute.TotalLengthCm = cumDist;
             g_TrackRoute.FinishDistCm = (finishDistCm > 50.0f) ? finishDistCm : cumDist;
+            g_TrackRoute.MaxRawSegmentCm = static_cast<float>(maxRawSeg);
+            g_TrackRoute.MinRouteZ = static_cast<float>(minZ);
+            g_TrackRoute.bHasMinRouteZ = std::isfinite(minZ);
             g_TrackRoute.SourcePieceCount = sourcePieceCount;
+            g_TrackRoute.UsedChainPieceCount = usedChainPieces;
+            g_TrackRoute.bChainReachedStart = bReachedStart;
+            g_TrackRoute.bChainReachedFinish = bReachedFinish;
+            g_TrackRoute.BuildMethod = buildMethod ? buildMethod : "Direct";
             g_TrackRoute.bInitialized = true;
             g_TrackRoute.bLoggedFallback = false;
             g_TrackRoute.BuiltAt = std::chrono::steady_clock::now();
@@ -1122,6 +1173,362 @@ namespace Mode_Race
             return g_TrackRoute.bInitialized;
         }
 
+        struct PieceGraphNode
+        {
+            SDK::FVector Center{ 0.0, 0.0, 0.0 };
+            std::vector<SDK::FVector> Entries;
+            std::vector<SDK::FVector> Exits;
+            int ParentIdx = -1;
+            bool bIsStart = false;
+            bool bIsFinish = false;
+        };
+
+        void BestPieceSocketLink(
+            const PieceGraphNode& fromNode,
+            const PieceGraphNode& toNode,
+            double& outDistCm,
+            double& outDzCm)
+        {
+            const SDK::FVector fallbackExit = fromNode.Center;
+            const SDK::FVector fallbackEntry = toNode.Center;
+            const size_t exitCount = fromNode.Exits.empty() ? 1 : fromNode.Exits.size();
+            const size_t entryCount = toNode.Entries.empty() ? 1 : toNode.Entries.size();
+
+            double bestSq = 1e30;
+            double bestDz = 0.0;
+            for (size_t ei = 0; ei < exitCount; ++ei)
+            {
+                const SDK::FVector& ex = fromNode.Exits.empty() ? fallbackExit : fromNode.Exits[ei];
+                for (size_t ni = 0; ni < entryCount; ++ni)
+                {
+                    const SDK::FVector& en = toNode.Entries.empty() ? fallbackEntry : toNode.Entries[ni];
+                    const double dSq = DistSq3D(ex, en);
+                    if (dSq < bestSq)
+                    {
+                        bestSq = dSq;
+                        bestDz = en.Z - ex.Z;
+                    }
+                }
+            }
+
+            outDistCm = (bestSq < 1e29) ? std::sqrt(bestSq) : 1e15;
+            outDzCm = bestDz;
+        }
+
+        bool RunPieceChainDijkstra(
+            const std::vector<PieceGraphNode>& nodes,
+            int startIdx,
+            int endIdx,
+            double maxGapCm,
+            std::vector<size_t>& outChain)
+        {
+            outChain.clear();
+            const size_t n = nodes.size();
+            if (startIdx < 0 || endIdx < 0 ||
+                static_cast<size_t>(startIdx) >= n || static_cast<size_t>(endIdx) >= n ||
+                startIdx == endIdx)
+            {
+                return false;
+            }
+
+            constexpr double kInf = 1e30;
+            std::vector<double> dist(n, kInf);
+            std::vector<int> prev(n, -1);
+            using QueueItem = std::pair<double, int>;
+            std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem>> pq;
+
+            dist[static_cast<size_t>(startIdx)] = 0.0;
+            pq.push({ 0.0, startIdx });
+
+            while (!pq.empty())
+            {
+                const auto [curCost, u] = pq.top();
+                pq.pop();
+
+                if (curCost > dist[static_cast<size_t>(u)] + 1e-6)
+                    continue;
+                if (u == endIdx)
+                    break;
+
+                const PieceGraphNode& fromNode = nodes[static_cast<size_t>(u)];
+                for (size_t v = 0; v < n; ++v)
+                {
+                    if (static_cast<int>(v) == u)
+                        continue;
+
+                    // Do not traverse an authored parent link backward.
+                    if (fromNode.ParentIdx == static_cast<int>(v))
+                        continue;
+
+                    double gapDist = 1e15;
+                    double dz = 0.0;
+                    BestPieceSocketLink(fromNode, nodes[v], gapDist, dz);
+
+                    double edgeCost = kInf;
+                    if (nodes[v].ParentIdx == u)
+                    {
+                        // Authored parent -> child connection is strongly preferred.
+                        edgeCost = gapDist * 0.25 + 5.0;
+                    }
+                    else if (gapDist <= 450.0)
+                    {
+                        // Snapped / touching sockets (<= 4.5m).
+                        edgeCost = gapDist * 0.65 + 25.0;
+                    }
+                    else if (gapDist <= 3500.0)
+                    {
+                        // Short drop / jump / ramp gap (<= 35m).
+                        edgeCost = gapDist * 1.25 + ((dz > 350.0) ? dz * 2.5 : 0.0) + 150.0;
+                    }
+                    else if (gapDist <= maxGapCm)
+                    {
+                        // Larger drop / cannon / teleporter gap; penalize uphill jumps so drops win.
+                        edgeCost = gapDist * 2.5 + ((dz > 400.0) ? dz * 4.0 : 0.0) + 3000.0;
+                    }
+                    else
+                    {
+                        continue;
+                    }
+
+                    const double nextCost = curCost + edgeCost;
+                    if (nextCost < dist[v])
+                    {
+                        dist[v] = nextCost;
+                        prev[v] = u;
+                        pq.push({ nextCost, static_cast<int>(v) });
+                    }
+                }
+            }
+
+            if (dist[static_cast<size_t>(endIdx)] >= kInf * 0.5)
+                return false;
+
+            int cur = endIdx;
+            std::unordered_set<int> guard;
+            while (cur >= 0 && guard.find(cur) == guard.end() && outChain.size() < 2048)
+            {
+                guard.insert(cur);
+                outChain.push_back(static_cast<size_t>(cur));
+                if (cur == startIdx)
+                    break;
+                cur = prev[static_cast<size_t>(cur)];
+            }
+
+            if (outChain.empty() || outChain.back() != static_cast<size_t>(startIdx))
+            {
+                outChain.clear();
+                return false;
+            }
+
+            std::reverse(outChain.begin(), outChain.end());
+            return outChain.size() >= 2;
+        }
+
+        bool BuildPieceGraphRoute(
+            const std::vector<PieceGraphNode>& nodes,
+            int startIdx,
+            int endIdx,
+            bool bIsLapsMode,
+            const TrackWorldContext& ctx,
+            const char* pieceSystemPrefix)
+        {
+            if (nodes.size() < 2)
+                return false;
+
+            // Strategy A: Walk authored parent links backward from Finish -> Start.
+            std::vector<size_t> parentChain;
+            bool bParentReachedStart = false;
+            if (endIdx >= 0 && static_cast<size_t>(endIdx) < nodes.size())
+            {
+                std::unordered_set<size_t> visited;
+                int cur = endIdx;
+                while (cur >= 0 &&
+                       static_cast<size_t>(cur) < nodes.size() &&
+                       visited.find(static_cast<size_t>(cur)) == visited.end() &&
+                       parentChain.size() < 1024)
+                {
+                    visited.insert(static_cast<size_t>(cur));
+                    parentChain.push_back(static_cast<size_t>(cur));
+                    if (cur == startIdx || nodes[static_cast<size_t>(cur)].bIsStart)
+                    {
+                        bParentReachedStart = true;
+                        break;
+                    }
+                    cur = nodes[static_cast<size_t>(cur)].ParentIdx;
+                }
+                std::reverse(parentChain.begin(), parentChain.end());
+            }
+
+            std::vector<size_t> chain;
+            bool bReachedStart = false;
+            bool bReachedFinish = false;
+            std::string methodTag = pieceSystemPrefix ? pieceSystemPrefix : "Pieces";
+
+            if (bParentReachedStart && parentChain.size() >= 2)
+            {
+                chain = std::move(parentChain);
+                bReachedStart = true;
+                bReachedFinish = true;
+                methodTag += ":ParentChain";
+            }
+            else
+            {
+                // Strategy B: Directed Dijkstra shortest path from Start -> Finish across all sockets & gaps.
+                std::vector<size_t> dijkstraChain;
+                bool bFoundDijkstra = RunPieceChainDijkstra(nodes, startIdx, endIdx, 35000.0, dijkstraChain);
+                if (!bFoundDijkstra)
+                {
+                    bFoundDijkstra = RunPieceChainDijkstra(nodes, startIdx, endIdx, 90000.0, dijkstraChain);
+                }
+
+                if (bFoundDijkstra && dijkstraChain.size() >= 2)
+                {
+                    chain = std::move(dijkstraChain);
+                    bReachedStart = true;
+                    bReachedFinish = true;
+                    methodTag += ":Dijkstra";
+                }
+                else if (parentChain.size() >= 2)
+                {
+                    chain = std::move(parentChain);
+                    bReachedStart = bParentReachedStart;
+                    bReachedFinish = true;
+                    methodTag += ":PartialParent";
+                }
+                else if (startIdx >= 0 && static_cast<size_t>(startIdx) < nodes.size())
+                {
+                    // Last-resort greedy walk if Finish piece could not be identified at all.
+                    std::unordered_set<size_t> used;
+                    int cur = startIdx;
+                    while (cur >= 0 && used.find(static_cast<size_t>(cur)) == used.end() && chain.size() < 1024)
+                    {
+                        used.insert(static_cast<size_t>(cur));
+                        chain.push_back(static_cast<size_t>(cur));
+                        if (cur == endIdx || nodes[static_cast<size_t>(cur)].bIsFinish)
+                        {
+                            bReachedFinish = true;
+                            break;
+                        }
+
+                        int nextIdx = -1;
+                        double bestScore = 35000.0;
+                        for (size_t i = 0; i < nodes.size(); ++i)
+                        {
+                            if (used.find(i) != used.end())
+                                continue;
+                            double gapDist = 1e15;
+                            double dz = 0.0;
+                            BestPieceSocketLink(nodes[static_cast<size_t>(cur)], nodes[i], gapDist, dz);
+                            if (gapDist > 35000.0)
+                                continue;
+                            const double score = (nodes[i].ParentIdx == cur)
+                                ? (gapDist * 0.25)
+                                : (gapDist + ((dz > 350.0) ? dz * 2.5 : 0.0));
+                            if (score < bestScore)
+                            {
+                                bestScore = score;
+                                nextIdx = static_cast<int>(i);
+                            }
+                        }
+                        cur = nextIdx;
+                    }
+                    bReachedStart = !chain.empty();
+                    methodTag += ":GreedyFallback";
+                }
+            }
+
+            if (chain.size() < 2)
+                return false;
+
+            auto pickClosestSocket = [](const std::vector<SDK::FVector>& sockets, const SDK::FVector& refPt, bool bHasRef, SDK::FVector& outPt) -> bool
+            {
+                if (sockets.empty())
+                    return false;
+                if (!bHasRef || sockets.size() == 1)
+                {
+                    outPt = sockets[0];
+                    return true;
+                }
+                size_t bestIdx = 0;
+                double bestSq = 1e30;
+                for (size_t i = 0; i < sockets.size(); ++i)
+                {
+                    const double dSq = DistSq3D(sockets[i], refPt);
+                    if (dSq < bestSq)
+                    {
+                        bestSq = dSq;
+                        bestIdx = i;
+                    }
+                }
+                outPt = sockets[bestIdx];
+                return true;
+            };
+
+            std::vector<SDK::FVector> rawPts;
+            rawPts.reserve(chain.size() * 3 + 2);
+            for (size_t ci = 0; ci < chain.size(); ++ci)
+            {
+                const PieceGraphNode& n = nodes[chain[ci]];
+
+                SDK::FVector entryRef{};
+                bool bHasEntryRef = false;
+                if (!rawPts.empty())
+                {
+                    entryRef = rawPts.back();
+                    bHasEntryRef = true;
+                }
+                else if (ctx.bHasStartPos)
+                {
+                    entryRef = ctx.StartPos;
+                    bHasEntryRef = true;
+                }
+
+                SDK::FVector exitRef{};
+                bool bHasExitRef = false;
+                if (ci + 1 < chain.size())
+                {
+                    const PieceGraphNode& nextN = nodes[chain[ci + 1]];
+                    exitRef = nextN.Entries.empty() ? nextN.Center : nextN.Entries[0];
+                    bHasExitRef = true;
+                }
+                else if (ctx.bHasFinishPos)
+                {
+                    exitRef = ctx.FinishPos;
+                    bHasExitRef = true;
+                }
+
+                SDK::FVector entryPt{};
+                SDK::FVector exitPt{};
+                const bool bHasEntry = pickClosestSocket(n.Entries, entryRef, bHasEntryRef, entryPt);
+                const bool bHasExit = pickClosestSocket(n.Exits, exitRef, bHasExitRef, exitPt);
+                AppendPieceWaypointsClean(rawPts, entryPt, bHasEntry, n.Center, true, exitPt, bHasExit);
+            }
+
+            if (ctx.bHasFinishPos && !rawPts.empty())
+            {
+                const double endToFinSq = DistSq3D(rawPts.back(), ctx.FinishPos);
+                if (endToFinSq > (200.0 * 200.0) && endToFinSq < (25000.0 * 25000.0))
+                {
+                    rawPts.push_back(ctx.FinishPos);
+                }
+            }
+
+            if (rawPts.size() < 3)
+                return false;
+
+            FinalizeRoutePolyline(
+                rawPts,
+                ETrackRouteSource::MapPieceChain,
+                bIsLapsMode,
+                ctx,
+                nodes.size(),
+                methodTag.c_str(),
+                chain.size(),
+                bReachedStart,
+                bReachedFinish);
+            return g_TrackRoute.bInitialized;
+        }
+
         bool TryBuildFromMBPieces(
             bool bIsLapsMode,
             const TrackWorldContext& ctx)
@@ -1130,21 +1537,8 @@ namespace Mode_Race
             if (!mbPieceClass)
                 return false;
 
-            struct MBNode
-            {
-                SDK::AMBPiece* Piece = nullptr;
-                int32_t RuntimeId = -1;
-                int32_t ParentRuntimeId = -1;
-                SDK::EMBPieceRole Role = SDK::EMBPieceRole::Middle;
-                bool bIsFinish = false;
-                SDK::FVector Center{ 0.0, 0.0, 0.0 };
-                SDK::FVector Entry{ 0.0, 0.0, 0.0 };
-                bool bHasEntry = false;
-                SDK::FVector Exit{ 0.0, 0.0, 0.0 };
-                bool bHasExit = false;
-            };
-
-            std::vector<MBNode> nodes;
+            std::vector<PieceGraphNode> nodes;
+            std::vector<int32_t> parentRuntimeIds;
             std::unordered_map<int32_t, size_t> idToIndex;
 
             ForEachLiveWorldActor(ctx.World, [&](SDK::AActor* actor)
@@ -1160,51 +1554,69 @@ namespace Mode_Race
                 if (!IsFiniteVec(center))
                     return;
 
-                MBNode node{};
-                node.Piece = piece;
-                node.Role = role;
-                node.bIsFinish = piece->IsFinish() || (role == SDK::EMBPieceRole::Finish);
+                PieceGraphNode node{};
                 node.Center = center;
+                node.bIsStart = (role == SDK::EMBPieceRole::Start);
+                node.bIsFinish = piece->IsFinish() || (role == SDK::EMBPieceRole::Finish);
 
+                int32_t runtimeId = -1;
+                int32_t parentRuntimeId = -1;
                 SDK::UMBPieceComponent* comp = piece->GetPieceComponent();
                 if (MemoryHelpers::IsValidLiveUObject(comp))
                 {
-                    node.RuntimeId = comp->GetRuntimeId();
-                    node.ParentRuntimeId = comp->GetParentRuntimeId();
+                    runtimeId = comp->GetRuntimeId();
+                    parentRuntimeId = comp->GetParentRuntimeId();
                 }
 
                 SDK::TArray<SDK::FTransform> entryXf{};
                 piece->GetEntrySocketTransforms(&entryXf);
-                if (entryXf.Num() > 0 && IsFiniteVec(entryXf[0].Translation) &&
-                    DistSq3D(entryXf[0].Translation, center) < (8000.0 * 8000.0))
+                for (int k = 0; k < entryXf.Num(); ++k)
                 {
-                    node.Entry = entryXf[0].Translation;
-                    node.bHasEntry = true;
+                    const SDK::FVector& t = entryXf[k].Translation;
+                    if (IsFiniteVec(t) && DistSq3D(t, center) < (8000.0 * 8000.0))
+                    {
+                        node.Entries.push_back(t);
+                    }
                 }
 
                 SDK::TArray<SDK::FTransform> exitXf{};
                 piece->GetExitSocketTransforms(&exitXf);
-                if (exitXf.Num() > 0 && IsFiniteVec(exitXf[0].Translation) &&
-                    DistSq3D(exitXf[0].Translation, center) < (8000.0 * 8000.0))
+                for (int k = 0; k < exitXf.Num(); ++k)
                 {
-                    node.Exit = exitXf[0].Translation;
-                    node.bHasExit = true;
+                    const SDK::FVector& t = exitXf[k].Translation;
+                    if (IsFiniteVec(t) && DistSq3D(t, center) < (8000.0 * 8000.0))
+                    {
+                        node.Exits.push_back(t);
+                    }
                 }
 
                 const size_t idx = nodes.size();
-                if (node.RuntimeId >= 0)
-                    idToIndex[node.RuntimeId] = idx;
-                nodes.push_back(node);
+                if (runtimeId >= 0)
+                    idToIndex[runtimeId] = idx;
+                parentRuntimeIds.push_back(parentRuntimeId);
+                nodes.push_back(std::move(node));
             });
 
             if (nodes.size() < 2)
                 return false;
 
+            for (size_t i = 0; i < nodes.size(); ++i)
+            {
+                if (parentRuntimeIds[i] >= 0)
+                {
+                    auto it = idToIndex.find(parentRuntimeIds[i]);
+                    if (it != idToIndex.end() && it->second != i)
+                    {
+                        nodes[i].ParentIdx = static_cast<int>(it->second);
+                    }
+                }
+            }
+
             int startIdx = -1;
             int endIdx = -1;
             for (size_t i = 0; i < nodes.size(); ++i)
             {
-                if (startIdx < 0 && nodes[i].Role == SDK::EMBPieceRole::Start)
+                if (startIdx < 0 && nodes[i].bIsStart)
                     startIdx = static_cast<int>(i);
                 if (endIdx < 0 && nodes[i].bIsFinish)
                     endIdx = static_cast<int>(i);
@@ -1237,116 +1649,7 @@ namespace Mode_Race
                 }
             }
 
-            // Strategy A: Walk ParentRuntimeId chain backward from Finish -> Start.
-            std::vector<size_t> chain;
-            bool bReachedStart = false;
-            if (endIdx >= 0)
-            {
-                std::unordered_set<size_t> visited;
-                int cur = endIdx;
-                while (cur >= 0 && visited.find(static_cast<size_t>(cur)) == visited.end() && chain.size() < 1024)
-                {
-                    visited.insert(static_cast<size_t>(cur));
-                    chain.push_back(static_cast<size_t>(cur));
-                    if (cur == startIdx || nodes[static_cast<size_t>(cur)].Role == SDK::EMBPieceRole::Start)
-                    {
-                        bReachedStart = true;
-                        break;
-                    }
-                    const int32_t parentId = nodes[static_cast<size_t>(cur)].ParentRuntimeId;
-                    auto it = (parentId >= 0) ? idToIndex.find(parentId) : idToIndex.end();
-                    cur = (it != idToIndex.end()) ? static_cast<int>(it->second) : -1;
-                }
-                std::reverse(chain.begin(), chain.end());
-            }
-
-            // Strategy B: If parent chain broke at a jump/gap, greedily chain Exit -> Entry from Start with gap bridging.
-            const bool bParentChainTooShort =
-                (!bReachedStart && nodes.size() >= 6 && chain.size() * 2 < nodes.size()) ||
-                chain.size() < 2;
-
-            if (bParentChainTooShort && startIdx >= 0)
-            {
-                std::vector<size_t> greedyChain;
-                std::unordered_set<size_t> used;
-                int cur = startIdx;
-                while (cur >= 0 && used.find(static_cast<size_t>(cur)) == used.end() && greedyChain.size() < 1024)
-                {
-                    used.insert(static_cast<size_t>(cur));
-                    greedyChain.push_back(static_cast<size_t>(cur));
-                    if (cur == endIdx)
-                        break;
-
-                    const MBNode& curNode = nodes[static_cast<size_t>(cur)];
-                    const SDK::FVector anchor = curNode.bHasExit ? curNode.Exit : curNode.Center;
-
-                    int nextIdx = -1;
-                    double bestSq = (3500.0 * 3500.0);
-                    for (size_t i = 0; i < nodes.size(); ++i)
-                    {
-                        if (used.find(i) != used.end())
-                            continue;
-                        const SDK::FVector candPt = nodes[i].bHasEntry ? nodes[i].Entry : nodes[i].Center;
-                        const double dSq = DistSq3D(anchor, candPt);
-                        if (dSq < bestSq)
-                        {
-                            bestSq = dSq;
-                            nextIdx = static_cast<int>(i);
-                        }
-                    }
-
-                    // Gap-bridge fallback for drops / jumps / cannons (up to 140m).
-                    if (nextIdx < 0)
-                    {
-                        double bestGapScore = 14000.0;
-                        for (size_t i = 0; i < nodes.size(); ++i)
-                        {
-                            if (used.find(i) != used.end())
-                                continue;
-                            const SDK::FVector candPt = nodes[i].bHasEntry ? nodes[i].Entry : nodes[i].Center;
-                            const double dist = std::sqrt(DistSq3D(anchor, candPt));
-                            if (dist > 14000.0)
-                                continue;
-                            // Prefer pieces at or below the drop exit.
-                            const double dz = candPt.Z - anchor.Z;
-                            const double score = dist + ((dz > 300.0) ? dz * 1.5 : 0.0);
-                            if (score < bestGapScore)
-                            {
-                                bestGapScore = score;
-                                nextIdx = static_cast<int>(i);
-                            }
-                        }
-                    }
-
-                    cur = nextIdx;
-                }
-
-                if (greedyChain.size() > chain.size())
-                {
-                    chain = std::move(greedyChain);
-                }
-            }
-
-            if (chain.size() < 2)
-                return false;
-
-            std::vector<SDK::FVector> rawPts;
-            rawPts.reserve(chain.size() * 3 + 2);
-            for (size_t idx : chain)
-            {
-                const MBNode& n = nodes[idx];
-                AppendPieceWaypointsClean(rawPts, n.Entry, n.bHasEntry, n.Center, true, n.Exit, n.bHasExit);
-            }
-            if (ctx.bHasFinishPos)
-            {
-                rawPts.push_back(ctx.FinishPos);
-            }
-
-            if (rawPts.size() < 3)
-                return false;
-
-            FinalizeRoutePolyline(rawPts, ETrackRouteSource::MapPieceChain, bIsLapsMode, ctx, nodes.size());
-            return g_TrackRoute.bInitialized;
+            return BuildPieceGraphRoute(nodes, startIdx, endIdx, bIsLapsMode, ctx, "MBPiece");
         }
 
         bool TryBuildFromMapPieces(
@@ -1362,17 +1665,8 @@ namespace Mode_Race
             if (!pieceClass)
                 return false;
 
-            struct LegacyPieceInfo
-            {
-                SDK::AMapPiece* Piece = nullptr;
-                SDK::FVector Center{ 0.0, 0.0, 0.0 };
-                SDK::FVector Entry{ 0.0, 0.0, 0.0 };
-                bool bHasEntry = false;
-                SDK::FVector Exit{ 0.0, 0.0, 0.0 };
-                bool bHasExit = false;
-            };
-
-            std::vector<LegacyPieceInfo> pieces;
+            std::vector<PieceGraphNode> nodes;
+            std::vector<SDK::AMapPiece*> piecePtrs;
             std::unordered_map<SDK::AMapPiece*, size_t> ptrToIdx;
 
             ForEachLiveWorldActor(ctx.World, [&](SDK::AActor* actor)
@@ -1384,193 +1678,97 @@ namespace Mode_Race
                 if (!IsFiniteVec(center))
                     return;
 
-                LegacyPieceInfo info{};
-                info.Piece = piece;
-                info.Center = center;
+                PieceGraphNode node{};
+                node.Center = center;
+                node.bIsStart = (piece->_bisStarterPiece != 0);
 
                 const SDK::FVector entry = piece->GetEntryPointSnapLocation();
                 if (IsNonZeroFiniteVec(entry) && DistSq3D(entry, center) < (8000.0 * 8000.0))
                 {
-                    info.Entry = entry;
-                    info.bHasEntry = true;
+                    node.Entries.push_back(entry);
                 }
 
                 const SDK::FVector exit = piece->GetExitPointSnapLocation();
                 if (IsNonZeroFiniteVec(exit) && DistSq3D(exit, center) < (8000.0 * 8000.0))
                 {
-                    info.Exit = exit;
-                    info.bHasExit = true;
+                    node.Exits.push_back(exit);
                 }
 
-                ptrToIdx[piece] = pieces.size();
-                pieces.push_back(info);
+                ptrToIdx[piece] = nodes.size();
+                piecePtrs.push_back(piece);
+                nodes.push_back(std::move(node));
             });
 
-            if (pieces.size() < 2)
+            if (nodes.size() < 2)
                 return false;
 
-            // Find the terminal piece closest to FinishPiece / FinishLine.
-            SDK::AMapPiece* endPiece = nullptr;
+            for (size_t i = 0; i < nodes.size(); ++i)
+            {
+                SDK::AMapPiece* parent = piecePtrs[i]->_ParentMapPiece;
+                if (IsLiveNonArchetypeObject(parent))
+                {
+                    auto it = ptrToIdx.find(parent);
+                    if (it != ptrToIdx.end() && it->second != i)
+                    {
+                        nodes[i].ParentIdx = static_cast<int>(it->second);
+                    }
+                }
+            }
+
+            int startIdx = -1;
+            for (size_t i = 0; i < nodes.size(); ++i)
+            {
+                if (nodes[i].bIsStart)
+                {
+                    startIdx = static_cast<int>(i);
+                    break;
+                }
+            }
+            if (startIdx < 0 && ctx.bHasStartPos)
+            {
+                double bestSq = 1e30;
+                for (size_t i = 0; i < nodes.size(); ++i)
+                {
+                    const double dSq = DistSq3D(nodes[i].Center, ctx.StartPos);
+                    if (dSq < bestSq)
+                    {
+                        bestSq = dSq;
+                        startIdx = static_cast<int>(i);
+                    }
+                }
+            }
+
+            int endIdx = -1;
             if (IsLiveNonArchetypeObject(gameState) &&
                 IsLiveNonArchetypeObject(gameState->FinishPiece) &&
                 gameState->FinishPiece->IsA(pieceClass))
             {
-                endPiece = static_cast<SDK::AMapPiece*>(gameState->FinishPiece);
+                auto it = ptrToIdx.find(static_cast<SDK::AMapPiece*>(gameState->FinishPiece));
+                if (it != ptrToIdx.end())
+                {
+                    endIdx = static_cast<int>(it->second);
+                    nodes[it->second].bIsFinish = true;
+                }
             }
-            if (!endPiece && ctx.bHasFinishPos)
+            if (endIdx < 0 && ctx.bHasFinishPos)
             {
                 double bestSq = 1e30;
-                for (const auto& p : pieces)
+                for (size_t i = 0; i < nodes.size(); ++i)
                 {
-                    const double dSq = DistSq3D(p.Center, ctx.FinishPos);
+                    const double dSq = DistSq3D(nodes[i].Center, ctx.FinishPos);
                     if (dSq < bestSq)
                     {
                         bestSq = dSq;
-                        endPiece = p.Piece;
+                        endIdx = static_cast<int>(i);
                     }
                 }
-            }
-
-            // Walk _ParentMapPiece chain backward from Finish -> Start.
-            std::vector<size_t> chain;
-            bool bReachedStarter = false;
-            if (endPiece)
-            {
-                std::unordered_set<SDK::AMapPiece*> visited;
-                SDK::AMapPiece* cur = endPiece;
-                while (IsLiveNonArchetypeObject(cur) &&
-                       cur->IsA(pieceClass) &&
-                       visited.find(cur) == visited.end() &&
-                       chain.size() < 1024)
+                if (endIdx >= 0)
                 {
-                    auto it = ptrToIdx.find(cur);
-                    if (it == ptrToIdx.end())
-                        break;
-                    visited.insert(cur);
-                    chain.push_back(it->second);
-                    if (cur->_bisStarterPiece)
-                    {
-                        bReachedStarter = true;
-                        break;
-                    }
-                    cur = cur->_ParentMapPiece;
-                }
-                std::reverse(chain.begin(), chain.end());
-            }
-
-            // If _ParentMapPiece chain broke at a gap/jump (didn't reach starter & covers < 50%),
-            // chain pieces via entry->exit snap points with jump/drop gap bridging.
-            const bool bParentChainIncomplete =
-                (!bReachedStarter && pieces.size() >= 6 && chain.size() * 2 < pieces.size()) ||
-                chain.size() < 2;
-
-            if (bParentChainIncomplete)
-            {
-                int startIdx = -1;
-                for (size_t i = 0; i < pieces.size(); ++i)
-                {
-                    if (pieces[i].Piece->_bisStarterPiece)
-                    {
-                        startIdx = static_cast<int>(i);
-                        break;
-                    }
-                }
-                if (startIdx < 0 && ctx.bHasStartPos)
-                {
-                    double bestSq = 1e30;
-                    for (size_t i = 0; i < pieces.size(); ++i)
-                    {
-                        const double dSq = DistSq3D(pieces[i].Center, ctx.StartPos);
-                        if (dSq < bestSq)
-                        {
-                            bestSq = dSq;
-                            startIdx = static_cast<int>(i);
-                        }
-                    }
-                }
-
-                if (startIdx >= 0)
-                {
-                    std::vector<size_t> greedyChain;
-                    std::unordered_set<size_t> used;
-                    int curIdx = startIdx;
-                    while (curIdx >= 0 && used.find(static_cast<size_t>(curIdx)) == used.end() && greedyChain.size() < 1024)
-                    {
-                        used.insert(static_cast<size_t>(curIdx));
-                        greedyChain.push_back(static_cast<size_t>(curIdx));
-                        if (pieces[static_cast<size_t>(curIdx)].Piece == endPiece)
-                            break;
-
-                        const LegacyPieceInfo& curInfo = pieces[static_cast<size_t>(curIdx)];
-                        const SDK::FVector anchor = curInfo.bHasExit ? curInfo.Exit : curInfo.Center;
-
-                        int nextIdx = -1;
-                        double bestSq = (3500.0 * 3500.0);
-                        for (size_t i = 0; i < pieces.size(); ++i)
-                        {
-                            if (used.find(i) != used.end())
-                                continue;
-                            const SDK::FVector candPt = pieces[i].bHasEntry ? pieces[i].Entry : pieces[i].Center;
-                            const double dSq = DistSq3D(anchor, candPt);
-                            if (dSq < bestSq)
-                            {
-                                bestSq = dSq;
-                                nextIdx = static_cast<int>(i);
-                            }
-                        }
-
-                        // Gap-bridge fallback for drops / cannons / disconnected jumps (up to 140m).
-                        if (nextIdx < 0)
-                        {
-                            double bestGapScore = 14000.0;
-                            for (size_t i = 0; i < pieces.size(); ++i)
-                            {
-                                if (used.find(i) != used.end())
-                                    continue;
-                                const SDK::FVector candPt = pieces[i].bHasEntry ? pieces[i].Entry : pieces[i].Center;
-                                const double dist = std::sqrt(DistSq3D(anchor, candPt));
-                                if (dist > 14000.0)
-                                    continue;
-                                const double dz = candPt.Z - anchor.Z;
-                                const double score = dist + ((dz > 300.0) ? dz * 1.5 : 0.0);
-                                if (score < bestGapScore)
-                                {
-                                    bestGapScore = score;
-                                    nextIdx = static_cast<int>(i);
-                                }
-                            }
-                        }
-
-                        curIdx = nextIdx;
-                    }
-
-                    if (greedyChain.size() > chain.size())
-                    {
-                        chain = std::move(greedyChain);
-                    }
+                    nodes[static_cast<size_t>(endIdx)].bIsFinish = true;
                 }
             }
 
-            if (chain.size() < 2)
-                return false;
-
-            std::vector<SDK::FVector> rawPts;
-            rawPts.reserve(chain.size() * 3 + 2);
-            for (size_t idx : chain)
-            {
-                const LegacyPieceInfo& p = pieces[idx];
-                AppendPieceWaypointsClean(rawPts, p.Entry, p.bHasEntry, p.Center, true, p.Exit, p.bHasExit);
-            }
-            if (ctx.bHasFinishPos)
-            {
-                rawPts.push_back(ctx.FinishPos);
-            }
-
-            if (rawPts.size() < 3)
-                return false;
-
-            FinalizeRoutePolyline(rawPts, ETrackRouteSource::MapPieceChain, bIsLapsMode, ctx, pieces.size());
-            return g_TrackRoute.bInitialized;
+            return BuildPieceGraphRoute(nodes, startIdx, endIdx, bIsLapsMode, ctx, "MapPiece");
         }
 
         bool TryBuildFromCheckpoints(
@@ -1952,7 +2150,14 @@ namespace Mode_Race
                 backup.bIsClosedLoop = g_TrackRoute.bIsClosedLoop;
                 backup.TotalLengthCm = g_TrackRoute.TotalLengthCm;
                 backup.FinishDistCm = g_TrackRoute.FinishDistCm;
+                backup.MaxRawSegmentCm = g_TrackRoute.MaxRawSegmentCm;
+                backup.MinRouteZ = g_TrackRoute.MinRouteZ;
+                backup.bHasMinRouteZ = g_TrackRoute.bHasMinRouteZ;
                 backup.SourcePieceCount = g_TrackRoute.SourcePieceCount;
+                backup.UsedChainPieceCount = g_TrackRoute.UsedChainPieceCount;
+                backup.bChainReachedStart = g_TrackRoute.bChainReachedStart;
+                backup.bChainReachedFinish = g_TrackRoute.bChainReachedFinish;
+                backup.BuildMethod = g_TrackRoute.BuildMethod;
                 backup.Points = g_TrackRoute.Points;
                 backup.BuiltAt = g_TrackRoute.BuiltAt;
             }
@@ -1962,6 +2167,13 @@ namespace Mode_Race
             g_TrackRoute.Source = ETrackRouteSource::None;
             g_TrackRoute.TotalLengthCm = 0.0f;
             g_TrackRoute.FinishDistCm = 0.0f;
+            g_TrackRoute.MaxRawSegmentCm = 0.0f;
+            g_TrackRoute.MinRouteZ = 0.0f;
+            g_TrackRoute.bHasMinRouteZ = false;
+            g_TrackRoute.UsedChainPieceCount = 0;
+            g_TrackRoute.bChainReachedStart = false;
+            g_TrackRoute.bChainReachedFinish = false;
+            g_TrackRoute.BuildMethod.clear();
 
             const bool bIsLapsMode = MemoryHelpers::IsValidLiveUObject(gameMode) &&
                 gameMode->IsA(SDK::AMarbleLapsRaceGameMode::StaticClass());
@@ -1985,9 +2197,15 @@ namespace Mode_Race
 
                 if (!bWasMapTilesRefresh)
                 {
-                    Logger::Printf("[TrackPlacement] Built track route (source=%s, samples=%zu, length=%.1fm, finishAt=%.1fm, loop=%d)\n",
+                    Logger::Printf("[TrackRanker] Built track route (source=%s, method=%s, pieces=%zu/%zu, start=%d, finish=%d, samples=%zu, maxGap=%.1fm, length=%.1fm, finishAt=%.1fm, loop=%d)\n",
                         TrackRouteSourceToString(g_TrackRoute.Source),
+                        g_TrackRoute.BuildMethod.empty() ? "Direct" : g_TrackRoute.BuildMethod.c_str(),
+                        g_TrackRoute.UsedChainPieceCount,
+                        g_TrackRoute.SourcePieceCount,
+                        g_TrackRoute.bChainReachedStart ? 1 : 0,
+                        g_TrackRoute.bChainReachedFinish ? 1 : 0,
                         g_TrackRoute.Points.size(),
+                        g_TrackRoute.MaxRawSegmentCm / 100.0f,
                         g_TrackRoute.TotalLengthCm / 100.0f,
                         g_TrackRoute.FinishDistCm / 100.0f,
                         g_TrackRoute.bIsClosedLoop ? 1 : 0);
@@ -2000,7 +2218,14 @@ namespace Mode_Race
                 g_TrackRoute.bIsClosedLoop = backup.bIsClosedLoop;
                 g_TrackRoute.TotalLengthCm = backup.TotalLengthCm;
                 g_TrackRoute.FinishDistCm = backup.FinishDistCm;
+                g_TrackRoute.MaxRawSegmentCm = backup.MaxRawSegmentCm;
+                g_TrackRoute.MinRouteZ = backup.MinRouteZ;
+                g_TrackRoute.bHasMinRouteZ = backup.bHasMinRouteZ;
                 g_TrackRoute.SourcePieceCount = backup.SourcePieceCount;
+                g_TrackRoute.UsedChainPieceCount = backup.UsedChainPieceCount;
+                g_TrackRoute.bChainReachedStart = backup.bChainReachedStart;
+                g_TrackRoute.bChainReachedFinish = backup.bChainReachedFinish;
+                g_TrackRoute.BuildMethod = std::move(backup.BuildMethod);
                 g_TrackRoute.Points = std::move(backup.Points);
                 g_TrackRoute.BuiltAt = backup.BuiltAt;
             }
@@ -2011,7 +2236,7 @@ namespace Mode_Race
                 if (!g_TrackRoute.bLoggedFallback)
                 {
                     g_TrackRoute.bLoggedFallback = true;
-                    Logger::Printf("[TrackPlacement] Using DirectFallback (splines=%zu, mapPieces=%zu, mbPieces=%zu, checkpoints=%zu, tiles=%zu, hasFinish=%d)\n",
+                    Logger::Printf("[TrackRanker] Using DirectFallback (splines=%zu, mapPieces=%zu, mbPieces=%zu, checkpoints=%zu, tiles=%zu, hasFinish=%d)\n",
                         ctx.SplineActorCount,
                         ctx.MapPieceCount,
                         ctx.MBPieceCount,
@@ -2073,7 +2298,7 @@ namespace Mode_Race
                     const float winMax = (std::min)(g_TrackRoute.TotalLengthCm, prevDist + forwardWindow);
 
                     if (ProjectPointOntoPolyline(g_TrackRoute.Points, marbleLoc, true, winMin, winMax, alongCm, perpSq) &&
-                        perpSq <= (1800.0 * 1800.0))
+                        perpSq <= (3500.0 * 3500.0))
                     {
                         bProjected = true;
                     }
@@ -2087,7 +2312,7 @@ namespace Mode_Race
                             float wrapAlong = 0.0f;
                             double wrapPerpSq = 1e30;
                             if (ProjectPointOntoPolyline(g_TrackRoute.Points, marbleLoc, true, 0.0f, wrapMax, wrapAlong, wrapPerpSq) &&
-                                wrapPerpSq < perpSq && wrapPerpSq <= (1800.0 * 1800.0))
+                                wrapPerpSq < perpSq && wrapPerpSq <= (3500.0 * 3500.0))
                             {
                                 alongCm = wrapAlong;
                                 perpSq = wrapPerpSq;
@@ -2100,7 +2325,7 @@ namespace Mode_Race
                             float wrapAlong = 0.0f;
                             double wrapPerpSq = 1e30;
                             if (ProjectPointOntoPolyline(g_TrackRoute.Points, marbleLoc, true, wrapMin, g_TrackRoute.TotalLengthCm, wrapAlong, wrapPerpSq) &&
-                                wrapPerpSq < perpSq && wrapPerpSq <= (1800.0 * 1800.0))
+                                wrapPerpSq < perpSq && wrapPerpSq <= (3500.0 * 3500.0))
                             {
                                 alongCm = wrapAlong;
                                 perpSq = wrapPerpSq;
@@ -2115,7 +2340,7 @@ namespace Mode_Race
                     {
                         const bool bClampedMax = (winMax < g_TrackRoute.TotalLengthCm - 10.0f) && (alongCm >= winMax - 75.0f);
                         const bool bClampedMin = (winMin > 10.0f) && (alongCm <= winMin + 75.0f);
-                        if (bClampedMax || bClampedMin || perpSq > (650.0 * 650.0))
+                        if (bClampedMax || bClampedMin || perpSq > (850.0 * 850.0))
                         {
                             float globalAlong = 0.0f;
                             double globalPerpSq = 1e30;
@@ -2128,14 +2353,14 @@ namespace Mode_Race
                                     globalAlong,
                                     globalPerpSq))
                             {
-                                const double improveFactor = (bClampedMax || bClampedMin) ? 0.90 : 0.60;
+                                const double improveFactor = (bClampedMax || bClampedMin) ? 0.92 : 0.65;
                                 bool bAcceptGlobal = (globalPerpSq < perpSq * improveFactor);
                                 // Guard against marbles falling off-track into the void and snapping onto a lower spiral loop
-                                // far ahead of the pack right before KillZ eliminates them.
-                                if (bAcceptGlobal && !g_TrackRoute.bIsClosedLoop && (globalAlong - prevDist) > 10000.0f)
+                                // far ahead of the pack right before KillZ eliminates them, while allowing legitimate steep chutes.
+                                if (bAcceptGlobal && !g_TrackRoute.bIsClosedLoop && (globalAlong - prevDist) > 15000.0f)
                                 {
-                                    const bool bPlungingFast = (vel.Z < -1800.0);
-                                    const double maxAllowedPerpSq = bPlungingFast ? (250.0 * 250.0) : (450.0 * 450.0);
+                                    const bool bPlungingIntoVoid = (vel.Z < -2200.0);
+                                    const double maxAllowedPerpSq = bPlungingIntoVoid ? (1200.0 * 1200.0) : (1500.0 * 1500.0);
                                     if (globalPerpSq > maxAllowedPerpSq)
                                     {
                                         bAcceptGlobal = false;
@@ -2161,6 +2386,44 @@ namespace Mode_Race
                         g_TrackRoute.TotalLengthCm,
                         alongCm,
                         perpSq);
+                }
+
+                // Finish-proximity sanity check: if a marble is physically right next to the finish line
+                // while its windowed hint lagged far behind, force global re-projection immediately.
+                if (bProjected && !g_TrackRoute.bIsClosedLoop &&
+                    (g_TrackRoute.FinishDistCm - alongCm) > 18000.0f)
+                {
+                    SDK::FVector finCheckPos{};
+                    bool bHasFinCheck = false;
+                    if (MemoryHelpers::IsValidLiveUObject(finishLine))
+                    {
+                        finCheckPos = finishLine->K2_GetActorLocation();
+                        bHasFinCheck = IsFiniteVec(finCheckPos);
+                    }
+                    else if (g_TrackRoute.bHasFallbackFinishPos)
+                    {
+                        finCheckPos = g_TrackRoute.FallbackFinishPos;
+                        bHasFinCheck = IsFiniteVec(finCheckPos);
+                    }
+
+                    if (bHasFinCheck && DistSq3D(marbleLoc, finCheckPos) <= (2200.0 * 2200.0))
+                    {
+                        float globalAlong = alongCm;
+                        double globalPerpSq = perpSq;
+                        if (ProjectPointOntoPolyline(
+                                g_TrackRoute.Points,
+                                marbleLoc,
+                                false,
+                                0.0f,
+                                g_TrackRoute.TotalLengthCm,
+                                globalAlong,
+                                globalPerpSq) &&
+                            globalAlong > alongCm)
+                        {
+                            alongCm = globalAlong;
+                            perpSq = globalPerpSq;
+                        }
+                    }
                 }
 
                 if (bProjected)
@@ -2396,9 +2659,16 @@ namespace Mode_Race
             g_TrackRoute.bIsClosedLoop = false;
             g_TrackRoute.TotalLengthCm = 0.0f;
             g_TrackRoute.FinishDistCm = 0.0f;
+            g_TrackRoute.MaxRawSegmentCm = 0.0f;
+            g_TrackRoute.MinRouteZ = 0.0f;
+            g_TrackRoute.bHasMinRouteZ = false;
             g_TrackRoute.FallbackFinishPos = SDK::FVector{ 0.0, 0.0, 0.0 };
             g_TrackRoute.bHasFallbackFinishPos = false;
             g_TrackRoute.SourcePieceCount = 0;
+            g_TrackRoute.UsedChainPieceCount = 0;
+            g_TrackRoute.bChainReachedStart = false;
+            g_TrackRoute.bChainReachedFinish = false;
+            g_TrackRoute.BuildMethod.clear();
             g_TrackRoute.bHadRouteProvider = false;
             g_TrackRoute.bLoggedFallback = false;
             g_TrackRoute.LastLapsCheckpointCount = 0;
@@ -2409,6 +2679,78 @@ namespace Mode_Race
             g_TrackRoute.MarbleHints.clear();
             g_TrackRoute.LastPlacement = InternalPlacementSnapshot{};
             g_TrackRoute.LastPlacementUpdate = {};
+            g_TrackRoute.LastRankerLogTime = {};
+        }
+
+        bool GetMarbleTrackOffCourseMetrics(
+            SDK::AMarble* marble,
+            float& outPerpDistMeters,
+            float& outBelowTrackMeters,
+            float& outBelowRouteMinZMeters)
+        {
+            outPerpDistMeters = -1.0f;
+            outBelowTrackMeters = 0.0f;
+            outBelowRouteMinZMeters = -1000.0f;
+
+            if (!MemoryHelpers::IsValidLiveUObject(marble))
+                return false;
+
+            const SDK::FVector marbleLoc = GetMarblePosFast(marble);
+            if (!IsFiniteVec(marbleLoc))
+                return false;
+
+            if (g_TrackRoute.bInitialized && g_TrackRoute.Points.size() >= 2)
+            {
+                float alongCm = 0.0f;
+                double perpSq = 1e30;
+                SDK::FVector closestPt{ 0.0, 0.0, 0.0 };
+                bool bProjected = false;
+
+                auto hintIt = g_TrackRoute.MarbleHints.find(marble->Index);
+                if (hintIt != g_TrackRoute.MarbleHints.end() &&
+                    hintIt->second.MarblePtr == marble)
+                {
+                    const float winMin = (std::max)(0.0f, hintIt->second.LastDistCm - 4500.0f);
+                    const float winMax = (std::min)(g_TrackRoute.TotalLengthCm, hintIt->second.LastDistCm + 6500.0f);
+                    if (ProjectPointOntoPolyline(g_TrackRoute.Points, marbleLoc, true, winMin, winMax, alongCm, perpSq, &closestPt) &&
+                        perpSq <= (2200.0 * 2200.0))
+                    {
+                        bProjected = true;
+                    }
+                }
+
+                if (!bProjected)
+                {
+                    bProjected = ProjectPointOntoPolyline(
+                        g_TrackRoute.Points,
+                        marbleLoc,
+                        false,
+                        0.0f,
+                        g_TrackRoute.TotalLengthCm,
+                        alongCm,
+                        perpSq,
+                        &closestPt);
+                }
+
+                if (bProjected && std::isfinite(perpSq) && perpSq >= 0.0)
+                {
+                    outPerpDistMeters = static_cast<float>(std::sqrt(perpSq) / 100.0);
+                    outBelowTrackMeters = static_cast<float>((closestPt.Z - marbleLoc.Z) / 100.0);
+                    if (g_TrackRoute.bHasMinRouteZ)
+                    {
+                        outBelowRouteMinZMeters = static_cast<float>((static_cast<double>(g_TrackRoute.MinRouteZ) - marbleLoc.Z) / 100.0);
+                    }
+                    return true;
+                }
+            }
+
+            if (g_TrackRoute.bHasFallbackFinishPos && IsFiniteVec(g_TrackRoute.FallbackFinishPos))
+            {
+                outBelowRouteMinZMeters = static_cast<float>((g_TrackRoute.FallbackFinishPos.Z - marbleLoc.Z) / 100.0);
+                return true;
+            }
+
+            return false;
         }
     }
 
@@ -2527,6 +2869,25 @@ namespace Mode_Race
             {
                 if (EqualsIgnoreCase(fn, candidate))
                     return true;
+
+                // Bots in FinishLine->PlayersFinished often carry a trailing numeric suffix (e.g. "BotName380")
+                // while AMarble's display name is "BotName". Match prefix + pure digits so finished bots
+                // are not double-counted in the active placement list.
+                if (fn.size() > candidate.size() &&
+                    EqualsIgnoreCase(fn.substr(0, candidate.size()), candidate))
+                {
+                    bool bAllDigits = true;
+                    for (size_t k = candidate.size(); k < fn.size(); ++k)
+                    {
+                        if (!std::isdigit(static_cast<unsigned char>(fn[k])))
+                        {
+                            bAllDigits = false;
+                            break;
+                        }
+                    }
+                    if (bAllDigits)
+                        return true;
+                }
             }
             return false;
         };
@@ -2647,6 +3008,52 @@ namespace Mode_Race
 
         g_TrackRoute.LastPlacement = snap;
         g_TrackRoute.LastPlacementUpdate = now;
+
+        // Periodically log custom remaining-track-distance Top 5 rankings for verification and diagnostics.
+        if (snap.ActiveCount > 0 && !snap.Entries.empty() &&
+            (g_TrackRoute.LastRankerLogTime == std::chrono::steady_clock::time_point{} ||
+             (now - g_TrackRoute.LastRankerLogTime) >= std::chrono::seconds(5)))
+        {
+            g_TrackRoute.LastRankerLogTime = now;
+            std::string topSummary;
+            const size_t topN = (std::min)(snap.Entries.size(), static_cast<size_t>(5));
+            for (size_t i = 0; i < topN; ++i)
+            {
+                if (i > 0)
+                    topSummary += " | ";
+                const TrackPlacementEntry& pe = snap.Entries[i];
+                char buf[192]{};
+                if (pe.bFinished)
+                {
+                    snprintf(buf, sizeof(buf), "#%d %s (FIN)", pe.Rank, pe.Name.c_str());
+                }
+                else if (pe.TrackDistanceLeftMeters >= 0.0f)
+                {
+                    if (pe.GapToAheadMeters >= 0.0f && i > 0)
+                    {
+                        snprintf(buf, sizeof(buf), "#%d %s (%.1fm left, +%.1fm, %.1fm/s)",
+                            pe.Rank, pe.Name.c_str(), pe.TrackDistanceLeftMeters, pe.GapToAheadMeters, pe.SpeedMetersPerSec);
+                    }
+                    else
+                    {
+                        snprintf(buf, sizeof(buf), "#%d %s (%.1fm left, %.1fm/s)",
+                            pe.Rank, pe.Name.c_str(), pe.TrackDistanceLeftMeters, pe.SpeedMetersPerSec);
+                    }
+                }
+                else
+                {
+                    snprintf(buf, sizeof(buf), "#%d %s (n/a)", pe.Rank, pe.Name.c_str());
+                }
+                topSummary += buf;
+            }
+            Logger::Printf("[TrackRanker] Top%zu (source=%s, len=%.1fm, fin=%d, active=%d): %s\n",
+                topN,
+                TrackRouteSourceToString(snap.RouteSource),
+                snap.TotalTrackLengthMeters,
+                snap.FinishedCount,
+                snap.ActiveCount,
+                topSummary.c_str());
+        }
 
         if (outSnapshot)
             *outSnapshot = snap;
@@ -3071,52 +3478,21 @@ namespace Mode_Race
         if (maxPlayersToFetch <= 0)
             return liveResults;
 
-        SDK::UTopRacePositionsWidgetY2* TopPositionsHUD = GetActiveTopPositionsHUD();
-        if (!MemoryHelpers::IsValidLiveUObject(TopPositionsHUD) ||
-            !MemoryHelpers::IsValidLiveUObject(TopPositionsHUD->PositionsPanel))
-        {
-            return liveResults;
-        }
-
-        SDK::UClass* entryClass = SDK::UTopRacePositionEntryWidgetY2::StaticClass();
-        if (!entryClass)
+        // Always use the custom remaining-track-distance placement ranker (never the in-game HUD leaderboard).
+        InternalPlacementSnapshot snap{};
+        if (!UpdateInternalPlacementList(&snap, false) || !snap.bValid || snap.Entries.empty())
             return liveResults;
 
-        const int childCount = TopPositionsHUD->PositionsPanel->GetChildrenCount();
-
-        for (int i = 0; i < childCount && static_cast<int>(liveResults.size()) < maxPlayersToFetch; ++i)
+        const size_t limit = (std::min)(snap.Entries.size(), static_cast<size_t>(maxPlayersToFetch));
+        liveResults.reserve(limit);
+        for (size_t i = 0; i < limit; ++i)
         {
-            SDK::UWidget* rawChild = TopPositionsHUD->PositionsPanel->GetChildAt(i);
-            if (!MemoryHelpers::IsValidLiveUObject(rawChild) || !rawChild->IsA(entryClass))
-                continue;
-
-            if (!rawChild->IsVisible())
-                continue;
-
-            auto* Entry = static_cast<SDK::UTopRacePositionEntryWidgetY2*>(rawChild);
-            const std::string posText = GetWidgetTextUtf8(Entry->PositionTextBlock);
-            const std::string rawNameUtf8 = GetWidgetTextUtf8(Entry->PlayerNameTextBlock);
-
-            if (posText.empty() && rawNameUtf8.empty())
-                continue;
-
-            RaceResult result;
-            result.Rank = ParseRankNumber(posText, static_cast<int>(liveResults.size()) + 1);
+            const TrackPlacementEntry& pe = snap.Entries[i];
+            RaceResult result{};
+            result.Rank = pe.Rank;
             result.bIsValid = true;
-
-            if (!rawNameUtf8.empty())
-            {
-                std::wstring rawWide = Utf8ToWide(rawNameUtf8);
-                std::string cleaned = CleanPlayerNameUtf8(rawWide);
-                result.PlayerName = cleaned.empty() ? rawWide : Utf8ToWide(cleaned);
-            }
-
-            if (result.PlayerName.empty())
-            {
-                result.PlayerName = L"Unknown";
-            }
-
-            liveResults.push_back(result);
+            result.PlayerName = pe.Name.empty() ? L"Unknown" : Utf8ToWide(pe.Name);
+            liveResults.push_back(std::move(result));
         }
 
         return liveResults;
@@ -3162,21 +3538,9 @@ namespace Mode_Race
         }
 
         SDK::AMarble* FirstPlaceMarble = FindMarbleAtInternalPlacement(1);
-        if (!MemoryHelpers::IsValidLiveUObject(FirstPlaceMarble))
-        {
-            FirstPlaceMarble = GameMode->FindMarbleAtPosition(1);
-        }
         std::string marbleName = ExtractMarbleNameUtf8(FirstPlaceMarble);
         if (!marbleName.empty())
             return marbleName;
-
-        std::vector<RaceResult> top1 = ExtractLiveScoreboard(1);
-        if (!top1.empty() && top1[0].bIsValid)
-        {
-            std::string boardName = CleanPlayerNameUtf8(top1[0].PlayerName);
-            if (!boardName.empty() && boardName != "Unknown")
-                return boardName;
-        }
 
         return "";
     }
@@ -3265,42 +3629,8 @@ namespace Mode_Race
             finishPos = FinishActor->K2_GetActorLocation();
         }
 
-        // Build/refresh the internal track-distance placement list (ranked by track distance left, not in-air distance).
+        // Build/refresh the internal track-distance placement list (always used for live rankings; never the in-game leaderboard).
         UpdateInternalPlacementList(&outSnapshot.InternalPlacement, false);
-
-        // Harvest any HUD stat/record text snippets by player name so we preserve them when using internal placement.
-        std::unordered_map<std::string, std::pair<std::string, std::string>> hudStatsByLowerName;
-        if (RaceWidget &&
-            MemoryHelpers::IsValidLiveUObject(RaceWidget->TopPositionsWidget) &&
-            MemoryHelpers::IsValidLiveUObject(RaceWidget->TopPositionsWidget->PositionsPanel))
-        {
-            SDK::UVerticalBox* Panel = RaceWidget->TopPositionsWidget->PositionsPanel;
-            SDK::UClass* entryClass = SDK::UTopRacePositionEntryWidgetY2::StaticClass();
-            const int childCount = Panel->GetChildrenCount();
-            for (int i = 0; i < childCount; ++i)
-            {
-                SDK::UWidget* rawChild = Panel->GetChildAt(i);
-                if (!MemoryHelpers::IsValidLiveUObject(rawChild) || (entryClass && !rawChild->IsA(entryClass)))
-                    continue;
-                if (!rawChild->IsVisible())
-                    continue;
-                auto* Entry = static_cast<SDK::UTopRacePositionEntryWidgetY2*>(rawChild);
-                const std::string rawName = GetWidgetTextUtf8(Entry->PlayerNameTextBlock);
-                if (rawName.empty())
-                    continue;
-                std::string clean = CleanPlayerNameUtf8(Utf8ToWide(rawName));
-                std::string key = clean.empty() ? rawName : clean;
-                std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                std::string statText;
-                std::string recDiff;
-                if (MemoryHelpers::IsValidLiveUObject(Entry->StatTextBlock) && Entry->StatTextBlock->IsVisible())
-                    statText = GetWidgetTextUtf8(Entry->StatTextBlock);
-                if (MemoryHelpers::IsValidLiveUObject(Entry->WorldRecordTimeDifferenceTextBlock) &&
-                    Entry->WorldRecordTimeDifferenceTextBlock->IsVisible())
-                    recDiff = GetWidgetTextUtf8(Entry->WorldRecordTimeDifferenceTextBlock);
-                hudStatsByLowerName[key] = { std::move(statText), std::move(recDiff) };
-            }
-        }
 
         constexpr int kMaxTopRacers = 5;
         std::vector<SDK::FVector> racerPositions;
@@ -3323,15 +3653,6 @@ namespace Mode_Race
                 info.DistanceToFinishMeters = pe.TrackDistanceLeftMeters;
                 info.DistanceToAheadMeters = pe.GapToAheadMeters;
 
-                std::string lowerKey = pe.Name;
-                std::transform(lowerKey.begin(), lowerKey.end(), lowerKey.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                auto hudIt = hudStatsByLowerName.find(lowerKey);
-                if (hudIt != hudStatsByLowerName.end())
-                {
-                    info.StatText = hudIt->second.first;
-                    info.RecordDiffText = hudIt->second.second;
-                }
-
                 SDK::FVector actorPos{};
                 if (MemoryHelpers::IsValidLiveUObject(pe.Marble))
                 {
@@ -3344,96 +3665,6 @@ namespace Mode_Race
                 outSnapshot.TopRacers.push_back(std::move(info));
                 racerPositions.push_back(actorPos);
                 racerHasPosition.push_back(MemoryHelpers::IsValidLiveUObject(pe.Marble));
-            }
-        }
-
-        // Fallback to TopPositionsWidget / FindMarbleAtPosition if internal placement has no entries yet.
-        if (outSnapshot.TopRacers.empty() &&
-            RaceWidget &&
-            MemoryHelpers::IsValidLiveUObject(RaceWidget->TopPositionsWidget) &&
-            MemoryHelpers::IsValidLiveUObject(RaceWidget->TopPositionsWidget->PositionsPanel))
-        {
-            SDK::UVerticalBox* Panel = RaceWidget->TopPositionsWidget->PositionsPanel;
-            SDK::UClass* entryClass = SDK::UTopRacePositionEntryWidgetY2::StaticClass();
-            const int childCount = Panel->GetChildrenCount();
-
-            for (int i = 0; i < childCount && static_cast<int>(outSnapshot.TopRacers.size()) < kMaxTopRacers; ++i)
-            {
-                SDK::UWidget* rawChild = Panel->GetChildAt(i);
-                if (!MemoryHelpers::IsValidLiveUObject(rawChild) || (entryClass && !rawChild->IsA(entryClass)))
-                    continue;
-                if (!rawChild->IsVisible())
-                    continue;
-
-                auto* Entry = static_cast<SDK::UTopRacePositionEntryWidgetY2*>(rawChild);
-                const std::string posText = GetWidgetTextUtf8(Entry->PositionTextBlock);
-                const std::string rawName = GetWidgetTextUtf8(Entry->PlayerNameTextBlock);
-                if (posText.empty() && rawName.empty())
-                    continue;
-
-                LiveRacerInfo info{};
-                info.Rank = ParseRankNumber(posText, static_cast<int>(outSnapshot.TopRacers.size()) + 1);
-                if (!rawName.empty())
-                {
-                    std::wstring wName = Utf8ToWide(rawName);
-                    std::string clean = CleanPlayerNameUtf8(wName);
-                    info.Name = clean.empty() ? rawName : clean;
-                }
-                if (info.Name.empty())
-                    continue;
-
-                if (MemoryHelpers::IsValidLiveUObject(Entry->StatTextBlock) && Entry->StatTextBlock->IsVisible())
-                {
-                    info.StatText = GetWidgetTextUtf8(Entry->StatTextBlock);
-                }
-                if (MemoryHelpers::IsValidLiveUObject(Entry->WorldRecordTimeDifferenceTextBlock) &&
-                    Entry->WorldRecordTimeDifferenceTextBlock->IsVisible())
-                {
-                    info.RecordDiffText = GetWidgetTextUtf8(Entry->WorldRecordTimeDifferenceTextBlock);
-                }
-
-                SDK::AMarble* marble = FindMarbleByNameSafe(GameMode, info.Name);
-                if (!marble)
-                {
-                    marble = GameMode->FindMarbleAtPosition(info.Rank);
-                    if (!MemoryHelpers::IsValidLiveUObject(marble))
-                        marble = nullptr;
-                }
-
-                SDK::FVector actorPos{};
-                if (marble)
-                {
-                    PopulateRacerActorData(marble, finishPos, bHasFinishPos, info, actorPos);
-                }
-
-                outSnapshot.TopRacers.push_back(std::move(info));
-                racerPositions.push_back(actorPos);
-                racerHasPosition.push_back(marble != nullptr);
-            }
-        }
-
-        // Fallback if TopPositionsWidget isn't populated yet
-        if (outSnapshot.TopRacers.empty())
-        {
-            for (int pos = 1; pos <= kMaxTopRacers; ++pos)
-            {
-                SDK::AMarble* marble = GameMode->FindMarbleAtPosition(pos);
-                if (!MemoryHelpers::IsValidLiveUObject(marble))
-                    continue;
-
-                std::string name = ExtractMarbleNameUtf8(marble);
-                if (name.empty())
-                    continue;
-
-                LiveRacerInfo info{};
-                info.Rank = pos;
-                info.Name = name;
-                SDK::FVector actorPos{};
-                PopulateRacerActorData(marble, finishPos, bHasFinishPos, info, actorPos);
-
-                outSnapshot.TopRacers.push_back(std::move(info));
-                racerPositions.push_back(actorPos);
-                racerHasPosition.push_back(true);
             }
         }
 

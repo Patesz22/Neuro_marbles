@@ -1,4 +1,5 @@
 #include "Gamemodes/Race/RaceInternal.h"
+#include "Gamemodes/Race/RaceCameraSelector.h"
 #include "Core/GameThreadHook.h"
 #include <algorithm>
 #include <chrono>
@@ -261,7 +262,17 @@ namespace Mode_Race
             const SDK::AMarble* lastCountedDeadMarblePtr = nullptr;
             CachedUObject<SDK::AMarble> lastTrackedDirectorMarble;
             std::string lastTrackedDirectorMarbleName;
+            float lastTrackedDirectorMarbleLastTrackLeftM = -1.0f;
             CachedUObject<SDK::AMarble> lastObservedDirectorMarble;
+            float followedMarbleLastTrackLeftM = -1.0f;
+            int lastObservedFinishedCount = 0;
+            std::chrono::steady_clock::time_point directorShotChangeWindowStart{};
+            int directorShotChangesInWindow = 0;
+            std::chrono::steady_clock::time_point lastFinishChurnEscapeTime{};
+            std::string lastSmartPickSummary;
+            std::chrono::steady_clock::time_point lastSmartEvalTime{};
+            std::chrono::steady_clock::time_point lastSmartHistoryTime{};
+            std::chrono::steady_clock::time_point currentMarbleDwellStart{};
             std::chrono::steady_clock::time_point cameraCollisionSince{};
             std::chrono::steady_clock::time_point cameraCollisionClearSince{};
             std::chrono::steady_clock::time_point lastCollisionRecoveryTime{};
@@ -343,6 +354,7 @@ namespace Mode_Race
 
             CachedUObject<SDK::AMarble> followedMarble;
             std::string followedMarbleName;
+            CachedUObject<SDK::AMarble> blendingFromMarble;
 
             CachedUObject<SDK::AMarble> trackedVelocityMarble;
             bool bHasPrevMarbleLoc = false;
@@ -400,6 +412,12 @@ namespace Mode_Race
         constexpr int64_t kDefaultCameraCollisionRecoveryMs = 800;
         constexpr int64_t kCameraCollisionClearGraceMs = 300;
         constexpr int64_t kCameraCollisionRecoveryCooldownMs = 1200;
+        constexpr float kMinSafeFinishRunwayMeters = 120.0f;
+        constexpr float kMinSafeFinishEtaSeconds = 4.5f;
+        constexpr float kRelaxedFinishRunwayMeters = 60.0f;
+        constexpr float kRelaxedFinishEtaSeconds = 2.5f;
+        constexpr float kImminentFinishMeters = 60.0f;
+        constexpr float kImminentFinishEtaSeconds = 2.5f;
 
         struct SwitchCooldownInfo
         {
@@ -1534,6 +1552,9 @@ namespace Mode_Race
             g_CineCam.lastLoggedShot = -1;
             g_CineCam.pendingViewedPlayer.clear();
             g_CineCam.pendingViewedPlayerStreak = 0;
+            g_CineCam.directorShotChangeWindowStart = {};
+            g_CineCam.directorShotChangesInWindow = 0;
+            g_CineCam.lastTrackedDirectorMarbleLastTrackLeftM = -1.0f;
             g_CineCam.cameraCollisionSince = {};
             g_CineCam.cameraCollisionClearSince = {};
             g_CineCam.lastCollisionRecoveryTime = {};
@@ -1571,7 +1592,65 @@ namespace Mode_Race
             return deg;
         }
 
-        void RestoreBoomOnLastMarble()
+        void ZeroMarbleCameraComponentRoll(SDK::AMarble* marble)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(marble))
+                return;
+
+            const SDK::FRotator zeroRelRot{ 0.0, 0.0, 0.0 };
+            if (MemoryHelpers::IsValidLiveUObject(marble->CameraComponent))
+            {
+                marble->CameraComponent->bUsePawnControlRotation = 0;
+                SDK::FHitResult camHit{};
+                marble->CameraComponent->K2_SetRelativeRotation(zeroRelRot, false, &camHit, true);
+            }
+            if (MemoryHelpers::IsValidLiveUObject(marble->CineCameraComponent))
+            {
+                marble->CineCameraComponent->bUsePawnControlRotation = 0;
+                SDK::FHitResult cineHit{};
+                marble->CineCameraComponent->K2_SetRelativeRotation(zeroRelRot, false, &cineHit, true);
+            }
+        }
+
+        void StabilizeMarbleCameraBoom(
+            SDK::AMarble* marble,
+            float worldYawDeg,
+            float worldPitchDeg,
+            bool bApplyRotationNow,
+            bool bDisableRotationLag)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(marble))
+                return;
+
+            if (MemoryHelpers::IsValidLiveUObject(marble->_CameraBoom))
+            {
+                SDK::USpringArmComponent* boom = marble->_CameraBoom;
+                DisableSpringArmCollision(boom);
+                boom->bUsePawnControlRotation = 0;
+                boom->bInheritPitch = 0;
+                boom->bInheritYaw = 0;
+                boom->bInheritRoll = 0;
+                boom->bAbsoluteRotation = 1;
+                if (bDisableRotationLag)
+                {
+                    boom->bEnableCameraRotationLag = 0;
+                }
+                if (bApplyRotationNow)
+                {
+                    SDK::FRotator levelRot{};
+                    levelRot.Pitch = static_cast<double>(std::clamp(worldPitchDeg, -85.0f, -10.0f));
+                    levelRot.Yaw = NormalizeAngleDeg(static_cast<double>(worldYawDeg));
+                    levelRot.Roll = 0.0;
+                    SDK::FHitResult sweepHit{};
+                    boom->K2_SetWorldRotation(levelRot, false, &sweepHit, true);
+                    marble->_SpringArmRotation = levelRot;
+                }
+            }
+
+            ZeroMarbleCameraComponentRoll(marble);
+        }
+
+        void RestoreBoomOnLastMarble(bool bFullRestore = false)
         {
             if (g_CineCam.bSavedBoom)
             {
@@ -1580,26 +1659,41 @@ namespace Mode_Race
                 {
                     SDK::USpringArmComponent* boom = prevMarble->_CameraBoom;
                     DisableSpringArmCollision(boom);
-                    boom->bUsePawnControlRotation = g_CineCam.bOrigUsePawnControlRotation ? 1 : 0;
-                    boom->bInheritPitch = g_CineCam.bOrigInheritPitch ? 1 : 0;
-                    boom->bInheritYaw = g_CineCam.bOrigInheritYaw ? 1 : 0;
-                    boom->bInheritRoll = g_CineCam.bOrigInheritRoll ? 1 : 0;
-                    boom->bAbsoluteRotation = g_CineCam.bOrigAbsoluteRotation ? 1 : 0;
-                    boom->bEnableCameraLag = g_CineCam.bOrigEnableCameraLag ? 1 : 0;
-                    boom->bEnableCameraRotationLag = g_CineCam.bOrigEnableCameraRotationLag ? 1 : 0;
-                    boom->bUseCameraLagSubstepping = g_CineCam.bOrigUseCameraLagSubstepping ? 1 : 0;
-                    boom->CameraLagSpeed = g_CineCam.origCameraLagSpeed;
-                    boom->CameraRotationLagSpeed = g_CineCam.origCameraRotationLagSpeed;
-                    boom->SocketOffset = g_CineCam.origSocketOffset;
-                    boom->TargetOffset = g_CineCam.origTargetOffset;
-                    prevMarble->_SpringArmRotation = g_CineCam.origSpringArmRotation;
+                    if (bFullRestore)
+                    {
+                        boom->bUsePawnControlRotation = g_CineCam.bOrigUsePawnControlRotation ? 1 : 0;
+                        boom->bInheritPitch = g_CineCam.bOrigInheritPitch ? 1 : 0;
+                        boom->bInheritYaw = g_CineCam.bOrigInheritYaw ? 1 : 0;
+                        boom->bInheritRoll = g_CineCam.bOrigInheritRoll ? 1 : 0;
+                        boom->bAbsoluteRotation = g_CineCam.bOrigAbsoluteRotation ? 1 : 0;
+                        boom->bEnableCameraLag = g_CineCam.bOrigEnableCameraLag ? 1 : 0;
+                        boom->bEnableCameraRotationLag = g_CineCam.bOrigEnableCameraRotationLag ? 1 : 0;
+                        boom->bUseCameraLagSubstepping = g_CineCam.bOrigUseCameraLagSubstepping ? 1 : 0;
+                        boom->CameraLagSpeed = g_CineCam.origCameraLagSpeed;
+                        boom->CameraRotationLagSpeed = g_CineCam.origCameraRotationLagSpeed;
+                        boom->SocketOffset = g_CineCam.origSocketOffset;
+                        boom->TargetOffset = g_CineCam.origTargetOffset;
+                        prevMarble->_SpringArmRotation = g_CineCam.origSpringArmRotation;
+                    }
+                    else
+                    {
+                        // Keep the outgoing marble's boom locked level in world space so it can never
+                        // inherit marble roll while APlayerCameraManager blends away from it.
+                        boom->bUsePawnControlRotation = 0;
+                        boom->bInheritPitch = 0;
+                        boom->bInheritYaw = 0;
+                        boom->bInheritRoll = 0;
+                        boom->bAbsoluteRotation = 1;
+                        boom->bEnableCameraRotationLag = 0;
+                        ZeroMarbleCameraComponentRoll(prevMarble);
+                    }
                 }
             }
             g_CineCam.lastBoomMarble.Reset();
             g_CineCam.bSavedBoom = false;
         }
 
-        void ApplyCinematicBoom(SDK::AMarble* marble)
+        void ApplyCinematicBoom(SDK::AMarble* marble, bool bAllowRotationLag = true)
         {
             if (!MemoryHelpers::IsValidLiveUObject(marble) ||
                 !MemoryHelpers::IsValidLiveUObject(marble->_CameraBoom))
@@ -1610,7 +1704,7 @@ namespace Mode_Race
             SDK::USpringArmComponent* boom = marble->_CameraBoom;
             if (!g_CineCam.bSavedBoom || g_CineCam.lastBoomMarble.GetIfValid() != marble)
             {
-                RestoreBoomOnLastMarble();
+                RestoreBoomOnLastMarble(false);
                 g_CineCam.bOrigDoCollisionTest = (boom->bDoCollisionTest != 0);
                 g_CineCam.bOrigUsePawnControlRotation = (boom->bUsePawnControlRotation != 0);
                 g_CineCam.bOrigInheritPitch = (boom->bInheritPitch != 0);
@@ -1637,11 +1731,12 @@ namespace Mode_Race
             boom->bAbsoluteRotation = 1;
             boom->bEnableCameraLag = 1;
             boom->CameraLagSpeed = 6.5f;
-            boom->bEnableCameraRotationLag = 1;
+            boom->bEnableCameraRotationLag = bAllowRotationLag ? 1 : 0;
             boom->CameraRotationLagSpeed = 5.0f;
             boom->bUseCameraLagSubstepping = 1;
             boom->SocketOffset = SDK::FVector{ 0.0, 0.0, kCameraSocketOffsetZ };
             boom->TargetOffset = SDK::FVector{ 0.0, 0.0, kCameraTargetOffsetZ };
+            ZeroMarbleCameraComponentRoll(marble);
         }
 
         void ApplyCineLookPresetSafe(SDK::ECineCameraLookPreset preset, bool bEnableAutoFocus)
@@ -1709,6 +1804,151 @@ namespace Mode_Race
             if (!std::isfinite(vel.Y)) vel.Y = 0.0;
             if (!std::isfinite(vel.Z)) vel.Z = 0.0;
             return vel;
+        }
+
+        SDK::FVector GetMarbleVelocityFast(SDK::AMarble* marble)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(marble))
+                return SDK::FVector{ 0.0, 0.0, 0.0 };
+
+            if (MemoryHelpers::IsValidLiveUObject(marble->PrimitiveRootComponent))
+            {
+                const SDK::FVector v = marble->PrimitiveRootComponent->GetComponentVelocity();
+                if (std::isfinite(v.X) && std::isfinite(v.Y) && std::isfinite(v.Z) &&
+                    (v.X * v.X + v.Y * v.Y + v.Z * v.Z) > 1.0)
+                {
+                    return v;
+                }
+            }
+            if (MemoryHelpers::IsValidLiveUObject(marble->_MarbleMesh))
+            {
+                const SDK::FVector v = marble->_MarbleMesh->GetComponentVelocity();
+                if (std::isfinite(v.X) && std::isfinite(v.Y) && std::isfinite(v.Z) &&
+                    (v.X * v.X + v.Y * v.Y + v.Z * v.Z) > 1.0)
+                {
+                    return v;
+                }
+            }
+            return marble->GetVelocity();
+        }
+
+        bool HasTrackSurfaceBelowPoint(SDK::AMarble* marble, const SDK::FVector& start, double traceDownCm)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(marble))
+                return false;
+            if (!std::isfinite(start.X) || !std::isfinite(start.Y) || !std::isfinite(start.Z))
+                return false;
+
+            const SDK::FVector end{ start.X, start.Y, start.Z - traceDownCm };
+            const SDK::TArray<SDK::AActor*> emptyIgnore{};
+            const SDK::FLinearColor zeroColor{ 0.0f, 0.0f, 0.0f, 0.0f };
+            SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
+            SDK::UClass* directorClass = SDK::ARaceAutoCameraDirector::StaticClass();
+            SDK::UClass* followCamClass = SDK::AFollowCamera::StaticClass();
+
+            double traveled = 0.0;
+            for (int hop = 0; hop < 3 && traveled < (traceDownCm - 12.0); ++hop)
+            {
+                const SDK::FVector segStart{ start.X, start.Y, start.Z - traveled };
+                SDK::FHitResult hit{};
+                const bool bHit = SDK::UKismetSystemLibrary::LineTraceSingle(
+                    marble,
+                    segStart,
+                    end,
+                    SDK::ETraceTypeQuery::TraceTypeQuery1,
+                    false,
+                    emptyIgnore,
+                    SDK::EDrawDebugTrace::None,
+                    &hit,
+                    true,
+                    zeroColor,
+                    zeroColor,
+                    0.0f);
+
+                if (!bHit || !hit.bBlockingHit)
+                    return false;
+
+                SDK::UPrimitiveComponent* hitComp = hit.Component.Get();
+                bool bIgnoreHit = false;
+                if (MemoryHelpers::IsValidLiveUObject(hitComp))
+                {
+                    SDK::AActor* hitOwner = hitComp->GetOwner();
+                    if (MemoryHelpers::IsValidLiveUObject(hitOwner))
+                    {
+                        if (hitOwner->bHidden != 0 ||
+                            (marbleClass && hitOwner->IsA(marbleClass)) ||
+                            (directorClass && hitOwner->IsA(directorClass)) ||
+                            (followCamClass && hitOwner->IsA(followCamClass)))
+                        {
+                            bIgnoreHit = true;
+                        }
+                    }
+                }
+
+                if (!bIgnoreHit)
+                    return true;
+
+                const double remDist = traceDownCm - traveled;
+                const double hitDist = traveled + static_cast<double>(std::clamp(hit.Time, 0.0f, 1.0f)) * remDist;
+                traveled = hitDist + 24.0;
+            }
+            return false;
+        }
+
+        // Detects marbles actively falling off the track into the void so random/automatic
+        // camera selection avoids them (explicit player focus can still target them).
+        bool IsMarbleFallingOffMap(SDK::AMarble* marble)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(marble))
+                return true;
+
+            const SDK::FVector vel = GetMarbleVelocityFast(marble);
+            if (!std::isfinite(vel.Z) || vel.Z > -350.0)
+                return false;
+
+            // 1. Track-geometry off-course check (cheap, catches falls below the lowest route point or far off-track).
+            float perpDistM = -1.0f;
+            float belowTrackM = 0.0f;
+            float belowRouteMinZM = -1000.0f;
+            const bool bHasTrackMetrics = Internal::GetMarbleTrackOffCourseMetrics(
+                marble, perpDistM, belowTrackM, belowRouteMinZM);
+            if (bHasTrackMetrics)
+            {
+                if (belowRouteMinZM > 12.0f)
+                    return true;
+
+                if (perpDistM >= 0.0f && vel.Z < -450.0)
+                {
+                    if ((belowTrackM > 10.0f && perpDistM > 14.0f) || perpDistM > 32.0f)
+                        return true;
+                }
+            }
+
+            // 2. Downward void raycast when falling at >= 5.5 m/s:
+            //    Legitimate drops/ramps/jumps have a track/funnel within 65m below straight down or along the forward arc.
+            //    A marble falling off the edge of the map has pure empty void underneath both rays.
+            if (vel.Z < -550.0)
+            {
+                const SDK::FVector loc = GetMarbleWorldLocationSafe(marble);
+                if (std::isfinite(loc.X) && std::isfinite(loc.Y) && std::isfinite(loc.Z))
+                {
+                    constexpr double kVoidTraceDepthCm = 6500.0;
+                    if (!HasTrackSurfaceBelowPoint(marble, loc, kVoidTraceDepthCm))
+                    {
+                        const SDK::FVector forwardArcPos{
+                            loc.X + (std::isfinite(vel.X) ? vel.X * 0.45 : 0.0),
+                            loc.Y + (std::isfinite(vel.Y) ? vel.Y * 0.45 : 0.0),
+                            loc.Z + (std::max)(vel.Z * 0.25, -400.0)
+                        };
+                        if (!HasTrackSurfaceBelowPoint(marble, forwardArcPos, kVoidTraceDepthCm))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            return false;
         }
 
         bool IsGhostMarble(SDK::AMarble* marble)
@@ -1973,19 +2213,257 @@ namespace Mode_Race
             return aliveMarbles[0];
         }
 
+        float GetMarbleTrackDistanceLeftSafe(SDK::AMarble* marble, float hintTrackLeftM = -1.0f)
+        {
+            if (hintTrackLeftM >= 0.0f && std::isfinite(hintTrackLeftM))
+                return hintTrackLeftM;
+
+            float distM = -1.0f;
+            if (MemoryHelpers::IsValidLiveUObject(marble) && GetInternalTrackDistanceLeftMeters(marble, distM) &&
+                std::isfinite(distM) && distM >= 0.0f)
+            {
+                return distM;
+            }
+            return -1.0f;
+        }
+
+        float EstimateMarbleFinishEtaSeconds(SDK::AMarble* marble, float trackLeftM)
+        {
+            if (trackLeftM < 0.0f || !std::isfinite(trackLeftM))
+                return 999.0f;
+
+            if (!MemoryHelpers::IsValidLiveUObject(marble))
+                return 0.0f;
+
+            const SDK::FVector vel = GetMarbleVelocityFast(marble);
+            const double speedSq = vel.X * vel.X + vel.Y * vel.Y + vel.Z * vel.Z;
+            if (!std::isfinite(speedSq) || speedSq <= 250000.0) // <= 5 m/s
+                return 999.0f;
+
+            const float speedMps = static_cast<float>(std::sqrt(speedSq) / 100.0);
+            if (!std::isfinite(speedMps) || speedMps < 5.0f)
+                return 999.0f;
+
+            return trackLeftM / speedMps;
+        }
+
+        bool HasSafeFinishRunway(
+            SDK::AMarble* marble,
+            float trackLeftM,
+            float minMeters = kMinSafeFinishRunwayMeters,
+            float minEtaSec = kMinSafeFinishEtaSeconds)
+        {
+            const float resolvedDistM = GetMarbleTrackDistanceLeftSafe(marble, trackLeftM);
+            if (resolvedDistM < 0.0f)
+                return true;
+
+            if (resolvedDistM < minMeters)
+                return false;
+
+            const float etaSec = EstimateMarbleFinishEtaSeconds(marble, resolvedDistM);
+            return etaSec >= minEtaSec;
+        }
+
+        bool IsMarbleInImminentFinishZone(SDK::AMarble* marble, float trackLeftM = -1.0f)
+        {
+            const float resolvedDistM = GetMarbleTrackDistanceLeftSafe(marble, trackLeftM);
+            if (resolvedDistM < 0.0f)
+                return false;
+
+            if (resolvedDistM < kImminentFinishMeters)
+                return true;
+
+            return EstimateMarbleFinishEtaSeconds(marble, resolvedDistM) < kImminentFinishEtaSeconds;
+        }
+
+        SDK::AMarble* PickBestRunwayCandidate(
+            const std::vector<std::pair<SDK::AMarble*, float>>& entries,
+            bool bRequireSafeRunwayOnly = false)
+        {
+            if (entries.empty())
+                return nullptr;
+
+            static std::mt19937 rng{ std::random_device{}() };
+
+            // Pass 1: Prefer marbles with full safe finish runway (>= 120m and >= 4.5s ETA).
+            std::vector<SDK::AMarble*> safePool;
+            safePool.reserve(entries.size());
+            for (const auto& kv : entries)
+            {
+                if (HasSafeFinishRunway(kv.first, kv.second, kMinSafeFinishRunwayMeters, kMinSafeFinishEtaSeconds))
+                {
+                    safePool.push_back(kv.first);
+                }
+            }
+            if (!safePool.empty())
+            {
+                std::uniform_int_distribution<size_t> dist(0, safePool.size() - 1);
+                return safePool[dist(rng)];
+            }
+
+            if (bRequireSafeRunwayOnly)
+                return nullptr;
+
+            // Pass 2: Relaxed runway (>= 60m and >= 2.5s ETA).
+            std::vector<SDK::AMarble*> relaxedPool;
+            relaxedPool.reserve(entries.size());
+            for (const auto& kv : entries)
+            {
+                if (HasSafeFinishRunway(kv.first, kv.second, kRelaxedFinishRunwayMeters, kRelaxedFinishEtaSeconds))
+                {
+                    relaxedPool.push_back(kv.first);
+                }
+            }
+            if (!relaxedPool.empty())
+            {
+                std::uniform_int_distribution<size_t> dist(0, relaxedPool.size() - 1);
+                return relaxedPool[dist(rng)];
+            }
+
+            // Pass 3: Everyone is close to the finish - pick among the furthest-back 25% of remaining racers
+            // so we maximize how long the camera can smoothly follow them instead of grabbing a 0m finisher.
+            std::vector<std::pair<SDK::AMarble*, float>> sorted = entries;
+            std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+                return a.second > b.second;
+            });
+            const size_t topCount = (std::max)(static_cast<size_t>(1), sorted.size() / 4);
+            std::uniform_int_distribution<size_t> dist(0, topCount - 1);
+            return sorted[dist(rng)].first;
+        }
+
+        bool ProbeCameraSightline(
+            SDK::AMarble* marble,
+            const SDK::FVector& marbleLoc,
+            const SDK::FVector& camPos,
+            float* outClearFraction);
+
+        bool CheckSmartCandidateSightline(SDK::AMarble* marble)
+        {
+            if (!MemoryHelpers::IsValidLiveUObject(marble))
+                return false;
+
+            const SDK::FVector loc = GetMarbleWorldLocationSafe(marble);
+            if (!std::isfinite(loc.X) || !std::isfinite(loc.Y) || !std::isfinite(loc.Z))
+                return false;
+
+            const SDK::FVector vel = GetMarbleVelocityFast(marble);
+            const double hSpd = std::sqrt(vel.X * vel.X + vel.Y * vel.Y);
+            double backX = -1.0;
+            double backY = 0.0;
+            if (std::isfinite(hSpd) && hSpd > 40.0)
+            {
+                backX = -vel.X / hSpd;
+                backY = -vel.Y / hSpd;
+            }
+            const SDK::FVector probeCamPos{
+                loc.X + backX * 720.0,
+                loc.Y + backY * 720.0,
+                loc.Z + 440.0
+            };
+            return ProbeCameraSightline(marble, loc, probeCamPos, nullptr);
+        }
+
+        SmartSelectorContext BuildSmartSelectorContext(
+            const InternalPlacementSnapshot& snap,
+            SDK::AMarbleRaceGameMode* gameMode,
+            SDK::AMarbleRaceGameState* gameState,
+            SDK::AFinishLine* finishLine,
+            SDK::AMarble* excludeMarble,
+            const std::chrono::steady_clock::time_point& now)
+        {
+            SmartSelectorContext ctx{};
+            ctx.Placement = &snap;
+            ctx.CurrentMarble = g_CineCam.bUsingNativeDirector
+                ? (g_CineCam.bDirectorSpringActive
+                    ? g_CineCam.springTargetMarble.GetIfValid()
+                    : g_CineCam.lastObservedDirectorMarble.GetIfValid())
+                : g_CineCam.followedMarble.GetIfValid();
+            ctx.CurrentMarbleName = g_CineCam.bUsingNativeDirector
+                ? g_CineCam.lastLoggedViewedPlayer
+                : g_CineCam.followedMarbleName;
+            ctx.ExcludeMarble = excludeMarble;
+            ctx.CurrentRank = g_CineCam.currentPlacementRank;
+            ctx.GroupMinRank = g_CineCam.groupMinRank;
+            ctx.GroupMaxRank = g_CineCam.groupMaxRank;
+            ctx.NearMaxDelta = GetCameraSwitchNearMaxDelta(GetCameraPlacementGroupSize());
+            ctx.FinishedCount = MemoryHelpers::IsValidLiveUObject(finishLine)
+                ? finishLine->PlayersFinished.Num()
+                : snap.FinishedCount;
+            ctx.ElapsedRaceSec = g_CineCam.elapsedSec;
+            ctx.CurrentDwellSec = (g_CineCam.currentMarbleDwellStart != std::chrono::steady_clock::time_point{})
+                ? std::chrono::duration<float>(now - g_CineCam.currentMarbleDwellStart).count()
+                : 0.0f;
+            ctx.bCooldownReady = (GetRemainingPlayerSwitchDelayMs(now) == 0);
+            ctx.bTransitionLockClear = (GetRemainingTransitionLockMs(now) == 0);
+            ctx.Now = now;
+            ctx.IsMarbleValidForPick = [gameMode, gameState, finishLine](SDK::AMarble* m) -> bool {
+                return MemoryHelpers::IsValidLiveUObject(m) &&
+                    !IsMarbleDeadOrInvalid(m) &&
+                    !IsMarbleFinished(m, gameMode, gameState, finishLine) &&
+                    !IsMarbleFallingOffMap(m);
+            };
+            ctx.IsSightlineClear = [](SDK::AMarble* m) -> bool {
+                return CheckSmartCandidateSightline(m);
+            };
+            return ctx;
+        }
+
         SDK::AMarble* PickRandomAliveMarble(
             SDK::AMarbleRaceGameMode* gameMode,
             SDK::AMarbleRaceGameState* gameState,
             SDK::AFinishLine* finishLine,
-            SDK::AMarble* excludeMarble)
+            SDK::AMarble* excludeMarble,
+            bool bRequireSafeRunwayOnly = false)
         {
-            std::vector<SDK::AMarble*> candidates = CollectAliveUnfinishedMarbles(gameMode, gameState, finishLine, excludeMarble);
-            if (candidates.empty())
-                return nullptr;
+            InternalPlacementSnapshot snap{};
+            const bool bHasSnap = UpdateInternalPlacementList(&snap, false) && snap.bValid;
+            if (bHasSnap && IsSmartCameraSwitchingEnabled())
+            {
+                const auto now = std::chrono::steady_clock::now();
+                const SmartSelectorContext ctx = BuildSmartSelectorContext(snap, gameMode, gameState, finishLine, excludeMarble, now);
+                SmartMarblePick pick{};
+                const ESmartPickMode pickMode = bRequireSafeRunwayOnly
+                    ? ESmartPickMode::DramaSpotlight
+                    : ESmartPickMode::RandomWeighted;
+                if (SelectSmartWeightedMarble(ctx, pickMode, pick, bRequireSafeRunwayOnly) &&
+                    MemoryHelpers::IsValidLiveUObject(pick.Marble))
+                {
+                    g_CineCam.lastSmartPickSummary = pick.ReasonSummary;
+                    return pick.Marble;
+                }
+            }
 
-            static std::mt19937 rng{ std::random_device{}() };
-            std::uniform_int_distribution<size_t> dist(0, candidates.size() - 1);
-            return candidates[dist(rng)];
+            std::vector<std::pair<SDK::AMarble*, float>> candidates;
+            if (bHasSnap)
+            {
+                candidates.reserve(snap.Entries.size());
+                for (const auto& entry : snap.Entries)
+                {
+                    if (entry.bFinished || entry.bEliminated)
+                        continue;
+                    SDK::AMarble* m = entry.Marble;
+                    if (!MemoryHelpers::IsValidLiveUObject(m) || m == excludeMarble)
+                        continue;
+                    if (IsMarbleDeadOrInvalid(m) || IsMarbleFinished(m, gameMode, gameState, finishLine) || IsMarbleFallingOffMap(m))
+                        continue;
+                    candidates.emplace_back(m, entry.TrackDistanceLeftMeters);
+                }
+            }
+
+            if (candidates.empty())
+            {
+                std::vector<SDK::AMarble*> rawCandidates = CollectAliveUnfinishedMarbles(gameMode, gameState, finishLine, excludeMarble);
+                candidates.reserve(rawCandidates.size());
+                for (SDK::AMarble* m : rawCandidates)
+                {
+                    if (!IsMarbleFallingOffMap(m))
+                    {
+                        candidates.emplace_back(m, GetMarbleTrackDistanceLeftSafe(m));
+                    }
+                }
+            }
+
+            return PickBestRunwayCandidate(candidates, bRequireSafeRunwayOnly);
         }
 
         SDK::AMarble* PickRandomAliveMarbleInCurrentGroup(
@@ -1995,40 +2473,71 @@ namespace Mode_Race
             SDK::AMarble* excludeMarble,
             bool bFallbackToAnyAlive = true)
         {
-            if (g_CineCam.groupMinRank >= kMinPlacementRank && g_CineCam.groupMaxRank >= g_CineCam.groupMinRank)
+            InternalPlacementSnapshot snap{};
+            const bool bHasSnap = UpdateInternalPlacementList(&snap, false) && snap.bValid;
+            if (bHasSnap && IsSmartCameraSwitchingEnabled())
             {
-                InternalPlacementSnapshot snap{};
-                if (UpdateInternalPlacementList(&snap, false) && snap.bValid)
+                const auto now = std::chrono::steady_clock::now();
+                const SmartSelectorContext ctx = BuildSmartSelectorContext(snap, gameMode, gameState, finishLine, excludeMarble, now);
+                SmartMarblePick pick{};
+                if (SelectSmartWeightedMarble(ctx, ESmartPickMode::InGroupPreferred, pick, true) &&
+                    MemoryHelpers::IsValidLiveUObject(pick.Marble))
                 {
-                    std::vector<SDK::AMarble*> groupCandidates;
-                    groupCandidates.reserve(64);
-                    for (const auto& entry : snap.Entries)
-                    {
-                        if (entry.bFinished || entry.bEliminated)
-                            continue;
-                        if (entry.Rank < g_CineCam.groupMinRank || entry.Rank > g_CineCam.groupMaxRank)
-                            continue;
-                        SDK::AMarble* m = entry.Marble;
-                        if (!MemoryHelpers::IsValidLiveUObject(m) || m == excludeMarble)
-                            continue;
-                        if (IsMarbleDeadOrInvalid(m) || IsMarbleFinished(m, gameMode, gameState, finishLine))
-                            continue;
-                        groupCandidates.push_back(m);
-                    }
-
-                    if (!groupCandidates.empty())
-                    {
-                        static std::mt19937 rng{ std::random_device{}() };
-                        std::uniform_int_distribution<size_t> dist(0, groupCandidates.size() - 1);
-                        return groupCandidates[dist(rng)];
-                    }
+                    g_CineCam.lastSmartPickSummary = pick.ReasonSummary;
+                    return pick.Marble;
                 }
+                if (bFallbackToAnyAlive &&
+                    SelectSmartWeightedMarble(ctx, ESmartPickMode::InGroupPreferred, pick, false) &&
+                    MemoryHelpers::IsValidLiveUObject(pick.Marble))
+                {
+                    g_CineCam.lastSmartPickSummary = pick.ReasonSummary;
+                    return pick.Marble;
+                }
+            }
+
+            std::vector<std::pair<SDK::AMarble*, float>> groupCandidates;
+            if (bHasSnap && g_CineCam.groupMinRank >= kMinPlacementRank && g_CineCam.groupMaxRank >= g_CineCam.groupMinRank)
+            {
+                groupCandidates.reserve(64);
+                for (const auto& entry : snap.Entries)
+                {
+                    if (entry.bFinished || entry.bEliminated)
+                        continue;
+                    if (entry.Rank < g_CineCam.groupMinRank || entry.Rank > g_CineCam.groupMaxRank)
+                        continue;
+                    SDK::AMarble* m = entry.Marble;
+                    if (!MemoryHelpers::IsValidLiveUObject(m) || m == excludeMarble)
+                        continue;
+                    if (IsMarbleDeadOrInvalid(m) || IsMarbleFinished(m, gameMode, gameState, finishLine) || IsMarbleFallingOffMap(m))
+                        continue;
+                    groupCandidates.emplace_back(m, entry.TrackDistanceLeftMeters);
+                }
+
+                // First prefer a marble inside the current group that has a safe runway to the finish.
+                if (SDK::AMarble* safeInGroup = PickBestRunwayCandidate(groupCandidates, true))
+                {
+                    return safeInGroup;
+                }
+            }
+
+            // If everyone in the current group is about to finish, escape to a runway-safe marble further back on the track!
+            if (bFallbackToAnyAlive)
+            {
+                if (SDK::AMarble* safeAnywhere = PickRandomAliveMarble(gameMode, gameState, finishLine, excludeMarble, true))
+                {
+                    return safeAnywhere;
+                }
+            }
+
+            if (!groupCandidates.empty())
+            {
+                return PickBestRunwayCandidate(groupCandidates, false);
             }
 
             if (!bFallbackToAnyAlive)
                 return nullptr;
 
-            return PickRandomAliveMarble(gameMode, gameState, finishLine, excludeMarble);
+            return PickRandomAliveMarble(gameMode, gameState, finishLine, excludeMarble, false);
         }
 
         SDK::AMarble* PickRandomAliveMarbleOutsideCurrentGroup(
@@ -2038,18 +2547,37 @@ namespace Mode_Race
             SDK::AMarble* excludeMarble)
         {
             InternalPlacementSnapshot snap{};
-            if (UpdateInternalPlacementList(&snap, false) && snap.bValid)
+            const bool bHasSnap = UpdateInternalPlacementList(&snap, false) && snap.bValid;
+            if (bHasSnap && IsSmartCameraSwitchingEnabled())
             {
-                std::vector<SDK::AMarble*> outsideCandidates;
+                const auto now = std::chrono::steady_clock::now();
+                const SmartSelectorContext ctx = BuildSmartSelectorContext(snap, gameMode, gameState, finishLine, excludeMarble, now);
+                SmartMarblePick pick{};
+                if (SelectSmartWeightedMarble(ctx, ESmartPickMode::OutsideGroupEscape, pick, true) &&
+                    MemoryHelpers::IsValidLiveUObject(pick.Marble))
+                {
+                    g_CineCam.lastSmartPickSummary = pick.ReasonSummary;
+                    return pick.Marble;
+                }
+                if (SelectSmartWeightedMarble(ctx, ESmartPickMode::OutsideGroupEscape, pick, false) &&
+                    MemoryHelpers::IsValidLiveUObject(pick.Marble))
+                {
+                    g_CineCam.lastSmartPickSummary = pick.ReasonSummary;
+                    return pick.Marble;
+                }
+            }
+
+            if (bHasSnap)
+            {
+                std::vector<std::pair<SDK::AMarble*, float>> behindGroupCandidates;
+                std::vector<std::pair<SDK::AMarble*, float>> outsideCandidates;
+                std::vector<std::pair<SDK::AMarble*, float>> allAliveCandidates;
+                behindGroupCandidates.reserve(64);
                 outsideCandidates.reserve(64);
-                SDK::AMarble* furthestAlive = nullptr;
-                int furthestDelta = -1;
+                allAliveCandidates.reserve(snap.Entries.size());
 
                 const bool bHasGroup = (g_CineCam.groupMinRank >= kMinPlacementRank &&
                     g_CineCam.groupMaxRank >= g_CineCam.groupMinRank);
-                const int centerRank = (g_CineCam.currentPlacementRank >= kMinPlacementRank)
-                    ? g_CineCam.currentPlacementRank
-                    : kMinPlacementRank;
 
                 for (const auto& entry : snap.Entries)
                 {
@@ -2058,36 +2586,69 @@ namespace Mode_Race
                     SDK::AMarble* m = entry.Marble;
                     if (!MemoryHelpers::IsValidLiveUObject(m) || m == excludeMarble)
                         continue;
-                    if (IsMarbleDeadOrInvalid(m) || IsMarbleFinished(m, gameMode, gameState, finishLine))
+                    if (IsMarbleDeadOrInvalid(m) || IsMarbleFinished(m, gameMode, gameState, finishLine) || IsMarbleFallingOffMap(m))
                         continue;
 
-                    const int rankDelta = std::abs(entry.Rank - centerRank);
-                    if (rankDelta > furthestDelta)
+                    allAliveCandidates.emplace_back(m, entry.TrackDistanceLeftMeters);
+                    if (bHasGroup)
                     {
-                        furthestDelta = rankDelta;
-                        furthestAlive = m;
+                        if (entry.Rank > g_CineCam.groupMaxRank)
+                        {
+                            behindGroupCandidates.emplace_back(m, entry.TrackDistanceLeftMeters);
+                            outsideCandidates.emplace_back(m, entry.TrackDistanceLeftMeters);
+                        }
+                        else if (entry.Rank < g_CineCam.groupMinRank)
+                        {
+                            outsideCandidates.emplace_back(m, entry.TrackDistanceLeftMeters);
+                        }
                     }
-
-                    if (bHasGroup && (entry.Rank < g_CineCam.groupMinRank || entry.Rank > g_CineCam.groupMaxRank))
-                    {
-                        outsideCandidates.push_back(m);
-                    }
                 }
 
-                if (!outsideCandidates.empty())
-                {
-                    static std::mt19937 rng{ std::random_device{}() };
-                    std::uniform_int_distribution<size_t> dist(0, outsideCandidates.size() - 1);
-                    return outsideCandidates[dist(rng)];
-                }
-
-                if (furthestAlive)
-                {
-                    return furthestAlive;
-                }
+                // Prefer runway-safe racers further back on the track (more runway before finish!).
+                if (SDK::AMarble* safeBehind = PickBestRunwayCandidate(behindGroupCandidates, true))
+                    return safeBehind;
+                if (SDK::AMarble* safeOutside = PickBestRunwayCandidate(outsideCandidates, true))
+                    return safeOutside;
+                if (SDK::AMarble* anySafe = PickBestRunwayCandidate(allAliveCandidates, true))
+                    return anySafe;
+                if (SDK::AMarble* bestOutside = PickBestRunwayCandidate(outsideCandidates, false))
+                    return bestOutside;
+                if (SDK::AMarble* bestAny = PickBestRunwayCandidate(allAliveCandidates, false))
+                    return bestAny;
             }
 
-            return PickRandomAliveMarble(gameMode, gameState, finishLine, excludeMarble);
+            return PickRandomAliveMarble(gameMode, gameState, finishLine, excludeMarble, false);
+        }
+
+        bool MatchesPlayerNameOrBotSuffix(const std::string& finishedEntry, const std::string& playerName)
+        {
+            if (finishedEntry.empty() || playerName.empty())
+                return false;
+            if (EqualsIgnoreCase(finishedEntry, playerName))
+                return true;
+
+            // Bot marbles often appear as "Xuacowwo" on AMarble and "Xuacowwo380" in PlayersFinished.
+            auto isPrefixWithDigits = [](const std::string& longer, const std::string& shorter) -> bool
+            {
+                if (longer.size() <= shorter.size())
+                    return false;
+                for (size_t i = 0; i < shorter.size(); ++i)
+                {
+                    if (std::tolower(static_cast<unsigned char>(longer[i])) !=
+                        std::tolower(static_cast<unsigned char>(shorter[i])))
+                    {
+                        return false;
+                    }
+                }
+                for (size_t i = shorter.size(); i < longer.size(); ++i)
+                {
+                    if (!std::isdigit(static_cast<unsigned char>(longer[i])))
+                        return false;
+                }
+                return true;
+            };
+
+            return isPrefixWithDigits(finishedEntry, playerName) || isPrefixWithDigits(playerName, finishedEntry);
         }
 
         bool IsPlayerNameInFinishedList(const std::string& playerName, SDK::AFinishLine* finishLine)
@@ -2100,7 +2661,7 @@ namespace Mode_Race
             {
                 for (const auto& entry : snap.Entries)
                 {
-                    if (entry.bFinished && EqualsIgnoreCase(entry.Name, playerName))
+                    if (entry.bFinished && MatchesPlayerNameOrBotSuffix(entry.Name, playerName))
                         return true;
                 }
             }
@@ -2113,10 +2674,40 @@ namespace Mode_Race
                     const SDK::FString& entry = finishLine->PlayersFinished[i];
                     if (!entry.IsValid())
                         continue;
-                    const std::string clean = CleanPlayerNameUtf8(entry.ToWString());
-                    if (!clean.empty() && EqualsIgnoreCase(clean, playerName))
+                    const std::wstring wEntry = entry.ToWString();
+                    const std::string raw = TrimAsciiWhitespace(WideToUtf8(wEntry));
+                    const std::string clean = CleanPlayerNameUtf8(wEntry);
+                    if ((!raw.empty() && MatchesPlayerNameOrBotSuffix(raw, playerName)) ||
+                        (!clean.empty() && MatchesPlayerNameOrBotSuffix(clean, playerName)))
+                    {
                         return true;
+                    }
                 }
+            }
+            return false;
+        }
+
+        bool WasMarbleLikelyFinished(
+            const std::string& playerName,
+            SDK::AMarble* marble,
+            float lastKnownTrackLeftM,
+            SDK::AMarbleRaceGameMode* gameMode,
+            SDK::AMarbleRaceGameState* gameState,
+            SDK::AFinishLine* finishLine)
+        {
+            if (IsPlayerNameInFinishedList(playerName, finishLine))
+                return true;
+            if (MemoryHelpers::IsValidLiveUObject(marble) && IsMarbleFinished(marble, gameMode, gameState, finishLine))
+                return true;
+
+            // If the marble was right at the finish line (<= 85m) when it disappeared and the finish count
+            // has grown or is non-zero, treat it as a finisher rather than a death.
+            if (lastKnownTrackLeftM >= 0.0f && lastKnownTrackLeftM <= 85.0f &&
+                MemoryHelpers::IsValidLiveUObject(finishLine) &&
+                finishLine->PlayersFinished.Num() > 0 &&
+                finishLine->PlayersFinished.Num() >= g_CineCam.lastObservedFinishedCount)
+            {
+                return true;
             }
             return false;
         }
@@ -4337,6 +4928,13 @@ namespace Mode_Race
                 if (!extra.empty()) extra += ", ";
                 extra += distBuf;
             }
+            if (!g_CineCam.lastSmartPickSummary.empty())
+            {
+                if (!extra.empty()) extra += ", ";
+                extra += g_CineCam.lastSmartPickSummary;
+                g_CineCam.lastSmartPickSummary.clear();
+            }
+            g_CineCam.currentMarbleDwellStart = std::chrono::steady_clock::now();
 
             if (!prevPlayer.empty() && !bSamePlayer)
             {
@@ -4547,21 +5145,63 @@ namespace Mode_Race
             }
         }
 
+        void CaptureLevelSeedYawPitch(SDK::APlayerController* pc, float& outYaw, float& outPitch)
+        {
+            outYaw = std::isfinite(g_CineCam.currentYaw) ? g_CineCam.currentYaw : -113.0f;
+            outPitch = std::isfinite(g_CineCam.currentPitch) ? std::clamp(g_CineCam.currentPitch, -85.0f, -10.0f) : -26.0f;
+
+            if (MemoryHelpers::IsValidLiveUObject(pc) && MemoryHelpers::IsValidLiveUObject(pc->PlayerCameraManager))
+            {
+                const SDK::FRotator camRot = pc->PlayerCameraManager->GetCameraRotation();
+                if (std::isfinite(camRot.Yaw) && std::isfinite(camRot.Pitch))
+                {
+                    outYaw = static_cast<float>(NormalizeAngleDeg(camRot.Yaw));
+                    outPitch = static_cast<float>(std::clamp(NormalizeAngleDeg(camRot.Pitch), -85.0, -10.0));
+                    return;
+                }
+            }
+
+            if (MemoryHelpers::IsValidLiveUObject(pc))
+            {
+                const SDK::FRotator ctrlRot = pc->GetControlRotation();
+                if (std::isfinite(ctrlRot.Yaw) && std::isfinite(ctrlRot.Pitch))
+                {
+                    outYaw = static_cast<float>(NormalizeAngleDeg(ctrlRot.Yaw));
+                    outPitch = static_cast<float>(std::clamp(NormalizeAngleDeg(ctrlRot.Pitch), -85.0, -10.0));
+                }
+            }
+        }
+
         void SeedChaseFromMarbleOrController(SDK::APlayerController* pc, SDK::AMarble* marble)
         {
-            SDK::FRotator seedRot = pc->GetControlRotation();
+            float seedYaw = g_CineCam.currentYaw;
+            float seedPitch = g_CineCam.currentPitch;
+            CaptureLevelSeedYawPitch(pc, seedYaw, seedPitch);
+            g_CineCam.currentYaw = seedYaw;
+            g_CineCam.currentPitch = seedPitch;
+
             if (marble && MemoryHelpers::IsValidLiveUObject(marble->_CameraBoom))
             {
-                seedRot = marble->_CameraBoom->K2_GetComponentRotation();
                 const float armLen = marble->_CameraBoom->TargetArmLength;
                 if (std::isfinite(armLen) && armLen >= 150.0f && armLen <= 6000.0f)
                 {
                     g_CineCam.currentDistance = armLen;
                 }
-                ApplyCinematicBoom(marble);
+                // Keep rotation lag off until the view-target blend finishes so USpringArmComponent's
+                // internal PreviousDesiredRot immediately resets to level (Roll = 0) without unrolling.
+                ApplyCinematicBoom(marble, false);
+                StabilizeMarbleCameraBoom(marble, g_CineCam.currentYaw, g_CineCam.currentPitch, true, true);
             }
-            g_CineCam.currentYaw = static_cast<float>(NormalizeAngleDeg(seedRot.Yaw));
-            g_CineCam.currentPitch = static_cast<float>(std::clamp(NormalizeAngleDeg(seedRot.Pitch), -85.0, -10.0));
+
+            if (MemoryHelpers::IsValidLiveUObject(pc))
+            {
+                SDK::FRotator levelRot{};
+                levelRot.Pitch = static_cast<double>(g_CineCam.currentPitch);
+                levelRot.Yaw = static_cast<double>(g_CineCam.currentYaw);
+                levelRot.Roll = 0.0;
+                pc->SetControlRotation(levelRot);
+            }
+
             g_CineCam.trackedVelocityMarble.Reset();
             g_CineCam.bHasPrevMarbleLoc = false;
         }
@@ -4635,7 +5275,37 @@ namespace Mode_Race
             if (!MemoryHelpers::IsValidLiveUObject(pc) || !MemoryHelpers::IsValidLiveUObject(targetMarble))
                 return false;
 
-            DisableSpringArmCollision(targetMarble->_CameraBoom);
+            float seedYaw = g_CineCam.currentYaw;
+            float seedPitch = g_CineCam.currentPitch;
+            CaptureLevelSeedYawPitch(pc, seedYaw, seedPitch);
+
+            SDK::AMarble* prevMarble = g_CineCam.followedMarble.GetIfValid();
+            if (!MemoryHelpers::IsValidLiveUObject(prevMarble))
+            {
+                SDK::AActor* curVt = pc->GetViewTarget();
+                SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
+                if (MemoryHelpers::IsValidLiveUObject(curVt) && marbleClass && curVt->IsA(marbleClass))
+                {
+                    prevMarble = static_cast<SDK::AMarble*>(curVt);
+                }
+            }
+            if (!MemoryHelpers::IsValidLiveUObject(prevMarble))
+            {
+                prevMarble = g_CineCam.lastObservedDirectorMarble.GetIfValid();
+            }
+
+            // Stabilize both outgoing and incoming marbles BEFORE SetViewTarget_Marble so neither
+            // spring arm can inherit marble sphere roll during the view-target transition.
+            if (MemoryHelpers::IsValidLiveUObject(prevMarble) && prevMarble != targetMarble)
+            {
+                StabilizeMarbleCameraBoom(prevMarble, seedYaw, seedPitch, false, true);
+                g_CineCam.blendingFromMarble.Store(prevMarble);
+            }
+            else
+            {
+                g_CineCam.blendingFromMarble.Reset();
+            }
+            StabilizeMarbleCameraBoom(targetMarble, seedYaw, seedPitch, true, true);
 
             const float clampedBlend = std::clamp(blendTime, 0.0f, 3.0f);
             const bool bSamePlayerAlreadyFocused =
@@ -4645,13 +5315,16 @@ namespace Mode_Race
 
             if (!bSamePlayerAlreadyFocused || !bShowPlayerCard)
             {
+                // bLockOutgoing = true freezes the outgoing POV at the exact pre-switch camera
+                // transform so APlayerCameraManager never polls prevMarble's rolling actor rotation
+                // after prevMarble->EndViewTarget() tears down its boom during the blend.
                 SDK::UMOSGameplayStatics::SetViewTarget_Marble(
                     pc,
                     targetMarble,
                     clampedBlend,
                     SDK::EViewTargetBlendFunction::VTBlend_Cubic,
                     2.0f,
-                    false);
+                    true);
 
                 if (pc->GetViewTarget() != targetMarble)
                 {
@@ -4660,6 +5333,14 @@ namespace Mode_Race
                         racePC->SetViewTarget_Marble(targetMarble);
                     }
                 }
+            }
+
+            // Re-stabilize immediately AFTER SetViewTarget_Marble because BecomeViewTarget/EndViewTarget
+            // can create or reset _CameraBoom / CameraComponent rotation inheritance flags.
+            StabilizeMarbleCameraBoom(targetMarble, seedYaw, seedPitch, true, true);
+            if (MemoryHelpers::IsValidLiveUObject(prevMarble) && prevMarble != targetMarble)
+            {
+                StabilizeMarbleCameraBoom(prevMarble, seedYaw, seedPitch, false, true);
             }
 
             if (bShowPlayerCard)
@@ -4673,11 +5354,6 @@ namespace Mode_Race
             }
 
             const auto now = std::chrono::steady_clock::now();
-            SDK::AMarble* prevMarble = g_CineCam.followedMarble.GetIfValid();
-            if (!MemoryHelpers::IsValidLiveUObject(prevMarble))
-            {
-                prevMarble = g_CineCam.lastObservedDirectorMarble.GetIfValid();
-            }
             const std::string prevName = !g_CineCam.followedMarbleName.empty()
                 ? g_CineCam.followedMarbleName
                 : g_CineCam.lastLoggedViewedPlayer;
@@ -4700,6 +5376,7 @@ namespace Mode_Race
 
             g_CineCam.followedMarble.Store(targetMarble);
             g_CineCam.followedMarbleName = newName;
+            g_CineCam.followedMarbleLastTrackLeftM = GetMarbleTrackDistanceLeftSafe(targetMarble);
             g_CineCam.bOcclusionOverrideActive = false;
             g_CineCam.occlusionDistanceScale = 1.0f;
             g_CineCam.lastOcclusionCheckTime = {};
@@ -4903,7 +5580,7 @@ namespace Mode_Race
     {
         GameThreadHook::SetFastCameraTickActive(false);
         StopNativeDirector(GetLocalPlayerController());
-        RestoreBoomOnLastMarble();
+        RestoreBoomOnLastMarble(true);
         if (g_CineCam.bAppliedCinePreset)
         {
             ApplyCineLookPresetSafe(SDK::ECineCameraLookPreset::Off, false);
@@ -4911,6 +5588,7 @@ namespace Mode_Race
         const bool bKeepFastCallback = g_CineCam.bFastCameraCallbackRegistered;
         g_CineCam = CinematicCameraState{};
         g_CineCam.bFastCameraCallbackRegistered = bKeepFastCallback;
+        ResetSmartCameraSelector();
     }
 
     int64_t GetCameraPlayerSwitchDelayRemainingMs()
@@ -4959,10 +5637,6 @@ namespace Mode_Race
         }
 
         SDK::AMarble* targetMarble = FindMarbleAtInternalPlacement(position);
-        if (!MemoryHelpers::IsValidLiveUObject(targetMarble))
-        {
-            targetMarble = gameMode->FindMarbleAtPosition(position);
-        }
         if (!MemoryHelpers::IsValidLiveUObject(targetMarble))
         {
             return false;
@@ -5037,11 +5711,9 @@ namespace Mode_Race
         if (!targetMarble)
         {
             SDK::AMarble* pos1 = FindMarbleAtInternalPlacement(1);
-            if (!MemoryHelpers::IsValidLiveUObject(pos1))
-            {
-                pos1 = gameMode->FindMarbleAtPosition(1);
-            }
-            if (MemoryHelpers::IsValidLiveUObject(pos1) && !IsMarbleDeadOrInvalid(pos1))
+            if (MemoryHelpers::IsValidLiveUObject(pos1) &&
+                !IsMarbleDeadOrInvalid(pos1) &&
+                !IsMarbleFallingOffMap(pos1))
             {
                 targetMarble = pos1;
             }
@@ -5272,7 +5944,7 @@ namespace Mode_Race
             {
                 RestoreDirectorSettings();
             }
-            RestoreBoomOnLastMarble();
+            RestoreBoomOnLastMarble(true);
             if (g_CineCam.bAppliedCinePreset)
             {
                 ApplyCineLookPresetSafe(SDK::ECineCameraLookPreset::Off, false);
@@ -5286,6 +5958,7 @@ namespace Mode_Race
             g_CineCam.lastLoggedShot = -1;
             g_CineCam.followedMarble.Reset();
             g_CineCam.followedMarbleName.clear();
+            g_CineCam.blendingFromMarble.Reset();
             g_CineCam.lastLoggedViewedPlayer.clear();
             g_CineCam.pendingViewedPlayer.clear();
             g_CineCam.pendingViewedPlayerStreak = 0;
@@ -5302,7 +5975,18 @@ namespace Mode_Race
             g_CineCam.lastCountedDeadMarblePtr = nullptr;
             g_CineCam.lastTrackedDirectorMarble.Reset();
             g_CineCam.lastTrackedDirectorMarbleName.clear();
+            g_CineCam.lastTrackedDirectorMarbleLastTrackLeftM = -1.0f;
             g_CineCam.lastObservedDirectorMarble.Reset();
+            g_CineCam.followedMarbleLastTrackLeftM = -1.0f;
+            g_CineCam.lastObservedFinishedCount = 0;
+            g_CineCam.directorShotChangeWindowStart = {};
+            g_CineCam.directorShotChangesInWindow = 0;
+            g_CineCam.lastFinishChurnEscapeTime = {};
+            g_CineCam.lastSmartPickSummary.clear();
+            g_CineCam.lastSmartEvalTime = {};
+            g_CineCam.lastSmartHistoryTime = {};
+            g_CineCam.currentMarbleDwellStart = {};
+            ResetSmartCameraSelector();
             g_CineCam.cameraCollisionSince = {};
             g_CineCam.cameraCollisionClearSince = {};
             g_CineCam.lastCollisionRecoveryTime = {};
@@ -5358,18 +6042,6 @@ namespace Mode_Race
         SDK::AMarbleRaceGameState* gameState = GetActiveRaceGameState(gameMode);
         SDK::AFinishLine* finishLine = GetFinishLineActor(gameMode, gameState);
 
-        // Periodically sweep any newly spawned world primitives / spring arms / cameras so camera collision stays 100% off.
-        if (g_CineCam.lastWorldCollisionSweepTime == std::chrono::steady_clock::time_point{} ||
-            (now - g_CineCam.lastWorldCollisionSweepTime) >= std::chrono::milliseconds(1000))
-        {
-            SDK::AMOSPlayerController* sweepPC = AsMOSPlayerController(playerController);
-            SDK::ARaceAutoCameraDirector* sweepDirector =
-                (sweepPC && MemoryHelpers::IsValidLiveUObject(sweepPC->ProceduralRaceCameraDirector))
-                ? sweepPC->ProceduralRaceCameraDirector
-                : nullptr;
-            DisableWorldCameraCollision(SDK::UWorld::GetWorld(), playerController, sweepDirector, false);
-        }
-
         SDK::UClass* marbleClass = SDK::AMarble::StaticClass();
         SDK::AMarble* activeMarble = nullptr;
         bool bNeedsViewTargetSwitch = false;
@@ -5377,7 +6049,9 @@ namespace Mode_Race
         if (MemoryHelpers::IsValidLiveUObject(initialViewTarget) && marbleClass && initialViewTarget->IsA(marbleClass))
         {
             auto* candidate = static_cast<SDK::AMarble*>(initialViewTarget);
-            if (!IsMarbleDeadOrInvalid(candidate) && !IsMarbleFinished(candidate, gameMode, gameState, finishLine))
+            if (!IsMarbleDeadOrInvalid(candidate) &&
+                !IsMarbleFinished(candidate, gameMode, gameState, finishLine) &&
+                !IsMarbleFallingOffMap(candidate))
             {
                 activeMarble = candidate;
             }
@@ -5386,13 +6060,10 @@ namespace Mode_Race
         if (!activeMarble && MemoryHelpers::IsValidLiveUObject(gameMode))
         {
             SDK::AMarble* leader = FindMarbleAtInternalPlacement(1);
-            if (!MemoryHelpers::IsValidLiveUObject(leader))
-            {
-                leader = gameMode->FindMarbleAtPosition(1);
-            }
             if (MemoryHelpers::IsValidLiveUObject(leader) &&
                 !IsMarbleDeadOrInvalid(leader) &&
-                !IsMarbleFinished(leader, gameMode, gameState, finishLine))
+                !IsMarbleFinished(leader, gameMode, gameState, finishLine) &&
+                !IsMarbleFallingOffMap(leader))
             {
                 activeMarble = leader;
                 bNeedsViewTargetSwitch = true;
@@ -5411,10 +6082,6 @@ namespace Mode_Race
         if (!activeMarble && MemoryHelpers::IsValidLiveUObject(gameMode))
         {
             SDK::AMarble* fallbackLeader = FindMarbleAtInternalPlacement(1);
-            if (!MemoryHelpers::IsValidLiveUObject(fallbackLeader))
-            {
-                fallbackLeader = gameMode->FindMarbleAtPosition(1);
-            }
             if (MemoryHelpers::IsValidLiveUObject(fallbackLeader))
             {
                 activeMarble = fallbackLeader;
@@ -5506,6 +6173,33 @@ namespace Mode_Race
         SDK::AMarbleRaceGameMode* gameMode = GetMarbleGameMode();
         SDK::AMarbleRaceGameState* gameState = GetActiveRaceGameState(gameMode);
         SDK::AFinishLine* finishLine = GetFinishLineActor(gameMode, gameState);
+        const int curFinishedCount = MemoryHelpers::IsValidLiveUObject(finishLine)
+            ? finishLine->PlayersFinished.Num()
+            : 0;
+
+        // Update smart weighted selector's per-marble history (rank climb, stall/void detection, screen time) every 150ms.
+        if (IsSmartCameraSwitchingEnabled() &&
+            (g_CineCam.lastSmartHistoryTime == std::chrono::steady_clock::time_point{} ||
+             (now - g_CineCam.lastSmartHistoryTime) >= std::chrono::milliseconds(150)))
+        {
+            const float histDt = (g_CineCam.lastSmartHistoryTime != std::chrono::steady_clock::time_point{})
+                ? std::chrono::duration<float>(now - g_CineCam.lastSmartHistoryTime).count()
+                : 0.15f;
+            g_CineCam.lastSmartHistoryTime = now;
+            InternalPlacementSnapshot histSnap{};
+            if (UpdateInternalPlacementList(&histSnap, false) && histSnap.bValid)
+            {
+                SDK::AMarble* curViewed = g_CineCam.bUsingNativeDirector
+                    ? (g_CineCam.bDirectorSpringActive
+                        ? g_CineCam.springTargetMarble.GetIfValid()
+                        : g_CineCam.lastObservedDirectorMarble.GetIfValid())
+                    : g_CineCam.followedMarble.GetIfValid();
+                const std::string curViewedName = g_CineCam.bUsingNativeDirector
+                    ? g_CineCam.lastLoggedViewedPlayer
+                    : g_CineCam.followedMarbleName;
+                UpdateSmartCameraHistory(histSnap, curViewed, curViewedName, histDt, now);
+            }
+        }
 
         // Periodically sweep any newly spawned world primitives / spring arms / cameras so camera collision stays 100% off.
         if (g_CineCam.lastWorldCollisionSweepTime == std::chrono::steady_clock::time_point{} ||
@@ -5567,6 +6261,39 @@ namespace Mode_Race
                                 aliveMarbles,
                                 AutoCameraShotTypeToString(activeShot),
                                 bShotChanged);
+
+                            // Check for Tier-2 fresh Neuro modifier spotlight (mass/size sabotage) so chat sees the effect!
+                            if (IsSmartCameraSwitchingEnabled() &&
+                                (g_CineCam.lastSmartEvalTime == std::chrono::steady_clock::time_point{} ||
+                                 (now - g_CineCam.lastSmartEvalTime) >= std::chrono::milliseconds(400)))
+                            {
+                                g_CineCam.lastSmartEvalTime = now;
+                                const InternalPlacementSnapshot& dirSnap = GetInternalPlacementList();
+                                if (dirSnap.bValid)
+                                {
+                                    const SmartSelectorContext smartCtx = BuildSmartSelectorContext(
+                                        dirSnap, gameMode, gameState, finishLine, nullptr, now);
+                                    const SmartSwitchDecision smartDec = EvaluateSmartProactiveSwitch(smartCtx);
+                                    if (smartDec.bShouldSwitch &&
+                                        smartDec.Tier == ESmartSwitchTier::Tier2_EventSpotlight &&
+                                        MemoryHelpers::IsValidLiveUObject(smartDec.Pick.Marble))
+                                    {
+                                        g_CineCam.lastSmartPickSummary = smartDec.Pick.ReasonSummary;
+                                        g_CineCam.lastObservedFinishedCount = curFinishedCount;
+                                        StopNativeDirector(playerController);
+                                        g_CineCam.bUsingNativeDirector = false;
+                                        g_CineCam.bDirectorRecoveryToChase = false;
+                                        ResetConsecutiveDeathStreak();
+                                        SwitchToMarbleSmooth(
+                                            playerController,
+                                            smartDec.Pick.Marble,
+                                            0.85f,
+                                            smartDec.ReasonTag.c_str(),
+                                            true);
+                                        return;
+                                    }
+                                }
+                            }
                         }
 
                         {
@@ -5574,19 +6301,25 @@ namespace Mode_Race
                             const std::string prevTrackedName = g_CineCam.lastTrackedDirectorMarbleName;
                             if (!prevTrackedName.empty())
                             {
-                                if (IsPlayerNameInFinishedList(prevTrackedName, finishLine) ||
-                                    (MemoryHelpers::IsValidLiveUObject(prevTracked) &&
-                                     IsMarbleFinished(prevTracked, gameMode, gameState, finishLine)))
+                                if (WasMarbleLikelyFinished(
+                                        prevTrackedName,
+                                        prevTracked,
+                                        g_CineCam.lastTrackedDirectorMarbleLastTrackLeftM,
+                                        gameMode,
+                                        gameState,
+                                        finishLine))
                                 {
                                     ResetConsecutiveDeathStreak();
                                     g_CineCam.lastTrackedDirectorMarble.Reset();
                                     g_CineCam.lastTrackedDirectorMarbleName.clear();
+                                    g_CineCam.lastTrackedDirectorMarbleLastTrackLeftM = -1.0f;
                                 }
                                 else if (!MemoryHelpers::IsValidLiveUObject(prevTracked) || IsMarbleDeadOrInvalid(prevTracked))
                                 {
                                     const int streak = RecordFocusedMarbleDeath(prevTracked, prevTrackedName);
                                     g_CineCam.lastTrackedDirectorMarble.Reset();
                                     g_CineCam.lastTrackedDirectorMarbleName.clear();
+                                    g_CineCam.lastTrackedDirectorMarbleLastTrackLeftM = -1.0f;
                                     if (streak >= kConsecutiveDeathsForceOutOfGroup)
                                     {
                                         if (ForceOutOfGroupDeathEscape(playerController, gameMode, gameState, finishLine, prevTracked))
@@ -5604,6 +6337,7 @@ namespace Mode_Race
                             {
                                 g_CineCam.lastTrackedDirectorMarble.Store(curWatched);
                                 g_CineCam.lastTrackedDirectorMarbleName = ExtractMarbleNameUtf8(curWatched);
+                                g_CineCam.lastTrackedDirectorMarbleLastTrackLeftM = GetMarbleTrackDistanceLeftSafe(curWatched);
                             }
                         }
 
@@ -5698,6 +6432,58 @@ namespace Mode_Race
                                 Logger::Printf("[Camera] Director shot -> %s (style=%s)\n",
                                     AutoCameraShotTypeToString(shot),
                                     DirectorStyleToString(g_CineCam.activeDirectorStyle));
+
+                                // Track rapid shot-flip churn once players start crossing the finish line
+                                // (native Leader/Pack shots thrash every 150-400ms as consecutive leaders finish).
+                                if (curFinishedCount > 0)
+                                {
+                                    if (g_CineCam.directorShotChangeWindowStart == std::chrono::steady_clock::time_point{} ||
+                                        (now - g_CineCam.directorShotChangeWindowStart) > std::chrono::milliseconds(3500))
+                                    {
+                                        g_CineCam.directorShotChangeWindowStart = now;
+                                        g_CineCam.directorShotChangesInWindow = 1;
+                                    }
+                                    else
+                                    {
+                                        g_CineCam.directorShotChangesInWindow++;
+                                    }
+                                }
+                                else
+                                {
+                                    g_CineCam.directorShotChangeWindowStart = {};
+                                    g_CineCam.directorShotChangesInWindow = 0;
+                                }
+                            }
+
+                            // B0. Post-first-finisher churn breaker:
+                            //     Once marbles are pouring across the finish line and the native director starts rapidly
+                            //     flipping Leader <-> Pack <-> Finish shots, smoothly hand off to a runway-safe racer
+                            //     further back on the track so the camera doesn't stutter across consecutive finishers.
+                            if (curFinishedCount > 0 &&
+                                g_CineCam.directorShotChangesInWindow >= 4 &&
+                                (g_CineCam.lastFinishChurnEscapeTime == std::chrono::steady_clock::time_point{} ||
+                                 (now - g_CineCam.lastFinishChurnEscapeTime) >= std::chrono::seconds(8)))
+                            {
+                                if (SDK::AMarble* runwaySafeRacer = PickRandomAliveMarble(gameMode, gameState, finishLine, nullptr, true))
+                                {
+                                    const float safeLeftM = GetMarbleTrackDistanceLeftSafe(runwaySafeRacer);
+                                    const std::string safeName = ExtractMarbleNameUtf8(runwaySafeRacer);
+                                    Logger::Printf("[Camera] Finish-line churn detected (finished=%d, shotFlips=%d); switching to runway-safe racer %s (%.0fm left).\n",
+                                        curFinishedCount,
+                                        g_CineCam.directorShotChangesInWindow,
+                                        safeName.empty() ? runwaySafeRacer->GetName().c_str() : safeName.c_str(),
+                                        safeLeftM >= 0.0f ? safeLeftM : 0.0f);
+                                    g_CineCam.directorShotChangesInWindow = 0;
+                                    g_CineCam.directorShotChangeWindowStart = {};
+                                    g_CineCam.lastFinishChurnEscapeTime = now;
+                                    g_CineCam.lastObservedFinishedCount = curFinishedCount;
+                                    StopNativeDirector(playerController);
+                                    g_CineCam.bUsingNativeDirector = false;
+                                    g_CineCam.bDirectorRecoveryToChase = false;
+                                    ResetConsecutiveDeathStreak();
+                                    SwitchToMarbleSmooth(playerController, runwaySafeRacer, 0.90f, "post-finish pack follow", true);
+                                    return;
+                                }
                             }
 
                             // B1. Don't linger on Finish/FinishOverview while alive racers are still racing.
@@ -6116,7 +6902,7 @@ namespace Mode_Race
                                                 continue;
                                             if (bHasGroup && (entry.Rank < g_CineCam.groupMinRank || entry.Rank > g_CineCam.groupMaxRank))
                                                 continue;
-                                            if (entry.TrackDistanceLeftMeters >= 0.0f && entry.TrackDistanceLeftMeters < 20.0f)
+                                            if (!HasSafeFinishRunway(entry.Marble, entry.TrackDistanceLeftMeters))
                                                 continue;
                                             SDK::AMarble* m = entry.Marble;
                                             if (MemoryHelpers::IsValidLiveUObject(m) &&
@@ -6282,6 +7068,7 @@ namespace Mode_Race
                         }
                     }
                 }
+                g_CineCam.lastObservedFinishedCount = curFinishedCount;
                 return;
             }
 
@@ -6300,7 +7087,8 @@ namespace Mode_Race
             std::string resumedShot;
             if (TryStartNativeDirector(playerController, customDistMult, &resumedShot))
             {
-                RestoreBoomOnLastMarble();
+                RestoreBoomOnLastMarble(false);
+                g_CineCam.blendingFromMarble.Reset();
                 if (g_CineCam.bAppliedCinePreset)
                 {
                     ApplyCineLookPresetSafe(SDK::ECineCameraLookPreset::Off, false);
@@ -6337,9 +7125,17 @@ namespace Mode_Race
                 }
             }
 
+            bool bPrevFinished = false;
             if (bHadFollowedPlayer)
             {
-                if (IsPlayerNameInFinishedList(g_CineCam.followedMarbleName, finishLine))
+                bPrevFinished = WasMarbleLikelyFinished(
+                    g_CineCam.followedMarbleName,
+                    prevFollowed,
+                    g_CineCam.followedMarbleLastTrackLeftM,
+                    gameMode,
+                    gameState,
+                    finishLine);
+                if (bPrevFinished)
                 {
                     ResetConsecutiveDeathStreak();
                 }
@@ -6354,7 +7150,10 @@ namespace Mode_Race
                 }
             }
 
-            const bool bSwitchDelayElapsed = (GetRemainingPlayerSwitchDelayMs(now) == 0);
+            const bool bFinishSettleElapsed = bPrevFinished &&
+                (g_CineCam.lastPlayerSwitchTime == std::chrono::steady_clock::time_point{} ||
+                 (now - g_CineCam.lastPlayerSwitchTime) >= std::chrono::milliseconds(850));
+            const bool bSwitchDelayElapsed = (GetRemainingPlayerSwitchDelayMs(now) == 0) || bFinishSettleElapsed;
             const bool bRetryReady = bSwitchDelayElapsed &&
                 (bHadFollowedPlayer ||
                  g_CineCam.lastReacquireAttempt == std::chrono::steady_clock::time_point{} ||
@@ -6365,11 +7164,12 @@ namespace Mode_Race
                 g_CineCam.lastReacquireAttempt = now;
                 if (SDK::AMarble* randomAlive = PickRandomAliveMarbleInCurrentGroup(gameMode, gameState, finishLine, nullptr, true))
                 {
+                    g_CineCam.lastObservedFinishedCount = curFinishedCount;
                     SwitchToMarbleSmooth(
                         playerController,
                         randomAlive,
-                        0.65f,
-                        bHadFollowedPlayer ? "player died" : "acquire alive player");
+                        0.75f,
+                        bPrevFinished ? "player finished" : (bHadFollowedPlayer ? "player died" : "acquire alive player"));
                     return;
                 }
 
@@ -6378,6 +7178,7 @@ namespace Mode_Race
                 {
                     g_CineCam.followedMarble.Reset();
                     g_CineCam.followedMarbleName.clear();
+                    g_CineCam.followedMarbleLastTrackLeftM = -1.0f;
                 }
 
                 if (!FocusMarbleAtPositionSmooth(1, 0.85f))
@@ -6391,16 +7192,28 @@ namespace Mode_Race
                     }
                 }
             }
+            g_CineCam.lastObservedFinishedCount = curFinishedCount;
             return;
         }
 
         auto* marble = static_cast<SDK::AMarble*>(viewTarget);
+        const float curMarbleTrackLeftM = GetMarbleTrackDistanceLeftSafe(marble);
+        const bool bCurMarbleImminentFinish = IsMarbleInImminentFinishZone(marble, curMarbleTrackLeftM);
+        const bool bCurMarbleFinishedNow = IsMarbleFinished(marble, gameMode, gameState, finishLine);
+        const bool bCurMarbleDeadNow = IsMarbleDeadOrInvalid(marble);
 
-        // 2. If the previously followed player died and the engine auto-switched view targets, pick a fresh random alive player (preferring the current placement group, or forcing out-of-group after 5 consecutive deaths).
+        // 2. If the previously followed player finished/died and the engine auto-switched view targets,
+        //    NEVER blindly adopt a game-assigned dead/finished/imminent-finish marble (which traps the camera
+        //    in a finish-line stutter loop!). Immediately escape to a runway-safe racer further back on the track.
         if (!g_CineCam.followedMarbleName.empty() && prevFollowed != marble)
         {
-            const bool bPrevFinished = IsPlayerNameInFinishedList(g_CineCam.followedMarbleName, finishLine) ||
-                (MemoryHelpers::IsValidLiveUObject(prevFollowed) && IsMarbleFinished(prevFollowed, gameMode, gameState, finishLine));
+            const bool bPrevFinished = WasMarbleLikelyFinished(
+                g_CineCam.followedMarbleName,
+                prevFollowed,
+                g_CineCam.followedMarbleLastTrackLeftM,
+                gameMode,
+                gameState,
+                finishLine);
             const bool bPrevDied = !bPrevFinished && ((prevFollowed == nullptr) || IsMarbleDeadOrInvalid(prevFollowed));
             if (bPrevFinished)
             {
@@ -6412,25 +7225,55 @@ namespace Mode_Race
                 if (streak >= kConsecutiveDeathsForceOutOfGroup)
                 {
                     if (ForceOutOfGroupDeathEscape(playerController, gameMode, gameState, finishLine, prevFollowed))
-                        return;
-                }
-                if (GetRemainingPlayerSwitchDelayMs(now) == 0)
-                {
-                    if (SDK::AMarble* randomAlive = PickRandomAliveMarbleInCurrentGroup(gameMode, gameState, finishLine, prevFollowed, true))
                     {
-                        SwitchToMarbleSmooth(playerController, randomAlive, 0.65f, "player died");
+                        g_CineCam.lastObservedFinishedCount = curFinishedCount;
                         return;
                     }
                 }
             }
+
+            const bool bAutoTargetUnusable = bCurMarbleDeadNow || bCurMarbleFinishedNow || bCurMarbleImminentFinish;
+            if (bAutoTargetUnusable)
+            {
+                // Escape immediately to a marble that actually has safe runway before the finish line
+                // instead of adopting the engine's 0m/imminent-finisher hijack and re-arming a 6s cooldown!
+                SDK::AMarble* safeReplacement = PickRandomAliveMarbleInCurrentGroup(gameMode, gameState, finishLine, marble, true);
+                if (MemoryHelpers::IsValidLiveUObject(safeReplacement) &&
+                    safeReplacement != marble &&
+                    HasSafeFinishRunway(safeReplacement, -1.0f, kRelaxedFinishRunwayMeters, kRelaxedFinishEtaSeconds))
+                {
+                    g_CineCam.lastObservedFinishedCount = curFinishedCount;
+                    SwitchToMarbleSmooth(
+                        playerController,
+                        safeReplacement,
+                        0.85f,
+                        bPrevFinished ? "escaped finish-line loop" : "player died");
+                    return;
+                }
+            }
+            else if (bPrevDied && GetRemainingPlayerSwitchDelayMs(now) == 0)
+            {
+                if (SDK::AMarble* randomAlive = PickRandomAliveMarbleInCurrentGroup(gameMode, gameState, finishLine, prevFollowed, true))
+                {
+                    g_CineCam.lastObservedFinishedCount = curFinishedCount;
+                    SwitchToMarbleSmooth(playerController, randomAlive, 0.75f, "player died");
+                    return;
+                }
+            }
         }
 
-        // 3. If the currently followed player died / was eliminated, switch to a random alive player in the current placement group (or force out-of-group after 5 consecutive deaths).
-        if (IsMarbleDeadOrInvalid(marble))
+        // 3. If the currently followed player died / was eliminated, switch to a runway-safe random alive player
+        //    in the current placement group (or force out-of-group after 5 consecutive deaths).
+        if (bCurMarbleDeadNow)
         {
             const std::string curName = ExtractMarbleNameUtf8(marble);
-            const bool bCurFinished = IsPlayerNameInFinishedList(curName, finishLine) ||
-                IsMarbleFinished(marble, gameMode, gameState, finishLine);
+            const bool bCurFinished = WasMarbleLikelyFinished(
+                curName,
+                marble,
+                (prevFollowed == marble) ? g_CineCam.followedMarbleLastTrackLeftM : curMarbleTrackLeftM,
+                gameMode,
+                gameState,
+                finishLine);
             if (bCurFinished)
             {
                 ResetConsecutiveDeathStreak();
@@ -6441,30 +7284,52 @@ namespace Mode_Race
                 if (streak >= kConsecutiveDeathsForceOutOfGroup)
                 {
                     if (ForceOutOfGroupDeathEscape(playerController, gameMode, gameState, finishLine, marble))
+                    {
+                        g_CineCam.lastObservedFinishedCount = curFinishedCount;
                         return;
+                    }
                 }
             }
 
-            if (GetRemainingPlayerSwitchDelayMs(now) == 0)
+            const bool bCanSwitchNow = (GetRemainingPlayerSwitchDelayMs(now) == 0) ||
+                (bCurFinished && (g_CineCam.lastPlayerSwitchTime == std::chrono::steady_clock::time_point{} ||
+                                  (now - g_CineCam.lastPlayerSwitchTime) >= std::chrono::milliseconds(900)));
+            if (bCanSwitchNow)
             {
                 if (SDK::AMarble* randomAlive = PickRandomAliveMarbleInCurrentGroup(gameMode, gameState, finishLine, marble, true))
                 {
-                    SwitchToMarbleSmooth(playerController, randomAlive, 0.65f, "player died");
-                    return;
+                    if (HasSafeFinishRunway(randomAlive, -1.0f, kRelaxedFinishRunwayMeters, kRelaxedFinishEtaSeconds) ||
+                        GetRemainingPlayerSwitchDelayMs(now) == 0)
+                    {
+                        g_CineCam.lastObservedFinishedCount = curFinishedCount;
+                        SwitchToMarbleSmooth(playerController, randomAlive, 0.75f, bCurFinished ? "player finished" : "player died");
+                        return;
+                    }
                 }
             }
         }
 
-        // 4. If the currently followed player has finished the race, reset the death streak and switch to a random alive (unfinished) player in the current placement group.
-        if (IsMarbleFinished(marble, gameMode, gameState, finishLine))
+        // 4. If the currently followed player has finished the race, reset the death streak and switch to a
+        //    runway-safe alive (unfinished) player so we don't chain-switch across consecutive finishers.
+        if (bCurMarbleFinishedNow)
         {
             ResetConsecutiveDeathStreak();
-            if (GetRemainingPlayerSwitchDelayMs(now) == 0)
+            const bool bFinishSettleElapsed =
+                (g_CineCam.lastPlayerSwitchTime == std::chrono::steady_clock::time_point{} ||
+                 (now - g_CineCam.lastPlayerSwitchTime) >= std::chrono::milliseconds(900));
+            if (bFinishSettleElapsed)
             {
                 if (SDK::AMarble* randomAlive = PickRandomAliveMarbleInCurrentGroup(gameMode, gameState, finishLine, marble, true))
                 {
-                    SwitchToMarbleSmooth(playerController, randomAlive, 0.75f, "player finished");
-                    return;
+                    // Only switch away from a finisher if the next marble actually has safe runway (or cooldown elapsed);
+                    // if literally all remaining marbles are at 0-60m, avoid stuttering across the final finishers.
+                    if (HasSafeFinishRunway(randomAlive, -1.0f, kRelaxedFinishRunwayMeters, kRelaxedFinishEtaSeconds) ||
+                        GetRemainingPlayerSwitchDelayMs(now) == 0)
+                    {
+                        g_CineCam.lastObservedFinishedCount = curFinishedCount;
+                        SwitchToMarbleSmooth(playerController, randomAlive, 0.85f, "player finished");
+                        return;
+                    }
                 }
             }
         }
@@ -6474,9 +7339,18 @@ namespace Mode_Race
             const std::string prevName = g_CineCam.followedMarbleName;
             const std::string newName = ExtractMarbleNameUtf8(marble);
             SwitchCooldownInfo switchInfo{};
-            RecordPlayerSwitchAndApplyCooldown(prevFollowed, prevName, marble, newName, now, 650, &switchInfo);
+            const bool bHasSwitchInfo = !bCurMarbleDeadNow && !bCurMarbleFinishedNow && !bCurMarbleImminentFinish;
+            if (bHasSwitchInfo)
+            {
+                RecordPlayerSwitchAndApplyCooldown(prevFollowed, prevName, marble, newName, now, 650, &switchInfo);
+            }
+            else
+            {
+                SyncPlacementGroupToMarble(marble, newName);
+            }
             g_CineCam.followedMarble.Store(marble);
             g_CineCam.followedMarbleName = newName;
+            g_CineCam.followedMarbleLastTrackLeftM = curMarbleTrackLeftM;
             g_CineCam.bSuppressPlayerCard = false;
             g_CineCam.bDirectorRecoveryToChase = false;
             g_CineCam.bOcclusionOverrideActive = false;
@@ -6495,10 +7369,14 @@ namespace Mode_Race
                 marble,
                 "chase target",
                 false,
-                &switchInfo);
+                bHasSwitchInfo ? &switchInfo : nullptr);
         }
         else
         {
+            if (curMarbleTrackLeftM >= 0.0f)
+            {
+                g_CineCam.followedMarbleLastTrackLeftM = curMarbleTrackLeftM;
+            }
             SyncPlacementGroupToMarble(marble, g_CineCam.followedMarbleName);
             const std::string curDisplayName = g_CineCam.followedMarbleName.empty()
                 ? marble->GetName()
@@ -6508,13 +7386,58 @@ namespace Mode_Race
                 LogCameraPlayerSwitch(curDisplayName, marble, "chase target", false, nullptr);
             }
         }
+        g_CineCam.lastObservedFinishedCount = curFinishedCount;
+
+        // 5. Smart weighted proactive switching in Chase mode (respects dwell, hysteresis, priority tiers & cooldowns).
+        if (IsSmartCameraSwitchingEnabled() &&
+            !bCurMarbleDeadNow &&
+            !bCurMarbleFinishedNow &&
+            (g_CineCam.lastSmartEvalTime == std::chrono::steady_clock::time_point{} ||
+             (now - g_CineCam.lastSmartEvalTime) >= std::chrono::milliseconds(250)))
+        {
+            g_CineCam.lastSmartEvalTime = now;
+            const InternalPlacementSnapshot& smartSnap = GetInternalPlacementList();
+            if (smartSnap.bValid)
+            {
+                const SmartSelectorContext smartCtx = BuildSmartSelectorContext(
+                    smartSnap, gameMode, gameState, finishLine, marble, now);
+                const SmartSwitchDecision smartDec = EvaluateSmartProactiveSwitch(smartCtx);
+                if (smartDec.bShouldSwitch &&
+                    MemoryHelpers::IsValidLiveUObject(smartDec.Pick.Marble) &&
+                    smartDec.Pick.Marble != marble)
+                {
+                    g_CineCam.lastSmartPickSummary = smartDec.Pick.ReasonSummary;
+                    SwitchToMarbleSmooth(
+                        playerController,
+                        smartDec.Pick.Marble,
+                        0.85f,
+                        smartDec.ReasonTag.c_str(),
+                        true);
+                    return;
+                }
+            }
+        }
 
         if (g_CineCam.bSuppressPlayerCard && IsPlayerCardCurrentlyVisible(GetActiveMarbleHUD()))
         {
             HideRacePlayerCard();
         }
 
-        ApplyCinematicBoom(marble);
+        const bool bInBlendWindow = (now < g_CineCam.blendFinishTime);
+        if (bInBlendWindow)
+        {
+            SDK::AMarble* outgoingMarble = g_CineCam.blendingFromMarble.GetIfValid();
+            if (MemoryHelpers::IsValidLiveUObject(outgoingMarble) && outgoingMarble != marble)
+            {
+                StabilizeMarbleCameraBoom(outgoingMarble, g_CineCam.currentYaw, g_CineCam.currentPitch, false, true);
+            }
+        }
+        else if (g_CineCam.blendingFromMarble.GetIfValid() != nullptr)
+        {
+            g_CineCam.blendingFromMarble.Reset();
+        }
+
+        ApplyCinematicBoom(marble, !bInBlendWindow);
 
         const SDK::FVector vel = GetMarbleVelocityRobust(marble, dt);
         const double horizSpeed = std::sqrt(vel.X * vel.X + vel.Y * vel.Y);
@@ -6860,9 +7783,15 @@ namespace Mode_Race
         // Rotate AMarble's spring arm directly in world space (AMarble is not possessed by PC, so PC->SetControlRotation alone does not rotate _CameraBoom).
         if (MemoryHelpers::IsValidLiveUObject(marble->_CameraBoom))
         {
+            marble->_CameraBoom->bUsePawnControlRotation = 0;
+            marble->_CameraBoom->bInheritPitch = 0;
+            marble->_CameraBoom->bInheritYaw = 0;
+            marble->_CameraBoom->bInheritRoll = 0;
+            marble->_CameraBoom->bAbsoluteRotation = 1;
             SDK::FHitResult sweepHit{};
             marble->_CameraBoom->K2_SetWorldRotation(newRot, false, &sweepHit, true);
         }
+        ZeroMarbleCameraComponentRoll(marble);
         marble->_SpringArmRotation = newRot;
         playerController->SetControlRotation(newRot);
 
@@ -6944,49 +7873,9 @@ namespace Mode_Race
             }
         }
 
-        if (playerName.empty())
+        if (!targetMarble && GameMode && !playerName.empty())
         {
-            std::vector<RaceResult> scoreboard = ExtractLiveScoreboard(position);
-            for (const auto& entry : scoreboard)
-            {
-                if (entry.bIsValid && entry.Rank == position)
-                {
-                    std::string clean = CleanPlayerNameUtf8(entry.PlayerName);
-                    if (!clean.empty() && clean != "Unknown")
-                    {
-                        playerName = clean;
-                        break;
-                    }
-                }
-            }
-            if (playerName.empty() && static_cast<int>(scoreboard.size()) >= position)
-            {
-                std::string clean = CleanPlayerNameUtf8(scoreboard[position - 1].PlayerName);
-                if (!clean.empty() && clean != "Unknown")
-                {
-                    playerName = clean;
-                }
-            }
-        }
-
-        if (!targetMarble && GameMode)
-        {
-            if (!playerName.empty())
-            {
-                targetMarble = FindMarbleByNameSafe(GameMode, playerName);
-            }
-            if (!targetMarble)
-            {
-                SDK::AMarble* byPos = GameMode->FindMarbleAtPosition(position);
-                if (MemoryHelpers::IsValidLiveUObject(byPos))
-                {
-                    targetMarble = byPos;
-                    if (playerName.empty())
-                    {
-                        playerName = ExtractMarbleNameUtf8(byPos);
-                    }
-                }
-            }
+            targetMarble = FindMarbleByNameSafe(GameMode, playerName);
         }
 
         if (playerName.empty())
